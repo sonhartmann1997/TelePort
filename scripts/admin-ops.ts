@@ -928,6 +928,14 @@ export function removePendingTrustedInvitePsk(vaultDir: string, inviteId: string
   });
 }
 
+export function isDefinitiveAdmin4xxError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const m = msg.match(/\bHTTP\s+(4\d\d)\b/);
+  if (!m) return false;
+  const code = Number(m[1]);
+  return code >= 400 && code < 500 && code !== 408;
+}
+
 export async function publishTrustedWelcomeInviteWithPrePersist<T>(opts: {
   vaultDir: string;
   inviteId: string;
@@ -984,15 +992,19 @@ export async function publishTrustedWelcomeInviteWithPrePersist<T>(opts: {
     }
     return res;
   } catch (err) {
-    if (persistedPending) {
-      try {
-        removePendingTrustedInvitePsk(opts.vaultDir, opts.inviteId);
-      } catch {}
-    }
-    if (persistedBoundUser && pskB64u) {
-      try {
-        removeUserPskIfExact(opts.vaultDir, opts.resolvedTargetUh, pskB64u);
-      } catch {}
+    // Roll back pre-persisted PSK ONLY on definitive 4xx rejection (never on timeout/network abort/5xx,
+    // where the Worker may have already committed the invite in D1).
+    if (isDefinitiveAdmin4xxError(err)) {
+      if (persistedPending) {
+        try {
+          removePendingTrustedInvitePsk(opts.vaultDir, opts.inviteId);
+        } catch {}
+      }
+      if (persistedBoundUser && pskB64u) {
+        try {
+          removeUserPskIfExact(opts.vaultDir, opts.resolvedTargetUh, pskB64u);
+        } catch {}
+      }
     }
     throw err;
   }
@@ -1076,6 +1088,69 @@ export async function fetchAllWelcomeInvitesPaginated(opts: {
   }
 
   return { invites, truncated, pagesFetched };
+}
+
+export async function fetchAllClubCardsPaginated(opts: {
+  statusFilter?: string;
+  pageSize?: number;
+  maxPages?: number;
+  fetchPage: (apiPath: string) => Promise<Record<string, unknown>>;
+}): Promise<{ cards: Array<Record<string, unknown>>; truncated: boolean; pagesFetched: number }> {
+  const stFilter = String(opts.statusFilter || 'all').trim().toLowerCase() || 'all';
+  const pageSize = Math.max(1, Math.min(200, Number(opts.pageSize || 200)));
+  const maxPages = Math.max(1, Math.min(500, Number(opts.maxPages || 200)));
+  const seen = new Set<string>();
+  const cards: Array<Record<string, unknown>> = [];
+  let cursorCreatedAtMs: number | null = null;
+  let cursorCardId: string | null = null;
+  let truncated = false;
+  let pagesFetched = 0;
+
+  for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+    const params = new URLSearchParams();
+    if (stFilter && stFilter !== 'all') {
+      params.set('status', stFilter);
+    }
+    params.set('limit', String(pageSize));
+    if (cursorCreatedAtMs !== null && cursorCardId) {
+      params.set('before_created_at_ms', String(cursorCreatedAtMs));
+      params.set('before_card_id', cursorCardId);
+    }
+    const apiPath = `/api/v1/admin/club-cards?${params.toString()}`;
+    const data = await opts.fetchPage(apiPath);
+    pagesFetched++;
+    const pageRows = Array.isArray(data.cards) ? (data.cards as Array<Record<string, unknown>>) : [];
+    let added = 0;
+    for (const row of pageRows) {
+      const id = String(row?.card_id || '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      cards.push(row);
+      added++;
+    }
+    const hasMore = Boolean(data.has_more);
+    const nextCursor = data.next_cursor && typeof data.next_cursor === 'object'
+      ? (data.next_cursor as Record<string, unknown>)
+      : null;
+    if (!hasMore || !nextCursor || pageRows.length === 0 || added === 0) {
+      truncated = hasMore;
+      break;
+    }
+    const nextCreated = Number(nextCursor.before_created_at_ms ?? 0);
+    const nextId = String(nextCursor.before_card_id || '').trim();
+    if (!Number.isFinite(nextCreated) || nextCreated <= 0 || !nextId) {
+      truncated = true;
+      break;
+    }
+    if (pageIdx === maxPages - 1) {
+      truncated = true;
+      break;
+    }
+    cursorCreatedAtMs = nextCreated;
+    cursorCardId = nextId;
+  }
+
+  return { cards, truncated, pagesFetched };
 }
 
 export function syncPendingTrustedInvitePsks(opts: {
@@ -1174,6 +1249,7 @@ export function syncPendingTrustedClubCardPsks(opts: {
   vaultDir: string;
   serverCards: Array<Record<string, unknown>>;
   nowMs?: number;
+  serverListPossiblyTruncated?: boolean;
 }): {
   boundUsers: Array<{ card_id: string; user_hash: string }>;
   prunedCards: string[];
@@ -1197,10 +1273,18 @@ export function syncPendingTrustedClubCardPsks(opts: {
       const cid = String(rec.invite_id || key).trim();
       const srv = byId.get(cid);
       if (srv) {
+        const pairedId = String(srv.paired_card_id || '').trim();
+        const siblingSrv =
+          (pairedId ? byId.get(pairedId) : undefined) ||
+          opts.serverCards.find((r) => String(r?.paired_card_id || '').trim() === cid);
         const st = String(srv.status || '').trim().toLowerCase();
-        const cardUh = String(srv.user_hash || '').trim();
-        const claimCount = Number(srv.claim_count || 0);
-        const expMs = Number(srv.expires_at_ms || rec.expires_at_ms || 0);
+        const sibSt = String(siblingSrv?.status || '').trim().toLowerCase();
+        const cardUh = String(srv.user_hash || siblingSrv?.user_hash || '').trim();
+        const claimCount = Math.max(
+          Number(srv.claims_count ?? srv.claim_count ?? 0),
+          Number(siblingSrv?.claims_count ?? siblingSrv?.claim_count ?? 0)
+        );
+        const expMs = Number(srv.expires_at_ms || siblingSrv?.expires_at_ms || rec.expires_at_ms || 0);
         const isBoundTelegramUh = Boolean(cardUh && !/^br_[0-9a-f]{24,32}$/i.test(cardUh));
         if ((claimCount > 0 || isBoundTelegramUh) && cardUh) {
           const existing = store.users[cardUh];
@@ -1220,7 +1304,11 @@ export function syncPendingTrustedClubCardPsks(opts: {
           if (rec.label) {
             saveAdminContactLabel(opts.vaultDir, cardUh, rec.label);
           }
-          if (isBoundTelegramUh || st === 'revoked' || st === 'burned' || (expMs > 0 && expMs <= nowMs)) {
+          if (
+            isBoundTelegramUh ||
+            ((st === 'revoked' || st === 'burned') && (!siblingSrv || sibSt === 'revoked' || sibSt === 'burned')) ||
+            (expMs > 0 && expMs <= nowMs)
+          ) {
             delete store.pending_invites[key];
             changed = true;
           }
@@ -1231,7 +1319,7 @@ export function syncPendingTrustedClubCardPsks(opts: {
           prunedCards.push(cid);
           changed = true;
         }
-      } else if (rec.expires_at_ms && rec.expires_at_ms > 0 && rec.expires_at_ms <= nowMs) {
+      } else if (!opts.serverListPossiblyTruncated || (rec.expires_at_ms && rec.expires_at_ms > 0 && rec.expires_at_ms <= nowMs)) {
         delete store.pending_invites[key];
         prunedCards.push(cid);
         changed = true;
@@ -3157,24 +3245,31 @@ async function main() {
           serverListPossiblyTruncated: paged.truncated,
         });
         let cardSync: { boundUsers: Array<{ card_id: string; user_hash: string }>; prunedCards: string[]; remainingPending: number } | null = null;
+        let cardSyncOk = false;
+        let cardPagedTruncated = false;
         try {
-          const cardsRes = await signedAdminFetch({
-            workerUrl,
-            method: 'GET',
-            apiPath: '/api/v1/admin/club-cards',
-            adminPrivKey32: pruneAdminPriv,
+          const cardPaged = await fetchAllClubCardsPaginated({
+            fetchPage: async (apiPath) => {
+              const r = await signedAdminFetch({
+                workerUrl,
+                method: 'GET',
+                apiPath,
+                adminPrivKey32: pruneAdminPriv,
+              });
+              return r.data;
+            },
           });
-          const srvCards = Array.isArray(cardsRes.data.cards)
-            ? (cardsRes.data.cards as Array<Record<string, unknown>>)
-            : [];
+          cardSyncOk = true;
+          cardPagedTruncated = cardPaged.truncated;
           cardSync = syncPendingTrustedClubCardPsks({
             vaultDir,
-            serverCards: srvCards,
+            serverCards: cardPaged.cards,
+            serverListPossiblyTruncated: cardPaged.truncated,
           });
         } catch {
-          // Non-fatal: club cards sync optional
+          // Non-fatal: keep onlineSynced=false so pending club-card PSKs stay protected
         }
-        onlineSynced = !paged.truncated;
+        onlineSynced = !paged.truncated && cardSyncOk && !cardPagedTruncated;
         syncSummary = {
           pages_fetched: paged.pagesFetched,
           server_invites_scanned: paged.invites.length,
@@ -3377,18 +3472,21 @@ async function main() {
         });
       }
       if (hasPendingClubCardInvitePsks(curStore)) {
-        const cardsRes = await signedAdminFetch({
-          workerUrl,
-          method: 'GET',
-          apiPath: '/api/v1/admin/club-cards',
-          adminPrivKey32: adminPriv,
+        const cardPaged = await fetchAllClubCardsPaginated({
+          fetchPage: async (apiPath) => {
+            const r = await signedAdminFetch({
+              workerUrl,
+              method: 'GET',
+              apiPath,
+              adminPrivKey32: adminPriv,
+            });
+            return r.data;
+          },
         });
-        const srvCards = Array.isArray(cardsRes.data.cards)
-          ? (cardsRes.data.cards as Array<Record<string, unknown>>)
-          : [];
         syncPendingTrustedClubCardPsks({
           vaultDir,
-          serverCards: srvCards,
+          serverCards: cardPaged.cards,
+          serverListPossiblyTruncated: cardPaged.truncated,
         });
       }
     } catch {
@@ -4689,6 +4787,11 @@ async function main() {
           'CLUB_CARD_INVALID_MULTI_CLAIM_REBIND: Ungebundene Clubkarte mit --require-telegram und --max-claims >= 2 wird vom Worker immer mit 403 abgelehnt. Bitte --tg-id angeben, --max-claims 1 nutzen oder --allow-unbound-browser setzen.'
         );
       }
+      if (!isBoundAccount && deviceTierArg === 'trusted' && maxClaimsArg !== 1) {
+        throw new Error(
+          'CLUB_CARD_TRUSTED_REQUIRES_SINGLE_CLAIM: Ungebundene --tier trusted Clubkarte ist nur mit --max-claims 1 erlaubt (kein unbegrenztes Teilen des user_psk). Für geteilte Karten --tier leaf nutzen oder --tg-id binden.'
+        );
+      }
 
       const escrowInfo = noEscrowFlag ? null : ensureAdminEscrowKeypair(vaultDir);
       const r2PublicUrl = resolveConfiguredR2PublicUrl(vaultDir, r2UrlArg);
@@ -4820,15 +4923,18 @@ async function main() {
               }),
           });
         } catch (publishErr) {
-          if (persistedCardPendingPsk) {
-            try {
-              removePendingTrustedInvitePsk(vaultDir, primaryCardId);
-            } catch {}
-          }
-          if (persistedCardUserPsk && freshCardPskB64u) {
-            try {
-              removeUserPskIfExact(vaultDir, resolvedUh, freshCardPskB64u);
-            } catch {}
+          // Only roll back pre-persisted PSK on definitive 4xx; keep on timeout/network abort/5xx!
+          if (isDefinitiveAdmin4xxError(publishErr)) {
+            if (persistedCardPendingPsk) {
+              try {
+                removePendingTrustedInvitePsk(vaultDir, primaryCardId);
+              } catch {}
+            }
+            if (persistedCardUserPsk && freshCardPskB64u) {
+              try {
+                removeUserPskIfExact(vaultDir, resolvedUh, freshCardPskB64u);
+              } catch {}
+            }
           }
           throw publishErr;
         }
@@ -4903,19 +5009,23 @@ async function main() {
     }
 
     if (sub === 'list-club-cards') {
-      const res = await signedAdminFetch({
-        workerUrl,
-        method: 'GET',
-        apiPath: '/api/v1/admin/club-cards',
-        adminPrivKey32: adminPriv,
+      const cardPaged = await fetchAllClubCardsPaginated({
+        fetchPage: async (apiPath) => {
+          const r = await signedAdminFetch({
+            workerUrl,
+            method: 'GET',
+            apiPath,
+            adminPrivKey32: adminPriv,
+          });
+          return r.data;
+        },
       });
-      const rawCards = Array.isArray(res.data.cards)
-        ? (res.data.cards as Array<Record<string, unknown>>)
-        : [];
+      const rawCards = cardPaged.cards;
       try {
         syncPendingTrustedClubCardPsks({
           vaultDir,
           serverCards: rawCards,
+          serverListPossiblyTruncated: cardPaged.truncated,
         });
       } catch {
         // Non-fatal: still list server club cards
@@ -4923,7 +5033,7 @@ async function main() {
       const localCards = loadClubCardsLocalStore(vaultDir);
       const contacts = loadAdminContactsMap(vaultDir);
       const visible = formatVisibleClubCardsList(rawCards, localCards, contacts);
-      console.log(JSON.stringify({ ok: true, cards: visible }, null, 2));
+      console.log(JSON.stringify({ ok: true, cards: visible, truncated: cardPaged.truncated }, null, 2));
       return;
     }
 

@@ -117,22 +117,25 @@
       );
     }
     const manifestRev = Number(manifestObj?.snapshot_rev ?? manifestObj?.snapshot_revision_id ?? 0);
-    const manifestEtag = `"tp-snap-v1-${manifestRev}-${Number(manifestObj?.key_version || 1)}"`;
+    const manifestEpoch = String(manifestObj?.db_epoch_id || "").trim();
+    const manifestEpochToken = manifestEpoch.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 64) || "default";
+    const manifestEtag = `"tp-snap-v1-${manifestEpochToken}-${manifestRev}-${Number(manifestObj?.key_version || 1)}"`;
+    const snapHeaders = {
+      "Cache-Control": "private, no-store",
+      "ETag": manifestEtag,
+      ...(manifestEpoch ? { "X-DB-Epoch-Id": manifestEpoch } : {}),
+    };
     if (ifNoneMatch && ifNoneMatch === manifestEtag) {
       return new Response(null, {
         status: 304,
-        headers: tpV1BuildHeaders(request, url, env, {
-          "Cache-Control": "private, no-store",
-          "ETag": manifestEtag,
-        }),
+        headers: tpV1BuildHeaders(request, url, env, snapHeaders),
       });
     }
     return new Response(manifestRaw, {
       status: 200,
       headers: tpV1BuildHeaders(request, url, env, {
         "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": "private, no-store",
-        "ETag": manifestEtag,
+        ...snapHeaders,
       }),
     });
   }

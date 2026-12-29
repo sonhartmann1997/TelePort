@@ -1214,10 +1214,7 @@ function tpV1InvalidateCatalogHeadCache() {
 
 async function tpV1GetCatalogHeadMeta(rawDb, fallbackCaller = null) {
   const now = Date.now();
-  if (tpV1CatalogHeadCache.expiresAt > now && tpV1CatalogHeadCache.db_epoch_id) {
-    return tpV1CatalogHeadCache;
-  }
-  if (
+  const hasFreshCallerMeta = Boolean(
     fallbackCaller &&
     typeof fallbackCaller === "object" &&
     String(fallbackCaller.db_epoch_id || "").trim() !== "" &&
@@ -1226,14 +1223,30 @@ async function tpV1GetCatalogHeadMeta(rawDb, fallbackCaller = null) {
     Number.isFinite(Number(fallbackCaller.catalog_revision_id)) &&
     Number(fallbackCaller.current_key_version || 0) >= 1 &&
     Number(fallbackCaller.min_write_key_version || 0) >= 1
-  ) {
+  );
+  if (hasFreshCallerMeta) {
+    const callerEpoch = String(fallbackCaller.db_epoch_id).trim();
+    const callerRev = Number(fallbackCaller.catalog_revision_id);
+    const callerKv = Number(fallbackCaller.current_key_version);
+    const callerMinKv = Number(fallbackCaller.min_write_key_version);
+    if (
+      tpV1CatalogHeadCache.db_epoch_id !== callerEpoch ||
+      tpV1CatalogHeadCache.catalog_head_rev !== callerRev ||
+      tpV1CatalogHeadCache.current_key_version !== callerKv ||
+      tpV1CatalogHeadCache.min_write_key_version !== callerMinKv
+    ) {
+      tpV1CatalogSnapRamCache.clear();
+    }
     tpV1CatalogHeadCache = {
       expiresAt: now + TP_V1_CATALOG_HEAD_TTL_MS,
-      db_epoch_id: String(fallbackCaller.db_epoch_id),
-      catalog_head_rev: Number(fallbackCaller.catalog_revision_id),
-      current_key_version: Number(fallbackCaller.current_key_version),
-      min_write_key_version: Number(fallbackCaller.min_write_key_version),
+      db_epoch_id: callerEpoch,
+      catalog_head_rev: callerRev,
+      current_key_version: callerKv,
+      min_write_key_version: callerMinKv,
     };
+    return tpV1CatalogHeadCache;
+  }
+  if (tpV1CatalogHeadCache.expiresAt > now && tpV1CatalogHeadCache.db_epoch_id) {
     return tpV1CatalogHeadCache;
   }
   if (typeof countD1Subrequest === "function") countD1Subrequest();
@@ -1242,12 +1255,24 @@ async function tpV1GetCatalogHeadMeta(rawDb, fallbackCaller = null) {
       "SELECT db_epoch_id, catalog_revision_id, current_key_version, min_write_key_version FROM system_meta WHERE id = 1"
     )
     .first();
+  const nextEpoch = String(meta?.db_epoch_id || fallbackCaller?.db_epoch_id || "ep_default");
+  const nextRev = Number(meta?.catalog_revision_id ?? fallbackCaller?.catalog_revision_id ?? 0);
+  const nextKv = Number(meta?.current_key_version || fallbackCaller?.current_key_version || 1);
+  const nextMinKv = Number(meta?.min_write_key_version || fallbackCaller?.min_write_key_version || 1);
+  if (
+    tpV1CatalogHeadCache.db_epoch_id !== nextEpoch ||
+    tpV1CatalogHeadCache.catalog_head_rev !== nextRev ||
+    tpV1CatalogHeadCache.current_key_version !== nextKv ||
+    tpV1CatalogHeadCache.min_write_key_version !== nextMinKv
+  ) {
+    tpV1CatalogSnapRamCache.clear();
+  }
   tpV1CatalogHeadCache = {
     expiresAt: now + TP_V1_CATALOG_HEAD_TTL_MS,
-    db_epoch_id: String(meta?.db_epoch_id || fallbackCaller?.db_epoch_id || "ep_default"),
-    catalog_head_rev: Number(meta?.catalog_revision_id ?? fallbackCaller?.catalog_revision_id ?? 0),
-    current_key_version: Number(meta?.current_key_version || fallbackCaller?.current_key_version || 1),
-    min_write_key_version: Number(meta?.min_write_key_version || fallbackCaller?.min_write_key_version || 1),
+    db_epoch_id: nextEpoch,
+    catalog_head_rev: nextRev,
+    current_key_version: nextKv,
+    min_write_key_version: nextMinKv,
   };
   return tpV1CatalogHeadCache;
 }

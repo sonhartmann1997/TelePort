@@ -1173,6 +1173,12 @@
     <link rel="preconnect" href="https://image.tmdb.org" crossorigin />
     <link rel="dns-prefetch" href="https://image.tmdb.org" />
     <title>TelePort – Film & Serien Mini-App</title>
+    <meta property="og:title" content="TelePort – Dein privates Kino" />
+    <meta property="og:description" content="Öffne deinen persönlichen TelePort-Zugang im Browser, auf Android oder am TV. Ohne Telegram durchstöberbar; zum Abspielen wird Telegram oder ein Haushalts-Host benötigt." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="TelePort – Dein privates Kino" />
+    <meta name="twitter:description" content="Privater Film- & Serien-Katalog mit Ende-zu-Ende-Verschlüsselung." />
     <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
     <!-- @TMA_STATIC_CSS_START -->
     <style>

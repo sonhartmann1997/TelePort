@@ -1953,11 +1953,13 @@ async function main() {
     assert.equal(snapManRes.json.admin_sig_b64u, signedMan42.admin_sig_b64u);
 
     const manEtag = snapManRes.headers.get('etag') || '';
-    assert.ok(manEtag.includes('tp-snap-v1-42-1'));
+    assert.ok(manEtag.includes('tp-snap-v1-ep_snap_kv-42-1'));
+    assert.equal(snapManRes.headers.get('x-db-epoch-id'), 'ep_snap_kv');
     const snap304Res = await callWorker('GET', '/api/v1/catalog/snapshot', {
       headers: { Authorization: `Bearer ${invitedUserToken}`, 'If-None-Match': manEtag },
     });
     assert.equal(snap304Res.status, 304);
+    assert.equal(snap304Res.headers.get('x-db-epoch-id'), 'ep_snap_kv');
 
     const snapPartRes = await callWorker('GET', '/api/v1/catalog/snapshot/tp-snap-0001.bin', {
       headers: { Authorization: `Bearer ${invitedUserToken}` },
@@ -6842,8 +6844,8 @@ async function main() {
       assert.equal(equalSemverRes.json.downloadPath, '/download/teleport.apk');
       assert.equal(
         equalSemverRes.headers.get('cache-control'),
-        'public, max-age=300',
-        '/api/apk/version Cache-Control TTL MUST match /download/teleport.apk (max-age=300)'
+        'public, max-age=60',
+        '/api/apk/version Cache-Control TTL MUST match /download/teleport.apk (max-age=60)'
       );
 
       // 21c. /download/teleport.apk redirect matches aligned Cache-Control TTL and configured latest-apk URL
@@ -6859,7 +6861,7 @@ async function main() {
         dlRedirectRes.headers.get('location'),
         'https://github.com/teleport-test/apk-equal-semver/releases/download/latest-apk/TelePort-Universal.apk'
       );
-      assert.equal(dlRedirectRes.headers.get('cache-control'), 'public, max-age=300');
+      assert.equal(dlRedirectRes.headers.get('cache-control'), 'public, max-age=60');
 
       // 21d. Malformed remote sha256 MUST be sanitized to null (never leaked raw to client)
       mockApkVersionHandler = () =>

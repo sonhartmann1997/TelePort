@@ -943,7 +943,8 @@ async function runTests(): Promise<void> {
       assert.equal(lockResult, 'reentrant_ok');
       assert.equal(fs.existsSync(lockPath), false, 'Advisory lockfile must be unlinked on release');
 
-      // Persist-Before-POST with automatic rollback on failed POST
+      // Persist-Before-POST: ambiguous network failure/5xx MUST keep pending PSK;
+      // definitive HTTP 4xx rejection MUST roll it back!
       const rollbackInvId = 'inv_rollback_test01';
       const rollbackPsk = new Uint8Array(crypto.randomBytes(32));
       let seenDuringPost = false;
@@ -967,10 +968,34 @@ async function runTests(): Promise<void> {
       }
       assert.equal(seenDuringPost, true, 'Pending PSK must already be persisted BEFORE POST runs');
       assert.equal(postFailed, true);
-      assert.equal(
+      assert.ok(
         loadUserPskStore(vaultDir).pending_invites[rollbackInvId],
+        'Ambiguous network failure/timeout must KEEP pre-persisted pending_invites entry for next online sync'
+      );
+
+      const rollback4xxId = 'inv_rollback_4xx_01';
+      let rejected4xx = false;
+      try {
+        await publishTrustedWelcomeInviteWithPrePersist({
+          vaultDir,
+          inviteId: rollback4xxId,
+          resolvedTargetUh: '',
+          userPskBytes: rollbackPsk,
+          reusedUserPsk: false,
+          label: 'Rollback4xxTest',
+          estimatedExpiresAtMs: Date.now() + 3600_000,
+          postInvite: async () => {
+            throw new Error('ADMIN_API_ERROR (HTTP 400): {"ok":false,"error":"INVALID_ENVELOPE"}');
+          },
+        });
+      } catch (err: any) {
+        rejected4xx = String(err?.message || '').includes('HTTP 400');
+      }
+      assert.equal(rejected4xx, true);
+      assert.equal(
+        loadUserPskStore(vaultDir).pending_invites[rollback4xxId],
         undefined,
-        'Failed POST must roll back pre-persisted pending_invites entry'
+        'Definitive HTTP 4xx rejection must roll back pre-persisted pending_invites entry'
       );
 
       // Paginated invite fetch iterates through multiple pages without silent truncation

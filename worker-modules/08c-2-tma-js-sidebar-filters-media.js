@@ -720,7 +720,7 @@
           try {
             const det = ev && ev.detail ? ev.detail : {};
             const chunkIdx = Number(det.chunkIndex || 0);
-            const totalLocal = Number(det.totalLocal || 0);
+            const totalLocal = Number(det.catalogCount ?? det.totalLocal ?? 0);
             if (totalLocal > 0 && (chunkIdx === 1 || !document.querySelector("#moviesGrid .movie-card"))) {
               if (state && state.currentView === "discover" && !state.isSearchMode && typeof loadDiscover === "function") {
                 loadDiscover(state.type, state.genreId, state.mode, state.sort);
@@ -838,7 +838,8 @@
           ) {
             const hasRenderedCards = Boolean(document.querySelector("#resultsGridContainer .card, #discoverGrid .card, #catalogGrid .card, .media-card"));
             const hasMountedVipEmpty = Boolean(document.getElementById("tpVipEmptyLibraryCard"));
-            if (!hasRenderedCards || hasMountedVipEmpty) {
+            const hasEpochOrDeletion = Boolean(syncDetail && (syncDetail.epochReset === true || Number(syncDetail.deleted || 0) > 0));
+            if (!hasRenderedCards || hasMountedVipEmpty || hasEpochOrDeletion) {
               try { loadDiscover(state.type, state.genreId, state.mode, state.sort); } catch (_de) {}
             }
           }
@@ -929,9 +930,19 @@
           }
         };
         const _prevTpOnCatalogSynced = window.__tpOnCatalogSynced;
-        window.__tpOnCatalogSynced = function(totalCatalogCount) {
+        window.__tpOnCatalogSynced = function(totalCatalogCount, meta) {
           if (typeof _prevTpOnCatalogSynced === "function") {
-            try { _prevTpOnCatalogSynced(totalCatalogCount); } catch (_e) {}
+            try { _prevTpOnCatalogSynced(totalCatalogCount, meta); } catch (_e) {}
+          }
+          const m = meta && typeof meta === "object" ? meta : {};
+          const didEpochReset = Boolean(m.epochReset);
+          const deletedCount = Number(m.deletedCount || 0);
+          const deletedIds = Array.isArray(m.deletedMediaIds) ? m.deletedMediaIds : [];
+          if (didEpochReset && typeof window.handleDbEpochResetUiCleanupClient === "function") {
+            try { window.handleDbEpochResetUiCleanupClient({ newEpoch: m.dbEpochId || "" }); } catch (_ee) {}
+          }
+          if (deletedIds.length > 0 && typeof window.purgeDeletedMediaFromLocalViewsClient === "function") {
+            try { window.purgeDeletedMediaFromLocalViewsClient(deletedIds); } catch (_pe) {}
           }
           if (typeof updateSyncBadge === "function") {
             try { updateSyncBadge(); } catch (_e) {}
@@ -941,11 +952,13 @@
             state &&
             state.currentView === "discover" &&
             typeof loadDiscover === "function" &&
-            Number(totalCatalogCount || 0) > 0
+            !didEpochReset &&
+            !document.getElementById("modalRoot")?.firstElementChild &&
+            (Number(totalCatalogCount || 0) > 0 || deletedCount > 0)
           ) {
             const hasRenderedCards = Boolean(document.querySelector("#resultsGridContainer .card, #discoverGrid .card, #catalogGrid .card, .media-card"));
             const hasMountedVipEmpty = Boolean(document.getElementById("tpVipEmptyLibraryCard"));
-            if (!hasRenderedCards || hasMountedVipEmpty) {
+            if (!hasRenderedCards || hasMountedVipEmpty || deletedCount > 0) {
               try { loadDiscover(state.type, state.genreId, state.mode, state.sort); } catch (_de) {}
             }
           }
@@ -3310,6 +3323,12 @@
         }
         const m = document.getElementById("modalRoot");
         if (m) tpClearElClient(m);
+        if (typeof window._tpResetK3MagicDeferredClient === "function") {
+          const accSysNow = typeof getTeleportSystemStatusClient === "function" ? getTeleportSystemStatusClient() : null;
+          if (!accSysNow || !accSysNow.keyReady) {
+            window._tpResetK3MagicDeferredClient();
+          }
+        }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -3498,13 +3517,19 @@
           );
           bodyHtml += '<div class="tp-acc-quick-grid">' +
             (accCanApproveOtherDevice
-              ? '<button type="button" class="btn green ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'pair_phone\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>Gerät verbinden</span></button>'
+              ? '<button type="button" class="btn green ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'pair_phone\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>Zweitgerät / TV koppeln</span></button>'
               : '<button type="button" class="btn green ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>' + (isTvDev ? 'Kopplungs-Code' : 'Dieses Gerät koppeln') + '</span></button>') +
             '<button type="button" class="btn ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + '<span>Meine Geräte</span></button>' +
           '</div>';
 
           // Einheitlicher Bereich: Zugangsdaten (Username & Passwort) + 2FA (nur Telegram-Konten) in einem Drawer
           const isTelegramFreeBr = Boolean(u.isV1Session && !u.telegramId);
+          const needsCurrentPwForChange = Boolean(u.hasPasswordAccount && (isTelegramFreeBr || !state.hasInitData));
+          if (isTelegramFreeBr && hasFilmKey) {
+            bodyHtml += '<div class="tp-acc-card" style="padding:10px 12px;border-color:rgba(56,189,248,0.28);background:rgba(14,165,233,0.08)">' +
+              '<p class="tp-acc-card-desc" style="margin:0;color:#bae6fd;line-height:1.45"><strong>Hinweis:</strong> Stöbern, Merkliste &amp; Sync funktionieren ohne Telegram. Zum direkten Abspielen von Videos brauchst du später Telegram (oder einen Haushalts-Host im WLAN).</p>' +
+            '</div>';
+          }
           bodyHtml += '<details id="tpAccSecDrawer" class="tp-acc-drawer" ontoggle="onToggleAccountDrawerClient(\\'sec\\',this)"' + (isSecOpen ? ' open' : '') + '>' +
             '<summary class="tp-acc-drawer-summary">' +
               '<span class="ui-inline">' + uiIcoClient("lock", "ui-ico-sm") + '<span>' + (isTelegramFreeBr ? 'Passwort-Login (Zero-Knowledge)' : 'Passwort-Login &amp; 2FA') + '</span></span>' +
@@ -3516,16 +3541,26 @@
             '<div class="tp-acc-drawer-body">' +
               '<div class="tp-acc-field-group">' +
                 '<div class="tp-acc-card-title" style="font-size:13px">' + (u.hasPasswordAccount ? 'Username &amp; Passwort ändern' : 'Passwort-Zugang einrichten') + '</div>' +
-                '<p class="tp-acc-card-desc">' + (isTelegramFreeBr
-                  ? 'Verschlüsselt deine Film-Schlüssel lokal im Browser — Passwort und Schlüssel verlassen dein Gerät nie im Klartext.'
-                  : 'Für direkten Login im Browser oder am TV ohne Telegram auf dem Zweitgerät.') + '</p>' +
-                '<input id="setAccUsernameInp" class="tma-input tp-acc-input" autocomplete="username" value="' + esc(u.customUsername || u.tgUsername || '') + '" placeholder="Username (3–32 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const p=document.getElementById(\\'setAccPasswordInp\\');if(p&&!p.value){if(typeof shouldUseAutoSpatialFocusClient===\\'function\\'&&shouldUseAutoSpatialFocusClient()&&typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitSaveAccountCredentials(document.getElementById(\\'saveAccCredsBtn\\'));}" />' +
-                '<div class="tp-acc-pwd-row">' +
-                  '<input id="setAccPasswordInp" class="tma-input tp-acc-input" type="password" autocomplete="new-password" placeholder="Neues Passwort (mind. 6 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitSaveAccountCredentials(document.getElementById(\\'saveAccCredsBtn\\'));}" />' +
-                  '<button type="button" class="btn tp-acc-eye-btn" aria-pressed="false" aria-label="Passwort ein-/ausblenden" onclick="togglePasswordVisibilityClient(\\'setAccPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
-                '</div>' +
-                '<button type="button" id="saveAccCredsBtn" class="btn blue ui-inline tp-acc-primary-cta" onclick="submitSaveAccountCredentials(this)">' + uiIcoClient("save", "ui-ico-sm") + '<span>Zugangsdaten speichern</span></button>' +
-                '<div id="setAccFeedback" class="tp-acc-feedback" style="color:#fbbf24"></div>' +
+                ((isTelegramFreeBr && isLeafAccDevice) ? (
+                  '<p class="tp-acc-card-desc" style="color:#fde68a;line-height:1.45">Dieses Gerät ist ein Zweitgerät (Abspielgerät/Leaf). Zum Einrichten oder Ändern des Passwort-Zugangs öffne TelePort bitte auf deinem Hauptgerät (Trusted).</p>'
+                ) : (
+                  '<p class="tp-acc-card-desc">' + (isTelegramFreeBr
+                    ? 'Verschlüsselt deine Film-Schlüssel lokal im Browser — Passwort und Schlüssel verlassen dein Gerät nie im Klartext.'
+                    : 'Für direkten Login im Browser oder am TV ohne Telegram auf dem Zweitgerät.') + '</p>' +
+                  '<input id="setAccUsernameInp" class="tma-input tp-acc-input" autocomplete="username" value="' + esc(u.customUsername || u.tgUsername || '') + '" placeholder="Username (3–32 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const p=document.getElementById(\\'setAccCurrentPasswordInp\\')||document.getElementById(\\'setAccPasswordInp\\');if(p&&!p.value){if(typeof shouldUseAutoSpatialFocusClient===\\'function\\'&&shouldUseAutoSpatialFocusClient()&&typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitSaveAccountCredentials(document.getElementById(\\'saveAccCredsBtn\\'));}" />' +
+                  (needsCurrentPwForChange
+                    ? '<div class="tp-acc-pwd-row">' +
+                        '<input id="setAccCurrentPasswordInp" class="tma-input tp-acc-input" type="password" autocomplete="current-password" placeholder="Aktuelles Passwort (zur Bestätigung)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const p=document.getElementById(\\'setAccPasswordInp\\');if(p&&!p.value)p.focus();else submitSaveAccountCredentials(document.getElementById(\\'saveAccCredsBtn\\'));}" />' +
+                        '<button type="button" class="btn tp-acc-eye-btn" aria-pressed="false" aria-label="Passwort ein-/ausblenden" onclick="togglePasswordVisibilityClient(\\'setAccCurrentPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
+                      '</div>'
+                    : '') +
+                  '<div class="tp-acc-pwd-row">' +
+                    '<input id="setAccPasswordInp" class="tma-input tp-acc-input" type="password" autocomplete="new-password" placeholder="Neues Passwort (mind. 6 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitSaveAccountCredentials(document.getElementById(\\'saveAccCredsBtn\\'));}" />' +
+                    '<button type="button" class="btn tp-acc-eye-btn" aria-pressed="false" aria-label="Passwort ein-/ausblenden" onclick="togglePasswordVisibilityClient(\\'setAccPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
+                  '</div>' +
+                  '<button type="button" id="saveAccCredsBtn" class="btn blue ui-inline tp-acc-primary-cta" onclick="submitSaveAccountCredentials(this)">' + uiIcoClient("save", "ui-ico-sm") + '<span>Zugangsdaten speichern</span></button>' +
+                  '<div id="setAccFeedback" class="tp-acc-feedback" style="color:#fbbf24"></div>'
+                )) +
               '</div>' +
               (isTelegramFreeBr ? '' : (
                 '<div class="tp-acc-divider"></div>' +

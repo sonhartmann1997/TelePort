@@ -2516,7 +2516,50 @@
           parts: cleanParts,
           admin_sig_b64u: adminSigB64u,
         };
+        const nextPartFiles = new Set();
+        for (const p of cleanParts) {
+          const f = String(p?.file || "").trim();
+          if (SNAP_PART_RE.test(f)) nextPartFiles.add(f);
+        }
+        for (const c of cleanChunks) {
+          const f = String(c?.file || "").trim();
+          if (SNAP_PART_RE.test(f)) nextPartFiles.add(f);
+        }
+        let prevPartFiles = new Set();
+        try {
+          if (prevRaw) {
+            const prevManifest = JSON.parse(prevRaw);
+            if (Array.isArray(prevManifest?.parts)) {
+              for (const p of prevManifest.parts) {
+                const f = String(p?.file || "").trim();
+                if (SNAP_PART_RE.test(f)) prevPartFiles.add(f);
+              }
+            }
+            if (Array.isArray(prevManifest?.chunks)) {
+              for (const c of prevManifest.chunks) {
+                const f = String(c?.file || "").trim();
+                if (SNAP_PART_RE.test(f)) prevPartFiles.add(f);
+              }
+            }
+          }
+        } catch {
+          prevPartFiles = new Set();
+        }
         await kvBinding.put(SNAP_MANIFEST_KV_ENTRY, JSON.stringify(cleanManifest));
+        if (typeof kvBinding.delete === "function") {
+          for (const oldFile of prevPartFiles) {
+            if (!nextPartFiles.has(oldFile)) {
+              try {
+                await kvBinding.delete(`tp_catalog_snapshot_v1:part:${oldFile}`);
+              } catch {
+                // ignore orphaned delete error
+              }
+            }
+          }
+        }
+        if (typeof tpV1InvalidateCatalogHeadCache === "function") {
+          tpV1InvalidateCatalogHeadCache();
+        }
         return tpV1JsonResponse(request, url, env, {
           ok: true,
           kind: "manifest",
@@ -2559,6 +2602,9 @@
         }
         if (typeof kvBinding.delete === "function") {
           await kvBinding.delete(SNAP_MANIFEST_KV_ENTRY);
+        }
+        if (typeof tpV1InvalidateCatalogHeadCache === "function") {
+          tpV1InvalidateCatalogHeadCache();
         }
         return tpV1JsonResponse(request, url, env, {
           ok: true,

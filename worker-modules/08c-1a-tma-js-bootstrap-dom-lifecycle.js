@@ -2509,6 +2509,7 @@
       });
 
       let _tpAutoVisibilityRecheckAt = 0;
+      let _tpAutoVisibilityCatalogSyncAt = 0;
       document.addEventListener("visibilitychange", function() {
         if (document.visibilityState !== "visible") return;
         if (window._tpDeviceRevokedState && window._tpDeviceRevokedState.revoked) return;
@@ -2524,6 +2525,18 @@
         if (clockSt && clockSt.active && !clockSt.checking) {
           _tpAutoVisibilityRecheckAt = now;
           recheckTelePortClockSkewClient(null);
+          return;
+        }
+        if (
+          now - _tpAutoVisibilityCatalogSyncAt >= 60000 &&
+          window.TelePortCatalog &&
+          typeof window.TelePortCatalog.syncCatalogDelta === "function" &&
+          window.TelePortKeyring &&
+          typeof window.TelePortKeyring.hasLiveAppKey === "function" &&
+          window.TelePortKeyring.hasLiveAppKey()
+        ) {
+          _tpAutoVisibilityCatalogSyncAt = now;
+          window.TelePortCatalog.syncCatalogDelta({ forceFull: false }).catch(() => {});
         }
       });
 

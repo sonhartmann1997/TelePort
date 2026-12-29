@@ -12,6 +12,10 @@
         stepStatus: "",
         feedback: "",
         feedbackKind: "",
+        feedbackErrorCode: "",
+        magicDeferred: false,
+        postUnlockTipsVisible: false,
+        postUnlockTipsShown: false,
         liveTicket: null,
         liveBusy: false,
         liveStatusText: "",
@@ -240,7 +244,89 @@
         return tpElClient("div", { "class": "tp-k3-sas3-strip", "aria-label": "Sicherheits-Symbole" }, chips);
       }
 
+      function requestPersistentStorageSafeClient() {
+        try {
+          if (typeof navigator !== "undefined" && navigator.storage && typeof navigator.storage.persist === "function") {
+            void navigator.storage.persist().catch(() => {});
+          }
+        } catch (_psErr) {}
+      }
+
+      function isIosSafariNonStandaloneClient() {
+        try {
+          const ua = String((navigator && navigator.userAgent) || "");
+          const isIos = /iPad|iPhone|iPod/i.test(ua) || (/Macintosh/i.test(ua) && Number(navigator.maxTouchPoints || 0) > 1);
+          if (!isIos) return false;
+          const isStandalone = Boolean(
+            (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) ||
+            navigator.standalone === true
+          );
+          return !isStandalone;
+        } catch (_ioErr) {
+          return false;
+        }
+      }
+
+      function extractK3ErrorCodeClient(err, res) {
+        return String(
+          (err && (err.errorCode || err.code)) ||
+          (res && (res.errorCode || res.error || res.code)) ||
+          ""
+        ).trim().toUpperCase();
+      }
+
+      function buildK3ErrorActionsNodeClient(errorCode, isMagicContext) {
+        const code = String(errorCode || "").trim().toUpperCase();
+        if (!code) return null;
+        const buttons = [];
+        const addBtn = (id, label, cls, onClick) => {
+          const b = tpElClient("button", { "type": "button", "id": id, "class": cls }, [label]);
+          b.addEventListener("click", onClick);
+          buttons.push(b);
+        };
+        const openExistingLogin = () => {
+          _tpK3OnboardingState.magicDeferred = true;
+          _tpK3OnboardingState.expanded = false;
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+          if (typeof state === "object" && state) state.loginModalTab = "password";
+          if (typeof openAccountModal === "function") openAccountModal();
+        };
+        const openCodeSheet = (tabName) => {
+          _tpK3OnboardingState.magicDeferred = true;
+          _tpK3OnboardingState.expanded = true;
+          _tpK3OnboardingState.activeTab = tabName || "pair";
+          _tpK3OnboardingState.feedback = "";
+          _tpK3OnboardingState.feedbackKind = "";
+          _tpK3OnboardingState.feedbackErrorCode = "";
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+        };
+        if (code === "INVITE_ALREADY_USED" || code === "INVITE_ALREADY_CLAIMED" || code === "INVITE_COMPLETED") {
+          addBtn("tpK3ErrLoginBtn", "Mit bestehendem Konto anmelden", "tp-k3-primary-btn is-full", openExistingLogin);
+          addBtn("tpK3ErrPairBtn", "Zweitgerät per 6-Ziffern-Code koppeln", "tp-k3-secondary-btn", () => openCodeSheet("pair"));
+        } else if (code === "TRUSTED_INVITE_REQUIRES_LIVE_PAIRING") {
+          addBtn("tpK3ErrLivePairBtn", "Zweitgerät per Code koppeln", "tp-k3-primary-btn is-full", () => openCodeSheet("pair"));
+          addBtn("tpK3ErrLoginBtn", "Mit Konto anmelden", "tp-k3-secondary-btn", openExistingLogin);
+        } else if (code === "INVITE_EXPIRED") {
+          if (isMagicContext) {
+            addBtn("tpK3ErrCodeBtn", "Neuen Code eingeben", "tp-k3-primary-btn is-full", () => openCodeSheet("code"));
+          }
+          addBtn("tpK3ErrLoginBtn", "Mit bestehendem Konto anmelden", "tp-k3-secondary-btn", openExistingLogin);
+        }
+        if (buttons.length === 0) return null;
+        return tpElClient("div", {
+          "class": "tp-k3-err-actions",
+          "style": "display:flex;flex-direction:column;gap:8px;margin-top:8px"
+        }, buttons);
+      }
+
       function handleK3OnboardingBackActionClient() {
+        if (_tpK3OnboardingState.postUnlockTipsVisible) {
+          _tpK3OnboardingState.postUnlockTipsVisible = false;
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            refreshTeleportStatusAmpelBannerClient();
+          }
+          return true;
+        }
         if (_tpK3OnboardingState.tofuCompare) {
           _tpK3OnboardingState.tofuCompare = null;
           _tpK3OnboardingState.tofuRetryMode = "";
@@ -276,6 +362,15 @@
 
       async function triggerK3CatalogTurboSyncAfterUnlockClient() {
         try {
+          if (typeof apiFetchJson === "function" && typeof API_BASE === "string" && API_BASE) {
+            try {
+              const meRes = await apiFetchJson(API_BASE + "/auth/me", { method: "GET" });
+              if (meRes && meRes.ok && meRes.user && typeof state === "object" && state) {
+                state.isAuthenticated = true;
+                state.authUser = meRes.user;
+              }
+            } catch (_meErr) {}
+          }
           if (typeof updateHeaderVipBadgeClient === "function") updateHeaderVipBadgeClient();
           if (typeof updateSyncBadge === "function") updateSyncBadge();
           if (window.TelePortCatalog && typeof window.TelePortCatalog.syncCatalogDelta === "function") {
@@ -300,6 +395,8 @@
         _tpK3OnboardingState.busy = true;
         _tpK3OnboardingState.feedback = "";
         _tpK3OnboardingState.feedbackKind = "";
+        _tpK3OnboardingState.feedbackErrorCode = "";
+        requestPersistentStorageSafeClient();
         if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
           refreshTeleportStatusAmpelBannerClient();
         }
@@ -307,8 +404,14 @@
           const res = await kr.redeemPendingMagicLink({ allowTofuReplace: Boolean(allowTofuReplace) });
           if (res && res.ok) {
             _tpK3OnboardingState.tofuCompare = null;
+            _tpK3OnboardingState.feedbackErrorCode = "";
             _tpK3OnboardingState.feedback = res.message || "Dein VIP-Kino ist startklar!";
             _tpK3OnboardingState.feedbackKind = "ok";
+            if (!_tpK3OnboardingState.postUnlockTipsShown && !res.alreadyActive) {
+              _tpK3OnboardingState.postUnlockTipsShown = true;
+              _tpK3OnboardingState.postUnlockTipsVisible = true;
+            }
+            requestPersistentStorageSafeClient();
             showHudToast(
               res.alreadyActive
                 ? "✓ Dein VIP-Zugang ist auf diesem Gerät bereits aktiv."
@@ -318,6 +421,7 @@
           } else {
             _tpK3OnboardingState.feedback = (res && res.message) || "Aktivierung fehlgeschlagen.";
             _tpK3OnboardingState.feedbackKind = "err";
+            _tpK3OnboardingState.feedbackErrorCode = extractK3ErrorCodeClient(null, res);
           }
         } catch (err) {
           if (err && err.code === "TOFU_ADMIN_KEY_MISMATCH" && err.details) {
@@ -331,6 +435,7 @@
           } else {
             _tpK3OnboardingState.feedback = (err && err.message) || "Aktivierung momentan nicht möglich.";
             _tpK3OnboardingState.feedbackKind = "err";
+            _tpK3OnboardingState.feedbackErrorCode = extractK3ErrorCodeClient(err, null);
           }
         } finally {
           _tpK3OnboardingState.busy = false;
@@ -447,6 +552,12 @@
                 }
                 scrubK3OnboardingSecretsClient();
                 _tpK3OnboardingState.expanded = false;
+                _tpK3OnboardingState.feedbackErrorCode = "";
+                requestPersistentStorageSafeClient();
+                if (!_tpK3OnboardingState.postUnlockTipsShown) {
+                  _tpK3OnboardingState.postUnlockTipsShown = true;
+                  _tpK3OnboardingState.postUnlockTipsVisible = true;
+                }
                 const okToast = verifyRes.status === "offline"
                   ? verifyRes.message
                   : (verifyRes.totalLocal > 0
@@ -460,6 +571,7 @@
               scrubK3OnboardingSecretsClient();
               _tpK3OnboardingState.feedback = res.message || "Gerät angemeldet — warte auf Freigabe im Setup Studio.";
               _tpK3OnboardingState.feedbackKind = "ok";
+              _tpK3OnboardingState.feedbackErrorCode = "";
               showHudToast("⏳ " + _tpK3OnboardingState.feedback);
             }
           } else if (res && res.requiresPassphrase) {
@@ -467,10 +579,12 @@
             _tpK3OnboardingState.stepStatus = "";
             _tpK3OnboardingState.feedback = res.message || "Bitte gib dein Backup-Passwort ein.";
             _tpK3OnboardingState.feedbackKind = "";
+            _tpK3OnboardingState.feedbackErrorCode = "";
           } else {
             _tpK3OnboardingState.stepStatus = "";
             _tpK3OnboardingState.feedback = (res && res.message) || "Schlüssel konnte nicht aktiviert werden.";
             _tpK3OnboardingState.feedbackKind = "err";
+            _tpK3OnboardingState.feedbackErrorCode = extractK3ErrorCodeClient(null, res);
           }
         } catch (err) {
           _tpK3OnboardingState.stepStatus = "";
@@ -485,6 +599,7 @@
           } else {
             _tpK3OnboardingState.feedback = (err && err.message) || "Import fehlgeschlagen.";
             _tpK3OnboardingState.feedbackKind = "err";
+            _tpK3OnboardingState.feedbackErrorCode = extractK3ErrorCodeClient(err, null);
           }
         } finally {
           _tpK3OnboardingState.passphraseValue = "";
@@ -878,8 +993,120 @@
         const kr = window.TelePortKeyring || null;
         if (!kr) return null;
         if (window.TelePortNative) return null;
-        const pendingMagic = typeof kr.getPendingMagicLink === "function" ? kr.getPendingMagicLink() : null;
+        const rawPendingMagic = typeof kr.getPendingMagicLink === "function" ? kr.getPendingMagicLink() : null;
+        const pendingMagic = _tpK3OnboardingState.magicDeferred ? null : rawPendingMagic;
         const hasKeyReady = Boolean(st && st.keyReady);
+        const isTvOuter = Boolean(
+          (document.body && document.body.getAttribute("data-device") === "tv") ||
+          (typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient())
+        );
+        if (_tpK3OnboardingState.postUnlockTipsVisible && hasKeyReady) {
+          const isLeafAfterUnlock = Boolean(
+            (typeof kr.isLeafDevice === "function" && kr.isLeafDevice()) ||
+            (typeof kr.hasUserPrivateKey === "function" && kr.hasUserPrivateKey() && typeof kr.hasUserPsk === "function" && !kr.hasUserPsk())
+          );
+          const uAfter = (typeof state === "object" && state && state.authUser) || {};
+          const needsPasswordSave = Boolean(!uAfter.hasPasswordAccount && !isLeafAfterUnlock && !isTvOuter);
+          const canSelfPairSecond = Boolean(!isTvOuter && !isLeafAfterUnlock);
+          const tipChildren = [
+            tpElClient("div", { "class": "tp-k3-header-bar" }, [
+              tpElClient("div", { "class": "tp-k3-brand-lockup" }, [
+                tpElClient("div", { "class": "tp-k3-crest is-vip", "aria-hidden": "true" }, [buildK3IconSvgClient("vault", 20)]),
+                tpElClient("div", { "class": "tp-k3-title-block" }, [
+                  tpElClient("div", { "class": "tp-k3-kicker-line" }, [
+                    tpElClient("span", { "class": "tp-k3-welcome-badge" }, ["★ Aktiv"]),
+                    tpElClient("span", { "class": "tp-k3-kicker-accent is-vip" }, ["Katalog lädt im Hintergrund"])
+                  ]),
+                  tpElClient("h2", { "class": "tp-k3-title" }, ["Willkommen bei TelePort!"])
+                ])
+              ])
+            ]),
+            tpElClient("p", { "class": "tp-k3-subtitle" }, [
+              "Stöbern & Merkliste funktionieren sofort ohne Telegram. Zum Abspielen von Videos brauchst du später Telegram (oder einen Haushalts-Host im WLAN)."
+            ])
+          ];
+          if (isIosSafariNonStandaloneClient()) {
+            tipChildren.push(
+              tpElClient("div", { "class": "tp-k3-inapp-guide", "role": "note" }, [
+                tpElClient("div", { "class": "tp-k3-inapp-arrow" }, ["iPhone / iPad-Tipp: Zum Home-Bildschirm"]),
+                tpElClient("div", null, ["Tippe in Safari auf Teilen → „Zum Home-Bildschirm“, damit dein Zugang nicht nach 7 Tagen gelöscht wird."])
+              ])
+            );
+          }
+          const actionCol = [];
+          if (needsPasswordSave) {
+            const pwBtn = tpElClient("button", {
+              "type": "button",
+              "id": "tpK3PostUnlockSavePwBtn",
+              "class": "tp-k3-primary-btn is-full"
+            }, ["Konto sichern (Username & Passwort)"]);
+            pwBtn.addEventListener("click", () => {
+              _tpK3OnboardingState.postUnlockTipsVisible = false;
+              if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+              if (typeof state === "object" && state) state.accountSecurityOpen = true;
+              if (typeof openAccountModal === "function") openAccountModal();
+            });
+            actionCol.push(pwBtn);
+          }
+          if (canSelfPairSecond) {
+            const pairBtn = tpElClient("button", {
+              "type": "button",
+              "id": "tpK3PostUnlockPairSecondBtn",
+              "class": needsPasswordSave ? "tp-k3-secondary-btn" : "tp-k3-primary-btn is-full"
+            }, ["Zweitgerät / TV selbst koppeln"]);
+            pairBtn.addEventListener("click", () => {
+              _tpK3OnboardingState.postUnlockTipsVisible = false;
+              if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+              if (typeof openTeleportV1FromAccountModalClient === "function") {
+                openTeleportV1FromAccountModalClient("pair_phone");
+              }
+            });
+            actionCol.push(pairBtn);
+          }
+          const doneBtn = tpElClient("button", {
+            "type": "button",
+            "id": "tpK3PostUnlockDoneBtn",
+            "class": actionCol.length > 0 ? "tp-k3-footer-link" : "tp-k3-primary-btn is-full"
+          }, ["Fertig · Katalog ansehen"]);
+          doneBtn.addEventListener("click", () => {
+            _tpK3OnboardingState.postUnlockTipsVisible = false;
+            if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+          });
+          actionCol.push(doneBtn);
+          tipChildren.push(
+            tpElClient("div", { "style": "display:flex;flex-direction:column;gap:8px;margin-top:4px" }, actionCol)
+          );
+          const tipsCard = tpElClient("section", {
+            "id": "tpK3PostUnlockTipsCard",
+            "class": "tp-k3-onboard-card tp-k3-welcome-card is-sheet",
+            "aria-label": "Willkommen bei TelePort"
+          }, tipChildren);
+          const tipsBackdrop = tpElClient("div", {
+            "id": "tpK3SheetBackdrop",
+            "class": "tp-k3-sheet-backdrop",
+            "role": "dialog",
+            "aria-modal": "true",
+            "aria-label": "Willkommen bei TelePort"
+          }, [tipsCard]);
+          tipsBackdrop.addEventListener("click", (ev) => {
+            if (ev.target === tipsBackdrop) {
+              _tpK3OnboardingState.postUnlockTipsVisible = false;
+              if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+            }
+          });
+          setTimeout(() => {
+            const focusId = needsPasswordSave
+              ? "tpK3PostUnlockSavePwBtn"
+              : (canSelfPairSecond ? "tpK3PostUnlockPairSecondBtn" : "tpK3PostUnlockDoneBtn");
+            const el = document.getElementById(focusId);
+            if (!el) return;
+            if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+              try { jumpSpatialFocus(el, false); } catch (_fe) {}
+            }
+            try { el.focus({ preventScroll: true }); } catch (_fe2) {}
+          }, 35);
+          return tipsBackdrop;
+        }
         if (!pendingMagic && hasKeyReady) {
           _tpK3OnboardingState.expanded = false;
           return null;
@@ -947,7 +1174,7 @@
           } else {
             cardChildren.push(
               tpElClient("p", { "class": "tp-k3-subtitle" }, [
-                "Tippe unten auf den Button, um dein privates VIP-Kino direkt auf diesem Gerät zu aktivieren."
+                "Starte sofort ohne Telegram — Stöbern & Sync klappen direkt. Zum Abspielen von Videos brauchst du später Telegram (oder einen Haushalts-Host im WLAN)."
               ])
             );
             const tofuNode = buildK3TofuCompareNodeClient();
@@ -958,12 +1185,45 @@
                 "type": "button",
                 "id": "tpK3MagicStartBtn",
                 "class": "tp-k3-primary-btn is-full"
-              }, [_tpK3OnboardingState.busy ? "Aktiviere dein VIP-Kino…" : "Mein VIP-Kino jetzt starten"]);
+              }, [_tpK3OnboardingState.busy ? "Aktiviere dein VIP-Kino…" : "Ohne Telegram weiter · VIP starten"]);
               startBtn.disabled = Boolean(_tpK3OnboardingState.busy);
               startBtn.addEventListener("click", () => {
                 void runK3MagicLinkStartClient(false);
               });
               cardChildren.push(startBtn);
+              const altRowChildren = [];
+              if (!isTv && !(typeof state === "object" && state && state.isAuthenticated)) {
+                const tgStartBtn = tpElClient("button", {
+                  "type": "button",
+                  "id": "tpK3MagicTgStartBtn",
+                  "class": "tp-k3-footer-link"
+                }, ["Mit Telegram starten"]);
+                tgStartBtn.addEventListener("click", () => {
+                  _tpK3OnboardingState.magicDeferred = true;
+                  if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+                  if (typeof state === "object" && state) state.loginModalTab = "telegram";
+                  if (typeof openAccountModal === "function") openAccountModal();
+                });
+                altRowChildren.push(tgStartBtn);
+              }
+              const haveAccBtn = tpElClient("button", {
+                "type": "button",
+                "id": "tpK3MagicHaveAccountBtn",
+                "class": "tp-k3-footer-link"
+              }, ["Ich habe schon ein Konto"]);
+              haveAccBtn.addEventListener("click", () => {
+                _tpK3OnboardingState.magicDeferred = true;
+                if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+                if (typeof state === "object" && state) state.loginModalTab = "password";
+                if (typeof openAccountModal === "function") openAccountModal();
+              });
+              altRowChildren.push(haveAccBtn);
+              cardChildren.push(
+                tpElClient("div", {
+                  "class": "tp-k3-sheet-footer",
+                  "style": "margin-top:8px;justify-content:center;gap:16px;flex-wrap:wrap"
+                }, altRowChildren)
+              );
             }
             if (_tpK3OnboardingState.feedback) {
               cardChildren.push(
@@ -972,6 +1232,10 @@
                   "role": "status"
                 }, [_tpK3OnboardingState.feedback])
               );
+              const errActions = _tpK3OnboardingState.feedbackKind === "err"
+                ? buildK3ErrorActionsNodeClient(_tpK3OnboardingState.feedbackErrorCode, true)
+                : null;
+              if (errActions) cardChildren.push(errActions);
             }
           }
           cardChildren.push(
@@ -1494,6 +1758,10 @@
               "role": "status"
             }, [_tpK3OnboardingState.feedback])
           );
+          const errActionsSheet = _tpK3OnboardingState.feedbackKind === "err"
+            ? buildK3ErrorActionsNodeClient(_tpK3OnboardingState.feedbackErrorCode, false)
+            : null;
+          if (errActionsSheet) rootChildren.push(errActionsSheet);
         }
 
         rootChildren.push(
@@ -1528,5 +1796,22 @@
         return true;
       }
       window.mountK3VipOnboardingBannerClient = mountK3VipOnboardingBannerClient;
+      window._tpResetK3MagicDeferredClient = function() {
+        if (!_tpK3OnboardingState.magicDeferred) return;
+        _tpK3OnboardingState.magicDeferred = false;
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          refreshTeleportStatusAmpelBannerClient();
+        }
+      };
+      if (typeof window.addEventListener === "function") {
+        window.addEventListener("hashchange", function() {
+          if (_tpK3OnboardingState.magicDeferred) {
+            _tpK3OnboardingState.magicDeferred = false;
+            if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+              refreshTeleportStatusAmpelBannerClient();
+            }
+          }
+        });
+      }
 
 

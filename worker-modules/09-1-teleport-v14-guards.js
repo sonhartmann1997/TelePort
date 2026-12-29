@@ -406,6 +406,8 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
       kdf_salt_b64u TEXT NOT NULL DEFAULT '',
       encrypted_vault_envelope_b64u TEXT NOT NULL DEFAULT '',
       envelope_version INTEGER NOT NULL DEFAULT 1,
+      failed_attempts INTEGER NOT NULL DEFAULT 0,
+      locked_until_ms INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE
@@ -521,6 +523,16 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         "is_writable",
         "ALTER TABLE storage_channels ADD COLUMN is_writable INTEGER NOT NULL DEFAULT 1",
       ],
+      [
+        "br_password_accounts",
+        "failed_attempts",
+        "ALTER TABLE br_password_accounts ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0",
+      ],
+      [
+        "br_password_accounts",
+        "locked_until_ms",
+        "ALTER TABLE br_password_accounts ADD COLUMN locked_until_ms INTEGER NOT NULL DEFAULT 0",
+      ],
     ];
 
     for (const [tbl, col, sql] of additiveAlters) {
@@ -588,11 +600,35 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
       if (typeof rawDb.batch === "function") {
         await tpV1RunD1BatchWithRetry(rawDb, rbStmts);
       } else {
-        for (const stmt of rbStmts) {
+        const bodyStmts = rbStmts.slice(1);
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        await rawDb.prepare("PRAGMA foreign_keys = OFF").run();
+        try {
+          for (const stmt of bodyStmts) {
+            if (typeof countD1Subrequest === "function") countD1Subrequest();
+            await stmt.run();
+          }
+        } finally {
           if (typeof countD1Subrequest === "function") countD1Subrequest();
-          await stmt.run();
+          await rawDb.prepare("PRAGMA foreign_keys = ON").run();
         }
       }
+    }
+    if (existingObjects.has("club_cards")) {
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        await rawDb
+          .prepare(
+            "UPDATE club_cards SET paired_card_id = card_id || '_fb' WHERE (paired_card_id IS NULL OR paired_card_id = '') AND card_id NOT LIKE '%\\_fb' ESCAPE '\\' AND EXISTS (SELECT 1 FROM club_cards fb WHERE fb.card_id = club_cards.card_id || '_fb' AND fb.user_hash = club_cards.user_hash)"
+          )
+          .run();
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        await rawDb
+          .prepare(
+            "UPDATE club_cards SET paired_card_id = substr(card_id, 1, length(card_id) - 3) WHERE (paired_card_id IS NULL OR paired_card_id = '') AND card_id LIKE '%\\_fb' ESCAPE '\\' AND EXISTS (SELECT 1 FROM club_cards pr WHERE pr.card_id = substr(club_cards.card_id, 1, length(club_cards.card_id) - 3) AND pr.user_hash = club_cards.user_hash)"
+          )
+          .run();
+      } catch {}
     }
     if (existingObjects.has("club_cards") && !existingObjects.has("idx_club_cards_paired")) {
       try {

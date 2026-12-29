@@ -108,8 +108,21 @@
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ username })
               });
-            } catch (_lpErr) {}
-            if (loginParams && loginParams.ok && loginParams.accountType === "br" && loginParams.kdfSaltB64u) {
+            } catch (_lpErr) {
+              if (fb) {
+                fb.style.color = "#f87171";
+                fb.textContent = "❌ Login-Prüfung fehlgeschlagen (Netzwerk/Server). Bitte kurz warten und erneut versuchen.";
+              }
+              return;
+            }
+            if (!loginParams || !loginParams.ok) {
+              if (fb) {
+                fb.style.color = "#f87171";
+                fb.textContent = "❌ " + ((loginParams && loginParams.error) || "Anmeldeparameter konnten nicht geladen werden.");
+              }
+              return;
+            }
+            if (loginParams.accountType === "br" && loginParams.kdfSaltB64u) {
               isZkFlow = true;
               if (fb) { fb.style.color = "#fbbf24"; fb.textContent = "⏳ Leite Zero-Knowledge-Beweis lokal ab..."; }
               preparedZk = await window.TelePortKeyring.prepareZeroKnowledgePasswordLogin(
@@ -180,6 +193,9 @@
           closeAccountModalClient(false);
           if (isZkFlow) {
             window._tpStatusBannerDismissed = false;
+            if (window.TelePortKeyring && typeof window.TelePortKeyring.refreshMyEnvelopes === "function") {
+              window.TelePortKeyring.refreshMyEnvelopes({ force: true }).catch(() => {});
+            }
             if (typeof syncDeviceOnboardingAutoCheckClient === "function") {
               try { syncDeviceOnboardingAutoCheckClient(); } catch (_ac) {}
             }
@@ -227,19 +243,27 @@
         if (authActionInFlight) return;
         const uInp = document.getElementById("setAccUsernameInp") || document.getElementById("loginUsernameInp");
         const pInp = document.getElementById("setAccPasswordInp") || document.getElementById("loginPasswordInp");
+        const curPInp = document.getElementById("setAccCurrentPasswordInp");
         const fb = document.getElementById("setAccFeedback") || document.getElementById("loginModalFeedback");
         const targetBtn = btnEl || document.getElementById("saveAccCredsBtn") || document.getElementById("submitWebLoginBtn");
         const customUsername = (uInp ? uInp.value : "").trim();
         const password = pInp ? pInp.value : "";
+        const currentPassword = curPInp ? curPInp.value : "";
         if (!customUsername || password.length < 6) {
           if (fb) { fb.style.color = "#f87171"; fb.textContent = "⚠️ Username (mind. 3 Zeichen) und Passwort (mind. 6 Zeichen) erforderlich."; }
+          return;
+        }
+        const isBrV1Account = Boolean(state.authUser && state.authUser.isV1Session && !state.authUser.telegramId);
+        const needsCurrentPw = Boolean(state.authUser && state.authUser.hasPasswordAccount && (isBrV1Account || !state.hasInitData));
+        if (needsCurrentPw && !currentPassword) {
+          if (fb) { fb.style.color = "#f87171"; fb.textContent = "⚠️ Zum Ändern des Passworts bitte zuerst dein aktuelles Passwort eingeben."; }
+          if (curPInp) { try { curPInp.focus(); } catch (_e) {} }
           return;
         }
         authActionInFlight = true;
         if (typeof tpSetButtonBusyClient === "function") {
           tpSetButtonBusyClient(targetBtn, true, "Wird gesendet…");
         }
-        const isBrV1Account = Boolean(state.authUser && state.authUser.isV1Session && !state.authUser.telegramId);
         if (fb) {
           fb.style.color = "#fbbf24";
           fb.textContent = isBrV1Account
@@ -247,18 +271,50 @@
             : "⏳ Verschlüssele Passwort (PBKDF2-SHA256) & sichere Account...";
         }
         try {
-          let payloadBody = { customUsername, password };
+          let payloadBody = needsCurrentPw
+            ? { customUsername, password, currentPassword }
+            : { customUsername, password };
           if (isBrV1Account) {
             if (!window.TelePortKeyring || typeof window.TelePortKeyring.exportZeroKnowledgePasswordBundle !== "function") {
               if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ Krypto-Modul ist nicht bereit. Bitte Seite neu laden."; }
               return;
+            }
+            let currentAuthProofB64u = "";
+            if (needsCurrentPw) {
+              if (!state.authUser || !state.authUser.customUsername || typeof window.TelePortKeyring.prepareZeroKnowledgePasswordLogin !== "function") {
+                if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ Aktueller Benutzername fehlt. Bitte neu laden und erneut versuchen."; }
+                return;
+              }
+              const curUserForProof = String(state.authUser.customUsername).trim();
+              const curLp = await apiFetchJson(API_BASE + "/auth/login-params", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ username: curUserForProof })
+              });
+              if (!curLp || !curLp.ok || curLp.accountType !== "br" || !curLp.kdfSaltB64u) {
+                if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ Aktuelle Anmeldeparameter konnten nicht geladen werden."; }
+                return;
+              }
+              const curPrep = await window.TelePortKeyring.prepareZeroKnowledgePasswordLogin(
+                curUserForProof,
+                currentPassword,
+                curLp.kdfSaltB64u
+              );
+              try {
+                currentAuthProofB64u = curPrep.authProofB64u;
+              } finally {
+                if (curPrep && typeof curPrep.dispose === "function") {
+                  try { curPrep.dispose(); } catch (_cd) {}
+                }
+              }
             }
             const zkBundle = await window.TelePortKeyring.exportZeroKnowledgePasswordBundle(customUsername, password);
             payloadBody = {
               customUsername,
               kdfSaltB64u: zkBundle.kdfSaltB64u,
               authProofB64u: zkBundle.authProofB64u,
-              encryptedVaultEnvelopeB64u: zkBundle.encryptedVaultEnvelopeB64u
+              encryptedVaultEnvelopeB64u: zkBundle.encryptedVaultEnvelopeB64u,
+              ...(currentAuthProofB64u ? { currentAuthProofB64u } : {})
             };
           }
           const r = await apiFetchJson(API_BASE + "/auth/set-account", {
@@ -270,6 +326,8 @@
             if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + (r?.error || "Speichern fehlgeschlagen."); }
             return;
           }
+          if (curPInp) curPInp.value = "";
+          if (pInp) pInp.value = "";
           if (r.sessionToken) {
             sessionToken = r.sessionToken;
             if (typeof tpSafeLocalStorageSetClient === "function") {

@@ -329,8 +329,12 @@ export async function exportCatalogSnapshot(opts: ExportSnapshotOptions): Promis
   const appKey = loadAppKey(opts);
   const nowMs = opts.nowMs ?? Date.now();
   try {
-    const { parts, totalItems } = await packEncryptedCatalogChunks(opts, appKey, outDir, nowMs);
-    const manifest: CatalogSnapshotManifest = {
+    const { parts, r2Chunks, totalItems } = await packEncryptedCatalogChunks(opts, appKey, outDir, nowMs);
+    let adminSeed: Uint8Array | null = null;
+    if (opts.adminKeyFile || opts.vaultDir) {
+      adminSeed = loadAdminEd25519Seed(opts);
+    }
+    const baseManifest: CatalogSnapshotManifest = {
       version: 1,
       envelope_version: '0x02',
       key_version: opts.keyVersion,
@@ -340,8 +344,37 @@ export async function exportCatalogSnapshot(opts: ExportSnapshotOptions): Promis
       created_at_ms: nowMs,
       parts,
     };
-    fs.writeFileSync(path.join(outDir, 'tp-snap-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-    return manifest;
+    let manifestToWrite: Record<string, unknown> = baseManifest as unknown as Record<string, unknown>;
+    if (adminSeed && r2Chunks.length > 0) {
+      try {
+        const r2Paths = await deriveR2SnapshotPaths(appKey, opts.snapshotRevisionId);
+        const signed = signR2SnapshotManifest(
+          {
+            schema: 1,
+            snapshot_rev: opts.snapshotRevisionId,
+            key_version: opts.keyVersion,
+            chunk_prefix: r2Paths.chunkPrefix,
+            db_epoch_id: opts.dbEpochId,
+            total_items: totalItems,
+            created_at_ms: nowMs,
+            chunks: r2Chunks,
+          },
+          adminSeed
+        );
+        manifestToWrite = {
+          ...baseManifest,
+          ...signed,
+          parts,
+        };
+      } finally {
+        adminSeed.fill(0);
+      }
+    }
+    writeSnapshotFileAtomic0600(
+      path.join(outDir, 'tp-snap-manifest.json'),
+      `${JSON.stringify(manifestToWrite, null, 2)}\n`
+    );
+    return manifestToWrite as unknown as CatalogSnapshotManifest;
   } finally {
     appKey.fill(0);
   }
@@ -566,7 +599,7 @@ if (isDirectExecution) {
   let vaultDir: string | undefined;
   let keyVersion = 1;
   let snapshotRevisionId = 1;
-  let dbEpochId = `ep_${new Date().toISOString().slice(0, 10).replace(/-/g, '_')}_snap`;
+  let dbEpochId = `ep_${new Date().toISOString().slice(0, 10).replace(/-/g, '_')}_${crypto.randomBytes(3).toString('hex')}`;
   let appKeyFile: string | undefined;
   let adminKeyFile: string | undefined;
   let mapInvalidIds = false;
@@ -672,6 +705,7 @@ if (isDirectExecution) {
       snapshotRevisionId,
       dbEpochId,
       appKeyFile,
+      adminKeyFile,
       mapInvalidIds,
       itemsPerPart,
       onProgress,

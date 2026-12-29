@@ -1339,7 +1339,7 @@ class VipKeysMixin:
         binding_row = Adw.ActionRow(
             title=GLib.markup_escape_text("Bindung: Ohne Telegram (Abspielgerät / Browser-Konto)"),
             subtitle=GLib.markup_escape_text(
-                "Freunde können diese Clubkarte direkt ohne Telegram-Konto einlösen (Abspielgerät ohne Zweitgerät-Kopplung; Passwort-Login für br_-Konten folgt)."
+                "Freunde können diese Clubkarte direkt ohne Telegram-Konto einlösen (Zero-Knowledge Passwort-Login im Browser verfügbar)."
             ),
         )
         binding_pill = Gtk.Label(label="Ohne Telegram", valign=Gtk.Align.CENTER)
@@ -1352,9 +1352,22 @@ class VipKeysMixin:
         grp_guard = Adw.PreferencesGroup(
             title=GLib.markup_escape_text("Schutz & Gültigkeit (optional)"),
             description=GLib.markup_escape_text(
-                "0 bei Ablauf/Einlösungen = unbegrenzt gültig. Nur das erste Admin-Konto benötigt Telegram."
+                "0 bei Ablauf/Einlösungen = unbegrenzt gültig. Nur das erste Admin-Konto benötigt Telegram (zum direkten Abspielen wird später Telegram oder Haushalts-LAN benötigt)."
             ),
         )
+
+        card_preset_row = Adw.ActionRow(
+            title=GLib.markup_escape_text("Empfohlene Vorlage wählen"),
+            subtitle=GLib.markup_escape_text("Stellt Schutz, Zweitgerät-Kopplung & Laufzeit sinnvoll ein"),
+        )
+        card_preset_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        btn_preset_personal = Gtk.Button(label="Persönlich (1× Trusted)")
+        btn_preset_personal.add_css_class("suggested-action")
+        btn_preset_shared = Gtk.Button(label="Geteilt (Leaf · 90T)")
+        card_preset_box.append(btn_preset_personal)
+        card_preset_box.append(btn_preset_shared)
+        card_preset_row.add_suffix(card_preset_box)
+        grp_guard.add(card_preset_row)
 
         sw_require_tg = Adw.SwitchRow(
             title=GLib.markup_escape_text("Telegram-Pflicht bei Ersteinlösung"),
@@ -1491,6 +1504,25 @@ class VipKeysMixin:
         tg_id_row.connect("changed", _update_binding_preview)
         sw_require_tg.connect("notify::active", _update_binding_preview)
         sw_card_trusted.connect("notify::active", _update_binding_preview)
+
+        def _apply_preset_personal(_b: Gtk.Button) -> None:
+            tg_id_row.set_text("")
+            sw_require_tg.set_active(False)
+            sw_card_trusted.set_active(True)
+            max_claims_row.set_value(1)
+            exp_days_row.set_value(0)
+            _update_binding_preview()
+
+        def _apply_preset_shared(_b: Gtk.Button) -> None:
+            tg_id_row.set_text("")
+            sw_require_tg.set_active(False)
+            sw_card_trusted.set_active(False)
+            max_claims_row.set_value(4)
+            exp_days_row.set_value(90)
+            _update_binding_preview()
+
+        btn_preset_personal.connect("clicked", _apply_preset_personal)
+        btn_preset_shared.connect("clicked", _apply_preset_shared)
         _update_binding_preview()
 
         def _on_submit(_w: Gtk.Widget) -> None:
@@ -1513,6 +1545,11 @@ class VipKeysMixin:
             if (not tg_val) and require_tg and max_claims >= 2:
                 status_lbl.set_markup(
                     f"<span color='#e05d5d'>{GLib.markup_escape_text('Ungültige Kombination: Ungebundene Clubkarte mit Telegram-Pflicht und ≥2 Geräten wird vom Server immer abgelehnt (403). Bitte Telegram-ID angeben, Max. Einlösungen auf 1 setzen oder Telegram-Pflicht deaktivieren.')}</span>"
+                )
+                return
+            if (not tg_val) and card_tier == "trusted" and max_claims != 1:
+                status_lbl.set_markup(
+                    f"<span color='#e05d5d'>{GLib.markup_escape_text('Sicherheitsschutz: Eine ungebundene Hauptgerät-Clubkarte (trusted / Zweitgerät-Kopplung) ist nur mit Max. Einlösungen = 1 erlaubt. Für mehrere Personen bitte Hauptgerät ausschalten (Abspielgerät) oder an eine Telegram-ID binden.')}</span>"
                 )
                 return
             safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", name).strip("_")[:24] or "vip"

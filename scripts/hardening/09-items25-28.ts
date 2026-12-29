@@ -1127,8 +1127,7 @@ export function testItem28Paket5AndroidFireTvHardening(): void {
       authClientSrc.includes('private fun isDeviceOnlyRevokedResponse(') &&
       authClientSrc.includes('wrapped_app_key_b64u') &&
       authClientSrc.includes('reqBuilder.header("X-Teleport-Session", bearerToken)') &&
-      authClientSrc.includes('shouldAutoRotateOnDeviceError(attempt, claimResp.statusCode, claimJson)') &&
-      authClientSrc.includes('shouldAutoRotateOnDeviceError(attempt, rawResp.statusCode, json)') &&
+      authClientSrc.includes('executeWithDeviceRevokedAutoRotation(') &&
       authClientSrc.includes('DEVICE_ID_CONFLICT') &&
       authClientSrc.includes('DEVICE_ID_ALREADY_REVOKED') &&
       authClientSrc.includes('DEVICE_REVOKED') &&
@@ -1163,7 +1162,8 @@ export function testItem28Paket5AndroidFireTvHardening(): void {
       localDbSrc.includes('commitVerifiedSnapshotAtomically(') &&
       localDbSrc.includes('private suspend fun streamStaticSnapshotPartToFileAndVerifySha256(') &&
       localDbSrc.includes('val staticPartNameRegex = Regex("^tp-snap-\\\\d{4}\\\\.bin$")') &&
-      localDbSrc.includes('if ((!isEpochChange && snapRev <= currentLastRev) || snapRev <= 0L || parts.length() == 0) return null'),
+      localDbSrc.includes('if (!TeleportCryptoV2.verifyR2SnapshotManifest(parsedStaticManifest, pinnedAdminPub))') &&
+      localDbSrc.includes('if ((!isEpochChange && snapRev <= currentLastRev) || snapRev <= 0L || verifiedChunks.isEmpty()) return null'),
     'TeleportLocalCatalogDb.kt must zeroize fallback keystore snapshots, unify revocation codes, atomically commit verified R2/static epoch changes, enforce anti-rollback, and stream static snapshot parts with SHA-256 verification'
   );
   const r2HydrateSlice = localDbSrc.slice(

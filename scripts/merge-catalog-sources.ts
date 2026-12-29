@@ -264,13 +264,13 @@ export async function mergeCatalogFiles(opts: MergeCatalogOptions): Promise<Merg
                 updated_at: srcTs,
                 is_deleted: 0,
                 deleted_at: 0,
-                max_tombstone_at: 0,
+                max_tombstone_at: -1,
                 sourcesByKey: new Map(),
               };
               sourcesMap.set(epBucketKey, epBucket);
-            } else if (srcTs < epBucket.max_tombstone_at) {
+            } else if (srcTs <= epBucket.max_tombstone_at) {
               continue;
-            } else if (srcTs >= epBucket.updated_at) {
+            } else if (srcTs > epBucket.max_tombstone_at && srcTs >= epBucket.updated_at) {
               epBucket.tmdb_id = srcRow.tmdbId;
               epBucket.updated_at = srcTs;
               epBucket.is_deleted = 0;

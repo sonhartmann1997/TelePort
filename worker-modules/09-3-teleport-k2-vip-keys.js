@@ -1022,6 +1022,19 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
     if (rawPairedCardId && (!TP_K2_CARD_ID_RE.test(rawPairedCardId) || rawPairedCardId === cardId)) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_PAIRED_CARD_ID" }, 400);
     }
+    if (
+      deviceTierRaw === "trusted" &&
+      tpK2IsBrowserDerivedUserHash(userHash) &&
+      maxClaims !== 1
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "CLUB_CARD_TRUSTED_REQUIRES_SINGLE_CLAIM" },
+        400
+      );
+    }
     const targetRole = deviceTierRaw === "trusted" ? "trusted" : "member";
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const existingCardUser = await rawDb
@@ -1196,19 +1209,70 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
     );
   }
 
-  // 9. GET /api/v1/admin/club-cards — List VIP Club Cards (metadata only, zero secrets)
+  // 9. GET /api/v1/admin/club-cards — List VIP Club Cards with keyset cursor pagination (metadata only, zero secrets)
   if (method === "GET" && pathname === "/api/v1/admin/club-cards") {
+    if (typeof tpV14EnsureAdditiveSchema === "function") {
+      await tpV14EnsureAdditiveSchema(rawDb);
+    }
+    const statusFilter = String(url.searchParams.get("status") || "all").trim().toLowerCase();
+    const validStatuses = new Set(["active", "revoked", "burned"]);
+    const rawLimit = Number(url.searchParams.get("limit") || 200);
+    const pageLimit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(500, Math.floor(rawLimit)) : 200;
+    const rawBeforeTs = url.searchParams.get("before_created_at_ms");
+    const beforeCreatedAtMs =
+      rawBeforeTs !== null && rawBeforeTs !== "" && Number.isFinite(Number(rawBeforeTs))
+        ? Math.floor(Number(rawBeforeTs))
+        : null;
+    const beforeCardId = String(url.searchParams.get("before_card_id") || "").trim();
+    const hasCursor = beforeCreatedAtMs !== null && beforeCreatedAtMs > 0;
+    const fetchLimit = pageLimit + 1;
+
+    const whereClauses = [];
+    const bindVals = [];
+    let paramIdx = 1;
+    if (validStatuses.has(statusFilter)) {
+      whereClauses.push(`status = ?${paramIdx++}`);
+      bindVals.push(statusFilter);
+    }
+    if (hasCursor) {
+      if (beforeCardId) {
+        whereClauses.push(
+          `(created_at_ms < ?${paramIdx} OR (created_at_ms = ?${paramIdx} AND card_id < ?${paramIdx + 1}))`
+        );
+        bindVals.push(beforeCreatedAtMs, beforeCardId);
+        paramIdx += 2;
+      } else {
+        whereClauses.push(`created_at_ms < ?${paramIdx++}`);
+        bindVals.push(beforeCreatedAtMs);
+      }
+    }
+    const whereSql = whereClauses.length > 0 ? ` WHERE ${whereClauses.join(" AND ")}` : "";
+    const limitParam = `?${paramIdx}`;
+    bindVals.push(fetchLimit);
+
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const res = await rawDb
       .prepare(
-        "SELECT card_id, user_hash, device_tier, paired_card_id, failed_attempts, status, created_at_ms, last_used_at_ms, expires_at_ms, max_claims, claims_count, require_telegram FROM club_cards ORDER BY created_at_ms DESC LIMIT 200"
+        `SELECT card_id, user_hash, device_tier, paired_card_id, failed_attempts, status, created_at_ms, last_used_at_ms, expires_at_ms, max_claims, claims_count, require_telegram FROM club_cards${whereSql} ORDER BY created_at_ms DESC, card_id DESC LIMIT ${limitParam}`
       )
+      .bind(...bindVals)
       .all();
+    const allRows = Array.isArray(res?.results) ? res.results : [];
+    const hasMore = allRows.length > pageLimit;
+    const pageRows = hasMore ? allRows.slice(0, pageLimit) : allRows;
+    const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
+    const nextCursor =
+      hasMore && lastRow
+        ? {
+            before_created_at_ms: Number(lastRow.created_at_ms || 0),
+            before_card_id: String(lastRow.card_id || ""),
+          }
+        : null;
     return tpV1JsonResponse(
       request,
       url,
       env,
-      { ok: true, cards: Array.isArray(res?.results) ? res.results : [] },
+      { ok: true, cards: pageRows, has_more: hasMore, next_cursor: nextCursor },
       200,
       { "Cache-Control": "private, no-store" }
     );
@@ -2939,14 +3003,35 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       );
     }
 
-    // Check active device quota BEFORE mutating D1 via rebindTx
+    // Check active device quota + Trusted PSK conflict guard BEFORE mutating D1 via rebindTx
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const cardDevQuota = await rawDb
       .prepare(
-        "SELECT COUNT(1) AS active_cnt FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2"
+        "SELECT COUNT(1) AS active_cnt, (SELECT COUNT(1) FROM recovery_vaults WHERE user_hash = ?1) AS has_vault, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id != ?2) AS total_other_devs FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2"
       )
       .bind(effectiveCheckUserHash, deviceId)
       .first();
+    const isExistingCardUserWithPsk =
+      Number(cardDevQuota?.total_other_devs || 0) > 0 ||
+      Number(cardDevQuota?.has_vault || 0) > 0;
+    const isSameUserExistingCard = pendingRebindAuth === null && !tpK2IsBrowserDerivedUserHash(userHash);
+    if (
+      String(row.device_tier || "leaf").trim().toLowerCase() === "trusted" &&
+      !isSameUserExistingCard &&
+      isExistingCardUserWithPsk
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "TRUSTED_INVITE_REQUIRES_LIVE_PAIRING",
+          requires_live_pairing: true,
+        },
+        409
+      );
+    }
     if (Number(cardDevQuota?.active_cnt || 0) >= TP_V1_MAX_ACTIVE_DEVICES) {
       return tpV1JsonResponse(
         request,

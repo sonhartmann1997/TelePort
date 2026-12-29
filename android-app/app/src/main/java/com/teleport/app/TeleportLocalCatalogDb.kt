@@ -1143,6 +1143,17 @@ class TeleportLocalCatalogDb(
                         cursorMediaId = ""
                         cursorSourcesRev = 0L
                         currentEtag = ""
+                        val postResetSnap = tryHydrateFromSnapshotChain(
+                            origin = origin,
+                            currentLastRev = 0L,
+                            onProgress = onProgress
+                        )
+                        if (postResetSnap != null && postResetSnap.snapshotRevisionId > 0L) {
+                            totalUpserted += postResetSnap.itemsUpserted
+                            meta = getSyncMeta()
+                            cursorRev = postResetSnap.snapshotRevisionId
+                            cursorMediaId = ""
+                        }
                         continue
                     }
                 }
@@ -1200,6 +1211,7 @@ class TeleportLocalCatalogDb(
             val bodyJson = pageResp.json
             val responseEtag = pageResp.etag ?: bodyJson.optString("etag", "").trim()
             val serverEpochId = bodyJson.optString("db_epoch_id", "").trim()
+                .ifEmpty { pageResp.dbEpochHeader?.trim().orEmpty() }
 
             // Check if db_epoch_id changed -> wipe ONLY media_catalog + FTS5 + media_sources, keep watch_progress + watchlist!
             if (serverEpochId.isNotEmpty() && meta.dbEpochId != serverEpochId) {
@@ -1208,11 +1220,22 @@ class TeleportLocalCatalogDb(
                     epochResetOccurred = true
                     meta = getSyncMeta()
                     if (cursorRev > 0L || cursorMediaId.isNotEmpty()) {
-                        // Restart pagination from (0, "") under the new epoch
+                        // Restart pagination from (0, "") under the new epoch (trying snapshot chain first)
                         cursorRev = 0L
                         cursorMediaId = ""
                         cursorSourcesRev = 0L
                         currentEtag = ""
+                        val postResetSnap = tryHydrateFromSnapshotChain(
+                            origin = origin,
+                            currentLastRev = 0L,
+                            onProgress = onProgress
+                        )
+                        if (postResetSnap != null && postResetSnap.snapshotRevisionId > 0L) {
+                            totalUpserted += postResetSnap.itemsUpserted
+                            meta = getSyncMeta()
+                            cursorRev = postResetSnap.snapshotRevisionId
+                            cursorMediaId = ""
+                        }
                         continue
                     }
                 }
@@ -1512,6 +1535,43 @@ class TeleportLocalCatalogDb(
      * constant RAM (< 15 MB) + SHA-256 verification, decrypts `0x02`, commits chunk-by-chunk in
      * SQLCipher transactions (+ FTS5), and updates `local_sync_meta.last_revision_id` ONLY after 100% pass.
      */
+    private suspend fun verifyExpectedWorkerDbEpoch(
+        origin: String,
+        expectedEpoch: String,
+        localEpoch: String,
+        cursorRev: Long
+    ): Boolean {
+        val cleanExpected = expectedEpoch.trim()
+        val cleanLocal = localEpoch.trim()
+        if (cleanExpected.isEmpty() || cleanLocal.isEmpty() || cleanExpected == cleanLocal) {
+            return true
+        }
+        return try {
+            val checkUrl = Uri.parse("$origin/api/catalog/sync").buildUpon()
+                .appendQueryParameter("cursor_rev", cursorRev.coerceAtLeast(0L).toString())
+                .appendQueryParameter("limit", "1")
+                .appendQueryParameter("db_epoch_id", cleanLocal)
+                .build()
+                .toString()
+            val resp = fetchSyncPageWithExponentialBackoff(
+                url = checkUrl,
+                ifNoneMatchEtag = null,
+                serverOrigin = origin
+            )
+            val headerEpoch = resp.dbEpochHeader?.trim().orEmpty()
+            if (headerEpoch.isNotEmpty()) {
+                headerEpoch == cleanExpected
+            } else if (resp.statusCode in 200..299) {
+                val bodyEpoch = resp.json?.optString("db_epoch_id", "")?.trim().orEmpty()
+                bodyEpoch.isNotEmpty() && bodyEpoch == cleanExpected
+            } else {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private suspend fun tryHydrateFromR2Snapshot(
         origin: String,
         currentLastRev: Long,
@@ -1569,6 +1629,13 @@ class TeleportLocalCatalogDb(
                 TeleportCryptoV2.parseR2SnapshotManifestJson(manifestBodyText)
             } catch (_: Exception) {
                 return null
+            }
+            val existingEpochForR2 = getSyncMeta().dbEpochId.trim()
+            val r2Epoch = parsedManifest.dbEpochId?.trim().orEmpty()
+            if (existingEpochForR2.isNotEmpty() && r2Epoch.isNotEmpty() && existingEpochForR2 != r2Epoch) {
+                if (!verifyExpectedWorkerDbEpoch(origin, r2Epoch, existingEpochForR2, currentLastRev)) {
+                    return null
+                }
             }
 
             // If manifest uses a newer key_version we don't have yet, silently refresh envelopes once on IO
@@ -2724,30 +2791,48 @@ class TeleportLocalCatalogDb(
             if (manifestResp.statusCode !in 200..299 || manifestResp.bodyText.isBlank()) {
                 return null
             }
-            val manifest = JSONObject(manifestResp.bodyText)
-            if (manifest.optInt("version", 0) != 1) return null
-            val snapKv = manifest.optInt("key_version", 1).coerceAtLeast(1)
-            val snapRev = manifest.optLong("snapshot_revision_id", 0L)
-            val snapEpoch = manifest.optString("db_epoch_id", "").trim()
-            val totalEstimate = manifest.optInt("total_items", 0)
-            val parts = manifest.optJSONArray("parts") ?: return null
-            if (parts.length() > 100) return null
+            val pinnedAdminPub = keystoreVault.getTofuConfig()?.adminEd25519PubkeyB64u?.trim()
+                ?: run {
+                    val snap = keystoreVault.getSnapshot()
+                    try {
+                        snap.adminEd25519PubkeyB64u?.trim()
+                    } finally {
+                        snap.zeroizeSensitiveCopies()
+                    }
+                }
+            if (pinnedAdminPub.isNullOrBlank()) return null
+            val parsedStaticManifest = try {
+                TeleportCryptoV2.parseR2SnapshotManifestJson(manifestResp.bodyText)
+            } catch (_: Exception) {
+                return null
+            }
+            if (!TeleportCryptoV2.verifyR2SnapshotManifest(parsedStaticManifest, pinnedAdminPub)) {
+                return null
+            }
+            if (parsedStaticManifest.schema != 1) return null
+            val snapKv = parsedStaticManifest.keyVersion.coerceAtLeast(1)
+            val snapRev = parsedStaticManifest.snapshotRev
+            val snapEpoch = parsedStaticManifest.dbEpochId?.trim().orEmpty()
+            val totalEstimate = parsedStaticManifest.totalItems ?: parsedStaticManifest.chunks.sumOf { it.count }
+            val verifiedChunks = parsedStaticManifest.chunks
+            if (verifiedChunks.size > 100) return null
             val existingEpoch = getSyncMeta().dbEpochId.trim()
             if (existingEpoch.isNotEmpty() && snapEpoch.isEmpty()) return null
             val isEpochChange = existingEpoch.isNotEmpty() && snapEpoch.isNotEmpty() && existingEpoch != snapEpoch
-            if ((!isEpochChange && snapRev <= currentLastRev) || snapRev <= 0L || parts.length() == 0) return null
+            if ((!isEpochChange && snapRev <= currentLastRev) || snapRev <= 0L || verifiedChunks.isEmpty()) return null
+            if (isEpochChange && !verifyExpectedWorkerDbEpoch(origin, snapEpoch, existingEpoch, currentLastRev)) {
+                return null
+            }
 
             val appKey = liveAppKeys[snapKv] ?: return null
             data class StaticPartSpec(val file: String, val expectedSha: String, val estBytes: Long)
-            val partSpecs = ArrayList<StaticPartSpec>(parts.length())
-            for (pIdx in 0 until parts.length()) {
-                val partObj = parts.optJSONObject(pIdx) ?: return null
-                val file = partObj.optNonNullString("file", "").trim()
+            val partSpecs = ArrayList<StaticPartSpec>(verifiedChunks.size)
+            for (ch in verifiedChunks) {
+                val file = ch.file.trim()
                 if (!staticPartNameRegex.matches(file)) return null
-                val expectedSha = partObj.optNonNullString("sha256_b64u", "").trim()
-                    .ifEmpty { partObj.optNonNullString("sha256", "").trim() }
+                val expectedSha = ch.sha256B64u.trim()
                 if (expectedSha.isEmpty()) return null
-                val rawEstBytes = partObj.optLong("bytes", MAX_STATIC_SNAPSHOT_PART_BYTES)
+                val rawEstBytes = ch.bytes
                 val estBytes = if (rawEstBytes <= 0L) {
                     MAX_STATIC_SNAPSHOT_PART_BYTES
                 } else {
@@ -3177,10 +3262,20 @@ class TeleportLocalCatalogDb(
                 val updatedAt = item.optLong("updated_at", System.currentTimeMillis())
 
                 if (isDeleted == 1) {
-                    // Tombstone (is_deleted / deleted_at): delete from local catalog + FTS5 + media_sources
+                    // Tombstone (is_deleted / deleted_at): delete from local catalog + FTS5 + media_sources (+ legacy tv_/s_ alias)
+                    val aliasMediaId = when {
+                        mediaId.startsWith("tv_") -> "s_${mediaId.removePrefix("tv_")}"
+                        mediaId.startsWith("s_") -> "tv_${mediaId.removePrefix("s_")}"
+                        else -> null
+                    }
                     db.delete("media_catalog", "media_id = ?", arrayOf(mediaId))
                     deleteCatalogFtsEntry(db, mediaId)
                     db.delete("media_sources", "media_id = ?", arrayOf(mediaId))
+                    if (aliasMediaId != null) {
+                        db.delete("media_catalog", "media_id = ?", arrayOf(aliasMediaId))
+                        deleteCatalogFtsEntry(db, aliasMediaId)
+                        db.delete("media_sources", "media_id = ?", arrayOf(aliasMediaId))
+                    }
                     deleted++
                     if (revisionId > maxRev || (revisionId == maxRev && mediaId > maxMediaIdAtRev)) {
                         maxRev = revisionId

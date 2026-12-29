@@ -158,6 +158,10 @@ export class TelePortCatalogSyncEngine {
         void this.handleEpochChangeIfNeeded(nextEpoch)
           .then((didReset) => {
             if (didReset && this.hasDecryptableLiveAppKey()) {
+              if (this.syncInFlight) {
+                this.pendingAutoResyncAfterInFlight = true;
+                return null;
+              }
               return this.syncCatalogDelta({ forceFull: false });
             }
             return null;
@@ -750,7 +754,7 @@ export class TelePortCatalogSyncEngine {
     const lastDeltaSyncAt = Number(await this.getMetaValue<number>('last_delta_sync_at', 0));
     const hasNativePaired = Boolean(this.isNativeBridgeActive() && nativeStatus?.paired);
     const hasSyncAuth = Boolean(hasNativePaired || hasLocalKey || this.keyring.getSessionToken());
-    const DELTA_SYNC_BOOT_COOLDOWN_MS = 120_000;
+    const DELTA_SYNC_BOOT_COOLDOWN_MS = 30_000;
     const isFreshWithinCooldown = Boolean(
       this.catalogMap.size > 0 &&
         !wasIncomplete &&
@@ -1745,7 +1749,7 @@ export class TelePortCatalogSyncEngine {
     }
 
     // --- Priority 2: Silent Static-Assets / KV Snapshot Fallback ---
-    if (!snapshotApplied && cursorRev === 0 && this.hasDecryptableLiveAppKey() && typeof fetch === 'function') {
+    if (!snapshotApplied && (cursorRev === 0 || opts.forceFull === true) && this.hasDecryptableLiveAppKey() && typeof fetch === 'function') {
       try {
         let snapSource: 'asset' | 'kv' | null = null;
         let snapRes: Response | null = null;
@@ -1799,6 +1803,8 @@ export class TelePortCatalogSyncEngine {
           }
           const snapKv = Number(snapManifest?.key_version || 1);
           const snapRev = Number(snapManifest?.snapshot_rev ?? snapManifest?.snapshot_revision_id ?? 0);
+          const snapEpochId = String(snapManifest?.db_epoch_id || '').trim();
+          const isSnapEpochChange = Boolean(snapEpochId && dbEpochId && snapEpochId !== dbEpochId);
           const snapParts: Array<{ file: string; sha256: string; item_count: number }> =
             Array.isArray(snapManifest?.chunks) && snapManifest.chunks.length > 0
               ? snapManifest.chunks.map((c) => ({
@@ -1813,12 +1819,19 @@ export class TelePortCatalogSyncEngine {
                     item_count: Number(p.item_count || 0),
                   }))
                 : [];
-          if ((snapManifest?.schema === 1 || snapManifest?.version === 1) && snapRev > cursorRev && snapParts.length > 0) {
+          if ((snapManifest?.schema === 1 || snapManifest?.version === 1) && (isSnapEpochChange || snapRev > cursorRev || opts.forceFull === true) && snapParts.length > 0) {
+            const snapEpochConfirmed = isSnapEpochChange
+              ? await this.verifyExpectedWorkerDbEpoch(snapEpochId, dbEpochId, cursorRev, opts.signal)
+              : true;
+            if (!snapEpochConfirmed) {
+              throw new Error('SNAPSHOT_EPOCH_NOT_CONFIRMED_BY_WORKER');
+            }
             const snapKeyEntry = this.keyring.getLiveAppKey(snapKv);
             if (snapKeyEntry && snapKeyEntry.keyBytes) {
               const snapKeyCopy = new Uint8Array(snapKeyEntry.keyBytes);
               try {
-                let loadedParts = 0;
+                const stagedSnapBatches: DecryptedCatalogEntry[][] = [];
+                const seenSnapIds = new Set<string>();
                 for (let pIdx = 0; pIdx < snapParts.length; pIdx++) {
                   const part = snapParts[pIdx];
                   if (!part || !/^tp-snap-\d{4}\.bin$/.test(String(part.file || ''))) {
@@ -1894,8 +1907,17 @@ export class TelePortCatalogSyncEngine {
                       genres_norm: searchable.genresNorm,
                       year_str: searchable.yearStr,
                     };
+                    seenSnapIds.add(entry.media_id);
                     snapUpserts.push(entry);
                   }
+                  stagedSnapBatches.push(snapUpserts);
+                }
+                if (isSnapEpochChange && snapEpochId) {
+                  const didReset = await this.handleEpochChangeIfNeeded(snapEpochId);
+                  if (didReset) epochResetOccurred = true;
+                }
+                let loadedParts = 0;
+                for (const snapUpserts of stagedSnapBatches) {
                   if (snapUpserts.length > 0) {
                     await this.storage.applyCatalogBatch(snapUpserts, []);
                     for (const entry of snapUpserts) {
@@ -1930,10 +1952,23 @@ export class TelePortCatalogSyncEngine {
                     snapshotRev: snapRev,
                   });
                 }
+                if (!isSnapEpochChange && seenSnapIds.size > 0 && this.catalogMap.size > seenSnapIds.size) {
+                  const staleDeleteIds: string[] = [];
+                  for (const [localId, localEntry] of this.catalogMap.entries()) {
+                    if (!seenSnapIds.has(localId) && Number(localEntry?.revision_id || 0) <= snapRev) {
+                      staleDeleteIds.push(localId);
+                    }
+                  }
+                  if (staleDeleteIds.length > 0) {
+                    await this.storage.applyCatalogBatch([], staleDeleteIds);
+                    for (const delId of staleDeleteIds) this.catalogMap.delete(delId);
+                    totalDeleted += staleDeleteIds.length;
+                  }
+                }
                 cursorRev = snapRev;
                 cursorId = '';
                 savedEtag = '';
-                if (snapManifest.db_epoch_id) dbEpochId = String(snapManifest.db_epoch_id);
+                if (snapEpochId) dbEpochId = snapEpochId;
                 const snapMetaUpdates: Array<[string, string | number | boolean | null]> = [
                   ['catalog_cursor_rev', cursorRev],
                   ['catalog_cursor_id', ''],

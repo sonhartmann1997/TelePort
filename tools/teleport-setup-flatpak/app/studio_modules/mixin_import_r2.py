@@ -1287,16 +1287,49 @@ class ImportR2Mixin:
             # The snapshot represents the CURRENT D1 head so the next delta at (d1_head + 1)
             # is never skipped by `WHERE revision_id > snapshot_rev`.
             d1_head = max(0, int(start_rev) - 1)
-            snap_rev = d1_head if d1_head >= 1 else 1
+            prev_snap_state = self._load_r2_snapshot_state(vault_dir=vault_dir) if hasattr(self, "_load_r2_snapshot_state") else {}
+            prev_snap_rev = int((prev_snap_state or {}).get("snapshot_rev") or 0)
+            snap_rev = max(d1_head if d1_head >= 1 else 1, prev_snap_rev + 1 if (d1_head == 0 or d1_head < prev_snap_rev) else 1)
+
+            def _resolve_or_rotate_d1_epoch_id() -> str:
+                if db_name:
+                    rc_e, out_e = self._exec_quiet_host(
+                        [
+                            "npx", "-y", "wrangler", "d1", "execute", db_name, "--remote",
+                            "--json", "--command", "SELECT db_epoch_id FROM system_meta WHERE id = 1;",
+                        ],
+                        repo_dir,
+                        timeout=20,
+                    )
+                    if rc_e == 0 and out_e:
+                        try:
+                            s_out = str(out_e)
+                            arr_start = s_out.find("[")
+                            arr_end = s_out.rfind("]")
+                            raw_json = s_out[arr_start : arr_end + 1] if (arr_start >= 0 and arr_end > arr_start) else s_out
+                            data_e = json.loads(raw_json)
+                            if isinstance(data_e, list) and data_e:
+                                rows_e = data_e[0].get("results") or []
+                                if rows_e and str(rows_e[0].get("db_epoch_id") or "").strip():
+                                    return str(rows_e[0]["db_epoch_id"]).strip()
+                        except Exception as exc_e:
+                            self._append_r2_snap_log(f"⚠️ Konnte D1 db_epoch_id nicht lesen ({exc_e}) — prüfe system_meta.")
+                    else:
+                        self._append_r2_snap_log("⚠️ D1 db_epoch_id Abfrage fehlgeschlagen — nutze fallback-Epoche (bitte anschließend D1-Stand prüfen).")
+                return f"ep_{time.strftime('%Y_%m_%d')}_{secrets.token_hex(3)}"
+
+            snap_epoch_id = _resolve_or_rotate_d1_epoch_id()
 
             def _align_empty_d1_meta_to_snap_rev() -> Tuple[bool, str]:
-                if d1_head != 0 or not db_name:
+                if d1_head != 0 and snap_rev <= d1_head:
                     return True, ""
-                init_epoch = f"ep_{time.strftime('%Y_%m_%d')}_{secrets.token_hex(3)}"
+                if not db_name:
+                    return True, ""
                 safe_kv = max(1, int(kv))
+                safe_epoch = re.sub(r"[^A-Za-z0-9_.-]", "", snap_epoch_id)[:64] or f"ep_{time.strftime('%Y_%m_%d')}_{secrets.token_hex(3)}"
                 bump_sql = (
                     "INSERT INTO system_meta (id, db_epoch_id, catalog_revision_id, current_key_version, min_write_key_version, updated_at) "
-                    f"VALUES (1, '{init_epoch}', {int(snap_rev)}, {safe_kv}, {safe_kv}, (CAST(strftime('%s','now') AS INTEGER) * 1000)) "
+                    f"VALUES (1, '{safe_epoch}', {int(snap_rev)}, {safe_kv}, {safe_kv}, (CAST(strftime('%s','now') AS INTEGER) * 1000)) "
                     f"ON CONFLICT(id) DO UPDATE SET "
                     f"catalog_revision_id = MAX(catalog_revision_id, {int(snap_rev)}), "
                     "db_epoch_id = CASE WHEN TRIM(COALESCE(db_epoch_id, '')) = '' THEN excluded.db_epoch_id ELSE db_epoch_id END, "
@@ -1325,7 +1358,7 @@ class ImportR2Mixin:
                         "⚠️ Hinweis: Öffentliche R2-URL fehlt oder startet nicht mit https:// — "
                         "wrangler.toml wurde nicht mit R2_SNAPSHOT_PUBLIC_URL aktualisiert."
                     )
-                _set_r2_prog(0.12, f"2/3: Packe & lade R2-Katalogpaket (Stand #{snap_rev}) hoch…")
+                _set_r2_prog(0.12, f"2/3: Packe & lade R2-Katalogpaket (Stand #{snap_rev}, Epoche {snap_epoch_id}) hoch…")
                 self._set_status(f"2/3: Packe & lade R2-Katalogpaket (Stand #{snap_rev}) hoch…", 0.12)
                 snap_argv = [
                     "npx", "tsx", "scripts/export-catalog-snapshot.ts",
@@ -1336,6 +1369,7 @@ class ImportR2Mixin:
                     "--app-key-file", ak,
                     "--key-version", str(kv),
                     "--snapshot-revision", str(snap_rev),
+                    "--db-epoch-id", snap_epoch_id,
                 ]
                 if map_invalid_ids:
                     snap_argv.append("--map-invalid-ids")
@@ -1374,6 +1408,7 @@ class ImportR2Mixin:
                     "manifest_path": manifest_path,
                     "total_chunks": total_chunks,
                     "total_bytes": total_bytes,
+                    "db_epoch_id": snap_epoch_id,
                     "updated_at_ms": int(time.time() * 1000),
                 }, vault_dir=vault_dir)
                 _set_r2_prog(1.0, f"3/3: R2-Katalogpaket live · Stand #{snap_rev} ({total_chunks} Pakete)")
@@ -1385,10 +1420,12 @@ class ImportR2Mixin:
             snap_argv = [
                 "npx", "tsx", "scripts/export-catalog-snapshot.ts",
                 "--target", "static",
+                "--vault-dir", vault_dir,
                 "--input", input_file,
                 "--app-key-file", ak,
                 "--key-version", str(kv),
                 "--snapshot-revision", str(snap_rev),
+                "--db-epoch-id", snap_epoch_id,
             ]
             if map_invalid_ids:
                 snap_argv.append("--map-invalid-ids")

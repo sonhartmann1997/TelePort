@@ -223,6 +223,8 @@ class MainActivity : Activity() {
     internal var activeDeviceRevokedDialog: AlertDialog? = null
     internal var activePendingKeyRotationDialog: AlertDialog? = null
     internal var lastNotifiedRotatedKeyVersion: Int = 0
+    private var lastResumeCatalogSyncAtMs: Long = 0L
+    private var lastSilentApkUpdateCheckAtMs: Long = 0L
     internal var lastClockSkewPromptedAtMs: Long = 0L
     internal var pendingVerifiedUpdateApkFile: File? = null
     internal var awaitingUnknownSourcesPermissionForApkInstall: Boolean = false
@@ -1990,12 +1992,17 @@ class MainActivity : Activity() {
                     if (res.rotatedToKeyVersion != null) {
                         highestRotatedKv = maxOf(highestRotatedKv ?: 0, res.rotatedToKeyVersion)
                     }
-                    if (res.status == "synced") {
+                    if (res.status == "synced" || res.epochResetTriggered || res.itemsDeleted > 0) {
                         val nowMs = System.currentTimeMillis()
-                        if (loops == 1 || !res.hasMore || (nowMs - lastJsCatalogNotifyMs) >= 5_000L) {
+                        if (loops == 1 || !res.hasMore || res.epochResetTriggered || res.itemsDeleted > 0 || (nowMs - lastJsCatalogNotifyMs) >= 5_000L) {
                             lastJsCatalogNotifyMs = nowMs
+                            val metaJson = JSONObject().apply {
+                                put("epochReset", res.epochResetTriggered)
+                                put("deletedCount", res.itemsDeleted)
+                                put("dbEpochId", res.dbEpochId)
+                            }.toString()
                             evaluateJsOnTrustedOrigin(
-                                "if(typeof window.__tpOnCatalogSynced==='function'){window.__tpOnCatalogSynced(${res.totalCatalogCount});}"
+                                "if(typeof window.__tpOnCatalogSynced==='function'){window.__tpOnCatalogSynced(${res.totalCatalogCount},$metaJson);}"
                             )
                         }
                     }
@@ -3338,6 +3345,38 @@ class MainActivity : Activity() {
                                 "window.__tpOnNativeProgressUpdated&&window.__tpOnNativeProgressUpdated($progressJson);"
                             )
                         }
+                    }
+                }
+            }
+            val resumeNowMs = System.currentTimeMillis()
+            val resumeOrigin = configuredServerOrigin
+            if (resumeOrigin != null && !wasReturningFromPlayer && (resumeNowMs - lastResumeCatalogSyncAtMs) >= 60_000L) {
+                lastResumeCatalogSyncAtMs = resumeNowMs
+                triggerBackgroundCatalogDeltaSync(showFeedbackOnError = false)
+            }
+            if (resumeOrigin != null && (resumeNowMs - lastSilentApkUpdateCheckAtMs) >= 6L * 3600_000L) {
+                val updateOrigin = resumeOrigin
+                lastSilentApkUpdateCheckAtMs = resumeNowMs - (6L * 3600_000L - 10L * 60_000L)
+                activityScope.launch {
+                    val info = withContext(Dispatchers.IO) {
+                        try {
+                            TeleportAppUpdater.checkForUpdate(
+                                context = applicationContext,
+                                configuredServerOrigin = updateOrigin
+                            )
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                    if (info != null) {
+                        lastSilentApkUpdateCheckAtMs = System.currentTimeMillis()
+                    }
+                    if (info != null && info.configured && info.hasUpdate && isActivityForeground && !isFinishing && !isDestroyed) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Update verfügbar: TelePort v${info.remoteVersionName} — in Einstellungen → App-Update installieren.",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
                 }
             }

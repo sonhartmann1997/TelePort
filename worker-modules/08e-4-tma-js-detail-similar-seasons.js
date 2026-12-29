@@ -1924,13 +1924,20 @@
         // nur bei echten Neuerungen (upserted > 0) dezentes klickbares Mini-Badge zeigen!
         const hasRenderedCards = Boolean(document.querySelector("#resultsGridContainer .card"));
         const hasMountedVipEmpty = Boolean(document.getElementById("tpVipEmptyLibraryCard"));
-        if (hasRenderedCards && !hasMountedVipEmpty) {
+        const hasEpochOrDeletionChange = Boolean(
+          syncRes && (syncRes.epochReset === true || Number(syncRes.deleted || 0) > 0)
+        );
+        if (hasRenderedCards && !hasMountedVipEmpty && !hasEpochOrDeletionChange) {
           if (deltaUpserted > 0 && syncRes && !syncRes._tpBadgeConsumed) {
             syncRes._tpBadgeConsumed = true;
             window._tpPendingDeltaSyncBadgeState = window._tpPendingDeltaSyncBadgeState || { upserted: 0, deleted: 0 };
             window._tpPendingDeltaSyncBadgeState.upserted = Number(window._tpPendingDeltaSyncBadgeState.upserted || 0) + deltaUpserted;
             renderDeltaSyncUpdateBadgeClient();
           }
+          return;
+        }
+        if (hasEpochOrDeletionChange && typeof loadDiscover === "function") {
+          try { loadDiscover(state.type, state.genreId, state.mode, state.sort); } catch (_de) {}
           return;
         }
 

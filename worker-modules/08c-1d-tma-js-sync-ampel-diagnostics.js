@@ -1829,6 +1829,29 @@
               if (typeof closeDetailModal === "function") closeDetailModal();
             }
           }
+          // Sichtbare Discover-/Such-Liste (state.items), Hero & Grid sofort bereinigen
+          if (typeof state !== "undefined" && state && Array.isArray(state.items) && state.items.length > 0) {
+            const beforeLen = state.items.length;
+            const filteredItems = state.items.filter((it) => {
+              if (!it || !it.id) return true;
+              const itTc = (it.typeCode === "s" || it.media_type === "tv" || it.media_type === "s") ? "s" : "m";
+              const itId = Number(it.id || 0);
+              if (itId <= 0) return true;
+              if (aliasSet.has((itTc === "s" ? "tv_" : "m_") + itId)) return false;
+              if (itTc === "s" && aliasSet.has("s_" + itId)) return false;
+              return true;
+            });
+            if (filteredItems.length !== beforeLen) {
+              state.items = filteredItems;
+              purgedCount += (beforeLen - filteredItems.length);
+              if (typeof rebuildHeroSlides === "function") {
+                try { rebuildHeroSlides(state.items); } catch (_he) {}
+              }
+              if (typeof renderDiscover === "function" && (state.currentView === "discover" || state.currentView === "search")) {
+                try { renderDiscover(); } catch (_re) {}
+              }
+            }
+          }
         } catch (_e) {}
 
         // 6. Sichtbare UI-Reihen sofort aktualisieren
@@ -1900,6 +1923,16 @@
           try { localStorage.removeItem("tma_details_cache_v1"); } catch (_e) {}
           try { localStorage.removeItem("tma_discover_cache_v1"); } catch (_e) {}
           try { sessionStorage.removeItem("tma_discover_cache_v1"); } catch (_e) {}
+          window._tpPendingDeltaSyncBadgeState = { upserted: 0, deleted: 0 };
+          if (typeof state !== "undefined" && state && Array.isArray(state.items)) {
+            state.items = [];
+            if (typeof rebuildHeroSlides === "function") {
+              try { rebuildHeroSlides([]); } catch (_he) {}
+            }
+            if (state.currentView === "discover" && typeof loadDiscover === "function") {
+              try { loadDiscover(state.type, state.genreId, state.mode, state.sort); } catch (_le) {}
+            }
+          }
         } catch (_err) {}
         if (nextEpochStr && typeof showHudToast === "function") {
           showHudToast("🔄 Datenbank-Stand aktualisiert – Katalog wird ab Revision 0 neu geladen (Fortschritt & Login bleiben erhalten).");
