@@ -3499,7 +3499,8 @@
         cursor: pointer;
         transition: color 0.15s ease, background-color 0.15s ease;
       }
-      .tp-k3-eye-btn:focus-visible {
+      .tp-k3-eye-btn:focus-visible,
+      .tp-k3-eye-btn.spatial-focus {
         color: var(--text);
         background: rgba(148, 163, 184, 0.16);
       }

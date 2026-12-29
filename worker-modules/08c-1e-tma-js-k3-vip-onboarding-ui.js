@@ -1071,6 +1071,13 @@
           doneBtn.addEventListener("click", () => {
             _tpK3OnboardingState.postUnlockTipsVisible = false;
             if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+            if (typeof focusFirstResultCard === "function") {
+              setTimeout(() => {
+                if (!document.getElementById("tpK3SheetBackdrop") && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+                  focusFirstResultCard(false);
+                }
+              }, 30);
+            }
           });
           actionCol.push(doneBtn);
           tipChildren.push(
@@ -1333,13 +1340,23 @@
           "aria-label": "Schließen"
         }, [typeof tpCloseIcoNodeClient === "function" ? tpCloseIcoNodeClient() : buildK3IconSvgClient("close", 16)]);
         closeSheetBtn.addEventListener("click", () => {
-          if (_tpK3OnboardingState.liveTicket || _tpK3OnboardingState.tofuCompare) {
-            handleK3OnboardingBackActionClient();
+          if (_tpK3OnboardingState.tofuCompare) {
+            _tpK3OnboardingState.tofuCompare = null;
+            _tpK3OnboardingState.tofuRetryMode = "";
+            _tpK3OnboardingState.tofuRetryInput = "";
+          }
+          if (_tpK3OnboardingState.liveTicket) {
+            if (window.TelePortKeyring && typeof window.TelePortKeyring.stopLivePairingPoll === "function") {
+              try { window.TelePortKeyring.stopLivePairingPoll(); } catch (_e) {}
+            }
+            _tpK3OnboardingState.liveTicket = null;
+            _tpK3OnboardingState.liveStatusText = "";
           }
           scrubK3OnboardingSecretsClient();
           _tpK3OnboardingState.expanded = false;
           _tpK3OnboardingState.feedback = "";
           _tpK3OnboardingState.feedbackKind = "";
+          _tpK3OnboardingState.feedbackErrorCode = "";
           if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
             refreshTeleportStatusAmpelBannerClient();
           }

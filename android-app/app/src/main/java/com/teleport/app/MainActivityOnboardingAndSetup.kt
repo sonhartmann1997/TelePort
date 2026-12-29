@@ -342,7 +342,7 @@ internal fun MainActivity.showTofuAdminKeyMismatchDialog(
     val step2BackBtn = createCinemaButton("← Zurück (Nicht zurücksetzen)", primary = false) {
         step2Box.visibility = View.GONE
         step1Box.visibility = View.VISIBLE
-        step1Box.getChildAt(0)?.requestFocus()
+        step1Box.getChildAt(step1Box.childCount - 1)?.requestFocus()
     }
     step2ConfirmBtn.setOnClickListener {
         step2ConfirmBtn.isEnabled = false
@@ -2092,6 +2092,11 @@ internal fun MainActivity.showInitialCatalogSyncOverlay(
     }
 
     chainVerticalFocusOrder(listOf(botStartBtn, openLibraryBtn, retrySyncBtn, tdlibOptionalBtn, backgroundContinueBtn))
+    fun refreshInitialSyncFocusOrder() {
+        val visibleOrder = listOf(botStartBtn, openLibraryBtn, retrySyncBtn, tdlibOptionalBtn, backgroundContinueBtn)
+            .filter { it.visibility == View.VISIBLE }
+        if (visibleOrder.isNotEmpty()) chainVerticalFocusOrder(visibleOrder)
+    }
 
     card.addView(threeStepHeader)
     card.addView(titleView)
@@ -2185,6 +2190,7 @@ internal fun MainActivity.showInitialCatalogSyncOverlay(
                         if (offerTdlibAfterSync && !isTdlibNativeAuthorized()) {
                             tdlibOptionalBtn.visibility = View.VISIBLE
                         }
+                        refreshInitialSyncFocusOrder()
                         evaluateJsOnTrustedOrigin(
                             "if(typeof window.__tpOnCatalogSynced==='function'){window.__tpOnCatalogSynced(${res.totalCatalogCount});}"
                         )
@@ -2199,6 +2205,7 @@ internal fun MainActivity.showInitialCatalogSyncOverlay(
                         errorBannerView.visibility = View.VISIBLE
                         retrySyncBtn.visibility = View.VISIBLE
                         backgroundContinueBtn.text = "Mediathek mit bisherigem Stand öffnen"
+                        refreshInitialSyncFocusOrder()
                         retrySyncBtn.requestFocus()
                     }
                     "clock_not_synced" -> {
@@ -2211,6 +2218,7 @@ internal fun MainActivity.showInitialCatalogSyncOverlay(
                         errorBannerView.visibility = View.VISIBLE
                         retrySyncBtn.visibility = View.VISIBLE
                         backgroundContinueBtn.text = "Mediathek mit bisherigem Stand öffnen"
+                        refreshInitialSyncFocusOrder()
                         retrySyncBtn.requestFocus()
                     }
                     "pending_key_envelope" -> {
@@ -2258,8 +2266,10 @@ internal fun MainActivity.showInitialCatalogSyncOverlay(
                             "Mediathek mit bisherigem Stand öffnen"
                         }
                         if (translated.showOpenBotStartButton) {
+                            refreshInitialSyncFocusOrder()
                             botStartBtn.requestFocus()
                         } else {
+                            refreshInitialSyncFocusOrder()
                             retrySyncBtn.requestFocus()
                         }
                     }
@@ -2432,7 +2442,9 @@ internal fun MainActivity.recoverWebViewAfterRendererCrash() {
                 if (isFinishing || isDestroyed || webView !== freshWebView) return@launch
                 currentWebViewOrigin = MainActivity.LOCAL_ASSET_ORIGIN
                 freshWebView.loadUrl(MainActivity.LOCAL_SHELL_INDEX_URL)
-                freshWebView.requestFocus()
+                if (!isAnyNativeOverlayVisible()) {
+                    freshWebView.requestFocus()
+                }
             }
         } else {
             showServerSetupScreen(canCancel = false)
@@ -2509,6 +2521,10 @@ internal fun MainActivity.showErrorOverlay(
         errorBotStartUsername = translated.botUsername
         errorBotStartBtn.visibility = if (translated.showOpenBotStartButton) View.VISIBLE else View.GONE
         errorOverlay.visibility = View.VISIBLE
+        val errVisibleOrder = mutableListOf<View>()
+        if (errorBotStartBtn.visibility == View.VISIBLE) errVisibleOrder.add(errorBotStartBtn)
+        errVisibleOrder.add(errorRetryBtn)
+        chainVerticalFocusOrder(errVisibleOrder)
         updateStatusBarVisibility()
         if (translated.showOpenBotStartButton) {
             errorBotStartBtn.requestFocus()
@@ -2740,12 +2756,14 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
         val normalized = ServerConfigStore.normalizeAndValidateHttpsUrl(rawUrl)
         if (normalized == null) {
             setupBotStartBtn.visibility = View.GONE
+            refreshSetupFocusOrderRef?.invoke()
             feedbackText.setTextColor(Color.parseColor("#F87171"))
             feedbackText.text = "Bitte eine gültige HTTPS-URL eingeben (z. B. https://dein-worker.workers.dev)."
             return
         }
         activeConnectBtn.isEnabled = false
         setupBotStartBtn.visibility = View.GONE
+        refreshSetupFocusOrderRef?.invoke()
         feedbackText.setTextColor(Color.parseColor("#38BDF8"))
         feedbackText.text = "Prüfe Erreichbarkeit (GET /health) & Uhrzeit auf $normalized …"
         Thread {
@@ -2818,8 +2836,12 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
         val isImeConfirm = actionId == EditorInfo.IME_ACTION_DONE ||
             actionId == EditorInfo.IME_ACTION_GO ||
             actionId == EditorInfo.IME_ACTION_SEND
-        val isEnterKey = event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN
+        val isEnterKey = event != null &&
+            (event.keyCode == KeyEvent.KEYCODE_ENTER || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) &&
+            event.action == KeyEvent.ACTION_DOWN
         if (isImeConfirm || isEnterKey) {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+            imm?.hideSoftInputFromWindow(urlInput.windowToken, 0)
             triggerConnect(urlInput.text.toString(), receivedFromPhoneQr = false)
             true
         } else {

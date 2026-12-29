@@ -582,7 +582,7 @@
           if (
             typeof _tpK3OnboardingState !== "undefined" &&
             _tpK3OnboardingState &&
-            (_tpK3OnboardingState.liveTicket || _tpK3OnboardingState.tofuCompare)
+            (_tpK3OnboardingState.postUnlockTipsVisible || _tpK3OnboardingState.liveTicket || _tpK3OnboardingState.tofuCompare || _tpK3OnboardingState.expanded)
           ) return true;
           if (
             typeof state !== "undefined" && state && (

@@ -132,6 +132,8 @@
               const byId = document.getElementById(mountFocusId);
               if (byId && mount.contains(byId) && !byId.disabled) {
                 target = byId;
+              } else if (byId && mount.contains(byId) && byId.disabled && mountFocusId === "tpK3MagicStartBtn") {
+                target = byId;
               } else if (mountFocusId === "tpK3OpenLivePairBtn") {
                 const liveBtn = document.getElementById("tpK3RefreshTicketBtn");
                 if (liveBtn && mount.contains(liveBtn) && !liveBtn.disabled) target = liveBtn;
@@ -3336,7 +3338,20 @@
           syncTelegramBackButtonClient();
         }
         const allowAccountRestore = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
-        if (restoreFocus && allowAccountRestore && _lastAccountModalTriggerEl && document.body.contains(_lastAccountModalTriggerEl) && typeof jumpSpatialFocus === "function") {
+        const k3SheetReopened = Boolean(document.getElementById("tpK3SheetBackdrop"));
+        if (k3SheetReopened) {
+          _lastAccountModalTriggerEl = null;
+          setTimeout(() => {
+            const k3Primary = document.getElementById("tpK3MagicStartBtn")
+              || document.getElementById("tpK3TofuConfirmBtn")
+              || document.getElementById("tpK3PostUnlockSavePwBtn")
+              || document.getElementById("tpK3RefreshTicketBtn");
+            if (k3Primary && typeof jumpSpatialFocus === "function") {
+              jumpSpatialFocus(k3Primary, false);
+              try { k3Primary.focus({ preventScroll: true }); } catch (_fe) {}
+            }
+          }, 25);
+        } else if (restoreFocus && allowAccountRestore && _lastAccountModalTriggerEl && document.body.contains(_lastAccountModalTriggerEl) && typeof jumpSpatialFocus === "function") {
           const restoreEl = _lastAccountModalTriggerEl;
           _lastAccountModalTriggerEl = null;
           setTimeout(() => {
@@ -3550,7 +3565,7 @@
                   '<input id="setAccUsernameInp" class="tma-input tp-acc-input" autocomplete="username" value="' + esc(u.customUsername || u.tgUsername || '') + '" placeholder="Username (3–32 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const p=document.getElementById(\\'setAccCurrentPasswordInp\\')||document.getElementById(\\'setAccPasswordInp\\');if(p&&!p.value){if(typeof shouldUseAutoSpatialFocusClient===\\'function\\'&&shouldUseAutoSpatialFocusClient()&&typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitSaveAccountCredentials(document.getElementById(\\'saveAccCredsBtn\\'));}" />' +
                   (needsCurrentPwForChange
                     ? '<div class="tp-acc-pwd-row">' +
-                        '<input id="setAccCurrentPasswordInp" class="tma-input tp-acc-input" type="password" autocomplete="current-password" placeholder="Aktuelles Passwort (zur Bestätigung)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const p=document.getElementById(\\'setAccPasswordInp\\');if(p&&!p.value)p.focus();else submitSaveAccountCredentials(document.getElementById(\\'saveAccCredsBtn\\'));}" />' +
+                        '<input id="setAccCurrentPasswordInp" class="tma-input tp-acc-input" type="password" autocomplete="current-password" placeholder="Aktuelles Passwort (zur Bestätigung)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const p=document.getElementById(\\'setAccPasswordInp\\');if(p&&!p.value){if(typeof shouldUseAutoSpatialFocusClient===\\'function\\'&&shouldUseAutoSpatialFocusClient()&&typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitSaveAccountCredentials(document.getElementById(\\'saveAccCredsBtn\\'));}" />' +
                         '<button type="button" class="btn tp-acc-eye-btn" aria-pressed="false" aria-label="Passwort ein-/ausblenden" onclick="togglePasswordVisibilityClient(\\'setAccCurrentPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
                       '</div>'
                     : '') +

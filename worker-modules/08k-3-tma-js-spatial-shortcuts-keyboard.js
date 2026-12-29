@@ -386,7 +386,12 @@
         controllerL2R2Mode = controllerL2R2Mode === "zoom" ? "page" : "zoom";
         activeControllerBrand = ""; // Erzwingt HUD-Refresh
         const pads = navigator.getGamepads ? navigator.getGamepads() : [];
-        const gp = pads && (pads[0] || pads[1] || pads[2] || pads[3]);
+        let gp = null;
+        if (pads) {
+          for (let i = 0; i < pads.length; i++) {
+            if (pads[i] && pads[i].connected !== false) { gp = pads[i]; break; }
+          }
+        }
         syncControllerHudBarClient(gp);
         if (typeof showHudToast === "function") {
           showHudToast(
@@ -753,6 +758,18 @@
             "#tpV1KeyringCloseBtn",
             typeof closeTeleportV1KeyringModalClient === "function" ? closeTeleportV1KeyringModalClient : null
           )) return;
+          if (
+            document.getElementById("tpK3SheetBackdrop") &&
+            typeof handleK3OnboardingBackActionClient === "function" &&
+            handleK3OnboardingBackActionClient()
+          ) {
+            if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
+            invalidateSpatialVisibleFocusablesCache();
+            markJsBackHandled();
+            ev.preventDefault();
+            ev.stopPropagation();
+            return;
+          }
           const cinemaCtxForBack = getActiveForegroundCinemaContextClient();
           if (cinemaCtxForBack) {
             if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
@@ -2323,6 +2340,17 @@
         if (gamepadPollRafId) {
           cancelAnimationFrame(gamepadPollRafId);
           gamepadPollRafId = 0;
+        }
+        if (typeof gamepadBtnACardEl !== "undefined" && gamepadBtnACardEl) {
+          try { gamepadBtnACardEl.classList.remove("is-enter-holding"); } catch (_e) {}
+          gamepadBtnACardEl = null;
+        }
+        if (typeof gamepadBtnAPrevPressed !== "undefined") gamepadBtnAPrevPressed = false;
+        if (typeof gamepadVerticalHeld !== "undefined") gamepadVerticalHeld = false;
+        if (typeof window !== "undefined") window._tpGpLastHeldDir = "";
+        if (typeof verticalHoldTimer !== "undefined" && verticalHoldTimer) {
+          clearTimeout(verticalHoldTimer);
+          verticalHoldTimer = null;
         }
         const hud = document.getElementById("controllerHudBar");
         if (hud) hud.classList.remove("visible");

@@ -6,8 +6,13 @@
         }
         try {
           const pads = navigator.getGamepads ? navigator.getGamepads() : [];
-          const gp = pads && (pads[0] || pads[1] || pads[2] || pads[3]);
-          if (!gp || gp.connected === false) {
+          let gp = null;
+          if (pads) {
+            for (let i = 0; i < pads.length; i++) {
+              if (pads[i] && pads[i].connected !== false) { gp = pads[i]; break; }
+            }
+          }
+          if (!gp) {
             stopGamepadPollLoopClient();
             return;
           }
@@ -2445,6 +2450,15 @@
             if (v1KeyringOverlay) {
               if (typeof closeTeleportV1KeyringModalClient === "function") closeTeleportV1KeyringModalClient();
               else v1KeyringOverlay.remove();
+              invalidateSpatialVisibleFocusablesCache();
+              return markHandled();
+            }
+            if (
+              document.getElementById("tpK3SheetBackdrop") &&
+              typeof handleK3OnboardingBackActionClient === "function" &&
+              handleK3OnboardingBackActionClient()
+            ) {
+              if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
               invalidateSpatialVisibleFocusablesCache();
               return markHandled();
             }

@@ -1923,6 +1923,7 @@ internal fun MainActivity.openNativeOfflineAndLanDialog() {
     val peerIpInput = EditText(this).apply {
         hint = "Sender Heim-IP (z. B. 192.168.178.42)"
         setText(savedPeer?.host.orEmpty())
+        inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         setTextColor(Color.WHITE)
         setHintTextColor(Color.parseColor("#64748B"))
         textSize = 14f

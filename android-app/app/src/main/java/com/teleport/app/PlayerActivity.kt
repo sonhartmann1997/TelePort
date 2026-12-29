@@ -1902,7 +1902,12 @@ class PlayerActivity : Activity() {
 
         activeBotStartDialog?.dismiss()
         val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_NoActionBar)
-            .setView(card)
+            .setView(
+                android.widget.ScrollView(this).apply {
+                    isFillViewport = true
+                    addView(card)
+                }
+            )
             .setCancelable(true)
             .create()
         dialogRef = dlg
@@ -2285,8 +2290,59 @@ class PlayerActivity : Activity() {
     // =========================================================================
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val keyCode = event.keyCode
+        val isNonRepeatActionKey = when (keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            KeyEvent.KEYCODE_MEDIA_PLAY,
+            KeyEvent.KEYCODE_MEDIA_PAUSE,
+            KeyEvent.KEYCODE_MEDIA_STOP,
+            KeyEvent.KEYCODE_MENU,
+            KeyEvent.KEYCODE_INFO,
+            KeyEvent.KEYCODE_CAPTIONS,
+            KeyEvent.KEYCODE_DPAD_CENTER,
+            KeyEvent.KEYCODE_ENTER,
+            KeyEvent.KEYCODE_NUMPAD_ENTER,
+            KeyEvent.KEYCODE_BACK,
+            KeyEvent.KEYCODE_ESCAPE -> true
+            else -> false
+        }
+        val bingeFocused = ::bingeBannerContainer.isInitialized && bingeBannerContainer.visibility == View.VISIBLE && bingeBannerContainer.hasFocus()
+        if (event.action == KeyEvent.ACTION_UP) {
+            if (isNonRepeatActionKey && (
+                keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+                keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
+                keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE ||
+                keyCode == KeyEvent.KEYCODE_MEDIA_STOP ||
+                keyCode == KeyEvent.KEYCODE_MENU ||
+                keyCode == KeyEvent.KEYCODE_INFO ||
+                keyCode == KeyEvent.KEYCODE_CAPTIONS ||
+                keyCode == KeyEvent.KEYCODE_BACK ||
+                keyCode == KeyEvent.KEYCODE_ESCAPE
+            )) {
+                if (trackOverlayContainer.visibility == View.VISIBLE &&
+                    (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE)
+                ) {
+                    return true
+                }
+                if (keyCode != KeyEvent.KEYCODE_BACK && keyCode != KeyEvent.KEYCODE_ESCAPE) {
+                    return true
+                }
+                if (isScrubbingDebounceActive || hudContainer.visibility == View.VISIBLE || (::bingeBannerContainer.isInitialized && bingeBannerContainer.visibility == View.VISIBLE)) {
+                    return true
+                }
+            }
+            if ((keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) &&
+                !bingeFocused &&
+                (hudContainer.visibility != View.VISIBLE || (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && currentFocus != audioSubTrackButton) || (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && currentFocus != playPauseButton))
+            ) {
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
         if (event.action == KeyEvent.ACTION_DOWN) {
-            val keyCode = event.keyCode
+            if (isNonRepeatActionKey && event.repeatCount > 0) {
+                return true
+            }
 
             // If the Audio/Subtitle D-Pad track picker overlay is open, let it handle navigation or close on Back
             if (trackOverlayContainer.visibility == View.VISIBLE) {
@@ -2298,7 +2354,7 @@ class PlayerActivity : Activity() {
             }
 
             when (keyCode) {
-                // Dedicated Media Play/Pause/Play/Pause buttons on Fire TV & HDMI-CEC remotes
+                // Dedicated Media Play/Pause buttons on Fire TV & HDMI-CEC remotes
                 KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
                     togglePlayPause()
                     return true
@@ -2324,27 +2380,27 @@ class PlayerActivity : Activity() {
                     openTrackSelectionOverlay()
                     return true
                 }
-                // D-Pad Left / Right -> 350-ms debounced scrubbing when HUD buttons are not focused on track button
+                // D-Pad Left / Right -> 350-ms debounced scrubbing (skip when binge banner or HUD target buttons are focused)
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
-                    if (hudContainer.visibility != View.VISIBLE || currentFocus != audioSubTrackButton) {
+                    if (!bingeFocused && (hudContainer.visibility != View.VISIBLE || currentFocus != audioSubTrackButton)) {
                         triggerDebouncedScrub(direction = -1)
                         return true
                     }
                 }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    if (hudContainer.visibility != View.VISIBLE || currentFocus != playPauseButton) {
+                    if (!bingeFocused && (hudContainer.visibility != View.VISIBLE || currentFocus != playPauseButton)) {
                         triggerDebouncedScrub(direction = +1)
                         return true
                     }
                 }
                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                    if (hudContainer.visibility != View.VISIBLE) {
+                    if (!bingeFocused && hudContainer.visibility != View.VISIBLE) {
                         togglePlayPause()
                         return true
                     }
                 }
                 KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
-                    if (hudContainer.visibility != View.VISIBLE) {
+                    if (!bingeFocused && hudContainer.visibility != View.VISIBLE) {
                         showHudOverlay(autoHide = true)
                         return true
                     }
@@ -2359,6 +2415,10 @@ class PlayerActivity : Activity() {
                             hudContainer.visibility = View.GONE
                             mainHandler.removeCallbacks(hudUpdateRunnable)
                         }
+                        return true
+                    }
+                    if (::bingeBannerContainer.isInitialized && bingeBannerContainer.visibility == View.VISIBLE) {
+                        dismissBingeBanner()
                         return true
                     }
                     if (hudContainer.visibility == View.VISIBLE) {
@@ -2802,7 +2862,7 @@ class PlayerActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
             isFocusable = true
-            isFocusableInTouchMode = true
+            isFocusableInTouchMode = false
             setPadding(dp(18), dp(10), dp(18), dp(10))
             background = buildButtonDrawable(focused = false)
             setOnFocusChangeListener { v, hasFocus ->
@@ -3020,6 +3080,9 @@ class PlayerActivity : Activity() {
             layoutParams = lp
         }
         trackListLinear.addView(subOffBtn)
+        if (firstFocusableButton == null) {
+            firstFocusableButton = subOffBtn
+        }
 
         var subCount = 0
         for (group in tracks.groups) {
@@ -3193,7 +3256,8 @@ class PlayerActivity : Activity() {
 
     private fun closeTrackSelectionOverlay() {
         trackOverlayContainer.visibility = View.GONE
-        showHudOverlay(autoHide = true)
+        val shouldAutoHide = exoPlayer?.playWhenReady == true && exoPlayer?.playbackState != Player.STATE_ENDED
+        showHudOverlay(autoHide = shouldAutoHide)
         audioSubTrackButton.requestFocus()
     }
 
@@ -3456,7 +3520,9 @@ class PlayerActivity : Activity() {
             bingeCountdownSec = BluetoothAudioDelayProcessor.BINGE_COUNTDOWN_SECONDS
             if (::bingeBannerContainer.isInitialized) {
                 bingeBannerContainer.visibility = View.VISIBLE
-                bingePlayNowBtn.requestFocus()
+                if (trackOverlayContainer.visibility != View.VISIBLE) {
+                    bingePlayNowBtn.requestFocus()
+                }
             }
             mainHandler.removeCallbacks(bingeCountdownRunnable)
             mainHandler.post(bingeCountdownRunnable)
@@ -3478,6 +3544,13 @@ class PlayerActivity : Activity() {
         bingeCountdownActive = false
         if (::bingeBannerContainer.isInitialized) {
             bingeBannerContainer.visibility = View.GONE
+        }
+        if (::trackOverlayContainer.isInitialized) {
+            trackOverlayContainer.visibility = View.GONE
+        }
+        if (::hudContainer.isInitialized) {
+            hudContainer.visibility = View.GONE
+            mainHandler.removeCallbacks(hudUpdateRunnable)
         }
         persistProgressAndDispatchWorkManager(awaitFlush = false)
         releaseMediaSessionAndPlayerInOnStop()

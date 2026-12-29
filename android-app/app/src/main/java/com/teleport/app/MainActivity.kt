@@ -192,7 +192,7 @@ class MainActivity : Activity() {
     internal var activeProfileLastSyncedId: String = HouseholdProfileStore.DEFAULT_PROFILE_ID
     internal var lastBackPressAt: Long = 0L
     internal var lastNativeBackTriggerAt: Long = 0L
-    internal var backInvokedCallback: OnBackInvokedCallback? = null
+    internal var backInvokedCallback: Any? = null
     internal var mainFrameHadError: Boolean = false
     internal var sysMarginLeft: Int = 0
     internal var sysMarginTop: Int = 0
@@ -1181,6 +1181,8 @@ class MainActivity : Activity() {
                     cancelScheduledAutoRetry()
                     if (errorOverlay.visibility == View.VISIBLE) {
                         errorOverlay.visibility = View.GONE
+                        updateStatusBarVisibility()
+                        restoreFocusAfterNativeOverlay()
                     }
                     if (url == LOCAL_SHELL_INDEX_URL) {
                         evaluateJsOnTrustedOrigin(
@@ -3056,10 +3058,7 @@ class MainActivity : Activity() {
                 code == KeyEvent.KEYCODE_ESCAPE ||
                 code == KeyEvent.KEYCODE_BUTTON_B
 
-        val anyNativeOverlayOpen =
-            (::setupOverlay.isInitialized && setupOverlay.visibility == View.VISIBLE) ||
-                (::errorOverlay.isInitialized && errorOverlay.visibility == View.VISIBLE) ||
-                (::pairingOverlay.isInitialized && pairingOverlay.visibility == View.VISIBLE)
+        val anyNativeOverlayOpen = isAnyNativeOverlayVisible()
 
         if (isBackHardwareKey) {
             if (event.action == KeyEvent.ACTION_DOWN) {
@@ -3073,8 +3072,31 @@ class MainActivity : Activity() {
             }
         }
 
+        if (event.action == KeyEvent.ACTION_UP) {
+            if (!anyNativeOverlayOpen && (
+                code == KeyEvent.KEYCODE_MENU ||
+                code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+                code == KeyEvent.KEYCODE_MEDIA_PLAY ||
+                code == KeyEvent.KEYCODE_MEDIA_PAUSE ||
+                code == KeyEvent.KEYCODE_MEDIA_STOP ||
+                code == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD ||
+                code == KeyEvent.KEYCODE_MEDIA_REWIND ||
+                code == KeyEvent.KEYCODE_MEDIA_NEXT ||
+                code == KeyEvent.KEYCODE_MEDIA_PREVIOUS ||
+                code == KeyEvent.KEYCODE_CHANNEL_UP ||
+                code == KeyEvent.KEYCODE_CHANNEL_DOWN ||
+                code == KeyEvent.KEYCODE_SEARCH ||
+                code == KeyEvent.KEYCODE_INFO ||
+                code == KeyEvent.KEYCODE_BOOKMARK ||
+                code == KeyEvent.KEYCODE_GUIDE
+            )) {
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
         if (event.action == KeyEvent.ACTION_DOWN) {
-            if (code == KeyEvent.KEYCODE_MENU) {
+            if (code == KeyEvent.KEYCODE_MENU && !anyNativeOverlayOpen) {
+                if (event.repeatCount > 0) return true
                 if (HouseholdProfileStore.getActiveProfile(this).isGuest) {
                     Toast.makeText(this, "Gast-Profil: Menü gesperrt.", Toast.LENGTH_SHORT).show()
                     return true
@@ -3084,10 +3106,20 @@ class MainActivity : Activity() {
             }
             if (!anyNativeOverlayOpen) {
                 when (code) {
-                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-                    KeyEvent.KEYCODE_MEDIA_PLAY,
+                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                        if (event.repeatCount == 0) dispatchJsMediaKey("MediaPlayPause")
+                        return true
+                    }
+                    KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                        if (event.repeatCount == 0) dispatchJsMediaKey("MediaPlay")
+                        return true
+                    }
                     KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                        dispatchJsMediaKey("MediaPlayPause")
+                        if (event.repeatCount == 0) dispatchJsMediaKey("MediaPause")
+                        return true
+                    }
+                    KeyEvent.KEYCODE_MEDIA_STOP -> {
+                        if (event.repeatCount == 0) dispatchJsMediaKey("MediaStop")
                         return true
                     }
                     KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
@@ -3135,6 +3167,11 @@ class MainActivity : Activity() {
         }
         return super.dispatchKeyEvent(event)
     }
+
+    internal fun isAnyNativeOverlayVisible(): Boolean =
+        (::setupOverlay.isInitialized && setupOverlay.visibility == View.VISIBLE) ||
+            (::errorOverlay.isInitialized && errorOverlay.visibility == View.VISIBLE) ||
+            (::pairingOverlay.isInitialized && pairingOverlay.visibility == View.VISIBLE)
 
     internal fun dispatchJsMediaKey(keyName: String) {
         val safeKey = keyName.replace(Regex("[^A-Za-z0-9]"), "")
@@ -3354,7 +3391,7 @@ class MainActivity : Activity() {
                 lastResumeCatalogSyncAtMs = resumeNowMs
                 triggerBackgroundCatalogDeltaSync(showFeedbackOnError = false)
             }
-            if (resumeOrigin != null && (resumeNowMs - lastSilentApkUpdateCheckAtMs) >= 6L * 3600_000L) {
+            if (resumeOrigin != null && !HouseholdProfileStore.getActiveProfile(this).isGuest && (resumeNowMs - lastSilentApkUpdateCheckAtMs) >= 6L * 3600_000L) {
                 val updateOrigin = resumeOrigin
                 lastSilentApkUpdateCheckAtMs = resumeNowMs - (6L * 3600_000L - 10L * 60_000L)
                 activityScope.launch {
@@ -3457,7 +3494,7 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             backInvokedCallback?.let { cb ->
                 try {
-                    onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
+                    onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb as OnBackInvokedCallback)
                 } catch (_e: Exception) {}
             }
             backInvokedCallback = null
