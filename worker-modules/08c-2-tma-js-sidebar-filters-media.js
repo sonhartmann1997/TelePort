@@ -1181,25 +1181,25 @@
         },
         cyberpunk: {
           name: "⚡ Cyberpunk Neon",
-          headerColor: "#080316",
-          backgroundColor: "#04010C",
-          bottomBarColor: "#080316",
+          headerColor: "#050112",
+          backgroundColor: "#03000A",
+          bottomBarColor: "#050112",
           accentCyan: "#00F0FF",
           accentViolet: "#FF1E8E"
         },
         dark: {
-          name: "🌙 Classic Dark Cinema",
-          headerColor: "#020204",
-          backgroundColor: "#020203",
-          bottomBarColor: "#040406",
+          name: "🌑 AMOLED Dark Cinema",
+          headerColor: "#000000",
+          backgroundColor: "#000000",
+          bottomBarColor: "#000000",
           accentCyan: "#38BDF8",
           accentViolet: "#E50914"
         },
         light: {
           name: "☀️ Daylight Studio",
-          headerColor: "#F1F5F9",
-          backgroundColor: "#F8FAFC",
-          bottomBarColor: "#E2E8F0",
+          headerColor: "#FFFFFF",
+          backgroundColor: "#F5F7FA",
+          bottomBarColor: "#F1F5F9",
           accentCyan: "#0284C7",
           accentViolet: "#6366F1"
         }

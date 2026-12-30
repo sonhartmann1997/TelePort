@@ -1162,7 +1162,7 @@
     <meta name="robots" content="noindex, nofollow, noarchive, nosnippet, noimageindex" />
     <meta name="googlebot" content="noindex, nofollow, noarchive, nosnippet, noimageindex" />
     <link rel="manifest" href="/manifest.json" />
-    <meta name="theme-color" content="#020203" />
+    <meta name="theme-color" content="#000000" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -1184,21 +1184,21 @@
     <style>
       :root {
         color-scheme: dark;
-        --bg: #020203;
-        --surface: #07080b;
-        --card: #0c0d12;
-        --bg-elevated: #14161d;
+        --bg: #000000;
+        --surface: #050608;
+        --card: #0a0b0f;
+        --bg-elevated: #111319;
         --bg-surface: var(--surface);
         --bg-surface-elevated: var(--card);
         --bg-surface-hover: var(--bg-elevated);
-        --border-subtle: rgba(255, 255, 255, 0.08);
+        --border-subtle: rgba(255, 255, 255, 0.09);
         --accent-primary: #38bdf8;
         --danger: #e11d48;
         --blue: #0ea5e9;
-        --text: #e6e8ed;
-        --text-main: #e6e8ed;
-        --muted: #8b92a1;
-        --text-muted: #8b92a1;
+        --text: #f0f2f6;
+        --text-main: #f0f2f6;
+        --muted: #9098a9;
+        --text-muted: #9098a9;
         --inc-bg: rgba(16, 185, 129, 0.14);
         --inc-border: rgba(16, 185, 129, 0.52);
         --inc-text: #6ee7b7;
@@ -1225,7 +1225,7 @@
         --cinema-btn-font: calc(13.5px * var(--scale-text));
         --cinema-btn-pad: calc(9.5px * var(--scale-menu)) calc(18px * var(--scale-menu));
         --tp-focus-ring: #38bdf8;
-        --tp-focus-ring-gap: #020203;
+        --tp-focus-ring-gap: #000000;
       }
       /* Goldener Schnitt (1 : 1.618 -> 61.8% : 38.2%) Grid-Architektur */
       .golden-grid {
@@ -1241,21 +1241,21 @@
       }
       /* Design-Themen: Light Mode & Cyberpunk Neon */
       body[data-theme="light"] {
-        --bg: #f6f7f9;
+        --bg: #f5f7fa;
         --surface: #ffffff;
         --card: #ffffff;
-        --bg-elevated: #eceff4;
+        --bg-elevated: #eef2f6;
         --bg-surface: var(--surface);
         --bg-surface-elevated: var(--card);
         --bg-surface-hover: var(--bg-elevated);
-        --border-subtle: rgba(17, 20, 24, 0.10);
+        --border-subtle: rgba(15, 23, 42, 0.11);
         --accent-primary: #0284c7;
         --danger: #dc2626;
         --blue: #0284c7;
-        --text: #111418;
-        --text-main: #111418;
-        --muted: #525a69;
-        --text-muted: #525a69;
+        --text: #0f172a;
+        --text-main: #0f172a;
+        --muted: #475569;
+        --text-muted: #475569;
         --inc-bg: rgba(16, 185, 129, 0.13);
         --inc-border: #059669;
         --inc-text: #047857;
@@ -2695,21 +2695,21 @@
       }
       body[data-theme="cyberpunk"] {
         color-scheme: dark;
-        --bg: #04010c;
-        --surface: #0c0620;
-        --card: #130930;
-        --bg-elevated: #1c0d42;
+        --bg: #03000a;
+        --surface: #090418;
+        --card: #100729;
+        --bg-elevated: #170b38;
         --bg-surface: var(--surface);
         --bg-surface-elevated: var(--card);
         --bg-surface-hover: var(--bg-elevated);
-        --border-subtle: rgba(0, 240, 255, 0.24);
+        --border-subtle: rgba(0, 240, 255, 0.26);
         --accent-primary: #ff1e8e;
         --danger: #ff2a6d;
         --blue: #00f0ff;
-        --text: #eefcff;
-        --text-main: #eefcff;
-        --muted: #a69fd4;
-        --text-muted: #a69fd4;
+        --text: #f0fdff;
+        --text-main: #f0fdff;
+        --muted: #aca5da;
+        --text-muted: #aca5da;
         --inc-bg: rgba(0, 245, 160, 0.15);
         --inc-border: rgba(0, 245, 160, 0.68);
         --inc-text: #62ffd0;
@@ -2719,16 +2719,16 @@
         --exc-text: #ff7cc0;
         --exc-solid: #ff1e8e;
         --tp-focus-ring: #00f0ff;
-        --tp-focus-ring-gap: #04010c;
+        --tp-focus-ring-gap: #03000a;
       }
       body[data-theme="cyberpunk"]:not([data-device="tv"]) {
-        background-color: #04010c;
+        background-color: #03000a;
         background-image:
-          radial-gradient(ellipse 95% 48% at 50% 0%, rgba(255, 30, 142, 0.28) 0%, transparent 62%),
-          radial-gradient(ellipse 75% 45% at 100% 100%, rgba(0, 240, 255, 0.24) 0%, transparent 64%),
-          radial-gradient(ellipse 60% 36% at 0% 80%, rgba(157, 78, 221, 0.22) 0%, transparent 65%),
-          linear-gradient(rgba(0, 240, 255, 0.065) 1px, transparent 1px),
-          linear-gradient(90deg, rgba(255, 30, 142, 0.05) 1px, transparent 1px);
+          radial-gradient(ellipse 95% 48% at 50% 0%, rgba(255, 30, 142, 0.26) 0%, transparent 62%),
+          radial-gradient(ellipse 75% 45% at 100% 100%, rgba(0, 240, 255, 0.22) 0%, transparent 64%),
+          radial-gradient(ellipse 60% 36% at 0% 80%, rgba(157, 78, 221, 0.20) 0%, transparent 65%),
+          linear-gradient(rgba(0, 240, 255, 0.055) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(255, 30, 142, 0.045) 1px, transparent 1px);
         background-size: 100% 100%, 100% 100%, 100% 100%, 40px 40px, 40px 40px;
         background-attachment: fixed;
       }

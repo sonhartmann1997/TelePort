@@ -171,7 +171,7 @@
       }
 
       /* ===== TRANSPARENTE TOP-LEISTE ÜBER HERO & DETAIL-BÜHNE (SICHTBAR BEIM SCROLLEN, DARK + LIGHT + TV 60FPS) ===== */
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar,
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) header#topUnifiedBar,
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar {
         background-color: transparent !important;
         background-image: linear-gradient(180deg, rgba(11, 12, 15, 0.72) 0%, rgba(11, 12, 15, 0.28) 64%, rgba(11, 12, 15, 0) 100%) !important;
@@ -182,8 +182,8 @@
         backdrop-filter: none !important;
         -webkit-backdrop-filter: none !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar :is(#sidebarToggleBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #topBarBackBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #navBtnWishlist:not(:hover):not(.spatial-focus):not(:focus-visible)),
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar :is(.top-adj-nav-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .hero-hide-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .brand-logo:not(:hover):not(.spatial-focus):not(:focus-visible)),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) header#topUnifiedBar :is(#sidebarToggleBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #topBarBackBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #navBtnWishlist:not(:hover):not(.spatial-focus):not(:focus-visible)),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) header#topUnifiedBar :is(.top-adj-nav-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .hero-hide-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .brand-logo:not(:hover):not(.spatial-focus):not(:focus-visible)),
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #sidebarToggleBtn:not(:hover):not(.spatial-focus):not(:focus-visible),
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #topBarBackBtn:not(:hover):not(.spatial-focus):not(:focus-visible),
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #navBtnWishlist:not(:hover):not(.spatial-focus):not(:focus-visible),
@@ -195,65 +195,65 @@
         color: #f3f4f6 !important;
         box-shadow: 0 2px 10px rgba(0, 0, 0, 0.30) !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .media-mode-switch-inline,
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) header#topUnifiedBar .media-mode-switch-inline,
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .media-mode-switch-inline {
         background: rgba(11, 12, 15, 0.56) !important;
         border-color: rgba(255, 255, 255, 0.20) !important;
         box-shadow: 0 2px 10px rgba(0, 0, 0, 0.30) !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar :is(.media-mode-tab.active-movie, .media-mode-tab.active-series),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) header#topUnifiedBar :is(.media-mode-tab.active-movie, .media-mode-tab.active-series),
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .media-mode-tab.active-movie,
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .media-mode-tab.active-series {
         background: #ffffff !important;
         color: #0b0c0f !important;
         border-color: #ffffff !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):not(:hover):not(.spatial-focus):not(:focus-visible),
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):not(:hover):not(.spatial-focus):not(:focus-visible) {
         color: rgba(243, 244, 246, 0.90) !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-bar,
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) header#topUnifiedBar .search-bar,
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-bar {
         background: rgba(11, 12, 15, 0.58) !important;
         border-color: rgba(255, 255, 255, 0.22) !important;
         box-shadow: 0 2px 12px rgba(0, 0, 0, 0.32) !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar :is(.search-bar:focus-within, .search-bar.is-search-focused),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) header#topUnifiedBar :is(.search-bar:focus-within, .search-bar.is-search-focused),
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-bar:focus-within,
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-bar.is-search-focused {
         background: rgba(17, 19, 24, 0.92) !important;
         border-color: #38bdf8 !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar :is(.search-genre-trigger-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .mobile-search-collapse-btn:not(:hover):not(.spatial-focus):not(:focus-visible)),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) header#topUnifiedBar :is(.search-genre-trigger-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .mobile-search-collapse-btn:not(:hover):not(.spatial-focus):not(:focus-visible)),
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .mobile-search-collapse-btn:not(:hover):not(.spatial-focus):not(:focus-visible) {
         background: rgba(255, 255, 255, 0.08) !important;
         color: #f3f4f6 !important;
         border-right-color: rgba(255, 255, 255, 0.18) !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn.is-open:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) header#topUnifiedBar .search-genre-trigger-btn.is-open:not(:hover):not(.spatial-focus):not(:focus-visible),
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn.is-open:not(:hover):not(.spatial-focus):not(:focus-visible) {
         background: rgba(255, 255, 255, 0.16) !important;
         color: #ffffff !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn.has-active-genre:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) header#topUnifiedBar .search-genre-trigger-btn.has-active-genre:not(:hover):not(.spatial-focus):not(:focus-visible),
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn.has-active-genre:not(:hover):not(.spatial-focus):not(:focus-visible) {
         background: rgba(14, 165, 233, 0.28) !important;
         color: #f3f4f6 !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-input-wrap input,
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) header#topUnifiedBar .search-input-wrap input,
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-input-wrap input {
         color: #ffffff !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-input-wrap input::placeholder,
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) header#topUnifiedBar .search-input-wrap input::placeholder,
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-input-wrap input::placeholder {
         color: rgba(229, 231, 235, 0.78) !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-submit-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) header#topUnifiedBar .search-submit-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-submit-btn:not(:hover):not(.spatial-focus):not(:focus-visible) {
         color: #f3f4f6 !important;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-clear-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) header#topUnifiedBar .search-clear-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
       body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-clear-btn:not(:hover):not(.spatial-focus):not(:focus-visible) {
         background: rgba(255, 255, 255, 0.16) !important;
         border-color: rgba(255, 255, 255, 0.24) !important;
@@ -358,7 +358,7 @@
         border-radius: 6px !important;
       }
       body[data-theme="light"]:not(.hero-slider-expanded) header#topUnifiedBar #searchInput:is(.spatial-focus, :focus-visible),
-      :is(body[data-theme="light"].hero-scrolled-past header#topUnifiedBar #searchInput, body[data-theme="light"].page-scrolled header#topUnifiedBar #searchInput):is(.spatial-focus, :focus-visible),
+      :is(body[data-theme="light"].hero-scrolled-past header#topUnifiedBar #searchInput, body[data-theme="light"].page-scrolled header#topUnifiedBar #searchInput, body[data-theme="light"].tp-onboarding-card-visible header#topUnifiedBar #searchInput):is(.spatial-focus, :focus-visible),
       body[data-theme="light"].modal-open-pause-hero.detail-scrolled header#topUnifiedBar #searchInput:is(.spatial-focus, :focus-visible) {
         background: #e0f2fe !important;
         color: #0f172a !important;
@@ -419,13 +419,13 @@
       body[data-theme="light"] header#topUnifiedBar :is(.search-genre-trigger-btn:not(.spatial-focus):not(:focus-visible) .search-genre-quick-reset, .search-genre-trigger-btn:not(.spatial-focus):not(:focus-visible) .search-genre-quick-reset *) {
         color: #0f172a !important;
       }
-      body[data-theme="light"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn:not(:hover) .search-genre-quick-reset,
+      body[data-theme="light"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) header#topUnifiedBar .search-genre-trigger-btn:not(:hover) .search-genre-quick-reset,
       body[data-theme="light"].modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn:not(:hover) .search-genre-quick-reset {
         background: rgba(255, 255, 255, 0.18) !important;
         border-color: rgba(255, 255, 255, 0.34) !important;
         color: #ffffff !important;
       }
-      body[data-theme="light"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn:not(:hover) .search-genre-quick-reset *,
+      body[data-theme="light"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) header#topUnifiedBar .search-genre-trigger-btn:not(:hover) .search-genre-quick-reset *,
       body[data-theme="light"].modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn:not(:hover) .search-genre-quick-reset * {
         color: #ffffff !important;
       }
@@ -513,12 +513,16 @@
         margin-top: 0 !important;
       }
       body.tp-onboarding-card-visible header#topUnifiedBar {
-        background: rgba(11, 12, 15, 0.94) !important;
-        box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.08), 0 6px 20px rgba(0, 0, 0, 0.36) !important;
+        background: rgba(0, 0, 0, 0.96) !important;
+        box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.08), 0 6px 20px rgba(0, 0, 0, 0.72) !important;
       }
       body[data-theme="light"].tp-onboarding-card-visible header#topUnifiedBar {
-        background: rgba(255, 255, 255, 0.96) !important;
-        box-shadow: inset 0 -1px 0 rgba(17, 20, 24, 0.10), 0 4px 14px rgba(15, 23, 42, 0.08) !important;
+        background: rgba(255, 255, 255, 0.97) !important;
+        box-shadow: inset 0 -1px 0 rgba(15, 23, 42, 0.11), 0 4px 14px rgba(15, 23, 42, 0.07) !important;
+      }
+      body[data-theme="cyberpunk"].tp-onboarding-card-visible header#topUnifiedBar {
+        background: linear-gradient(90deg, rgba(14, 4, 32, 0.98) 0%, rgba(5, 2, 18, 0.98) 55%, rgba(3, 14, 30, 0.98) 100%) !important;
+        border-bottom: 1px solid rgba(0, 240, 255, 0.56) !important;
       }
       body.modal-open-pause-hero .tp-status-ampel-banner-mount {
         display: none;
@@ -854,6 +858,131 @@
         line-height: 1.45;
         margin-top: 3px;
       }
+      /* Kompakter 4-Spalten Status-Streifen auf Startseite & K3-Onboarding-Sheet */
+      .tp-k3-status-strip {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 8px;
+        width: 100%;
+        box-sizing: border-box;
+      }
+      .tp-k3-onboard-card.is-sheet .tp-k3-status-strip {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      @media (max-width: 720px) {
+        .tp-k3-status-strip {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 7px;
+        }
+      }
+      @media (max-width: 340px) {
+        .tp-k3-status-strip,
+        .tp-k3-onboard-card.is-sheet .tp-k3-status-strip {
+          grid-template-columns: 1fr;
+        }
+      }
+      .tp-k3-status-cell {
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        gap: 3px;
+        min-width: 0;
+        padding: 8px 10px;
+        border-radius: 10px;
+        background: #0b0d12;
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        box-sizing: border-box;
+        overflow: hidden;
+      }
+      .tp-k3-status-cell.is-ok {
+        border-color: rgba(16, 185, 129, 0.34);
+        background: linear-gradient(180deg, rgba(16, 185, 129, 0.07) 0%, #090b0f 100%);
+      }
+      .tp-k3-status-cell.is-warn {
+        border-color: rgba(245, 158, 11, 0.42);
+        background: linear-gradient(180deg, rgba(245, 158, 11, 0.09) 0%, #090b0f 100%);
+      }
+      .tp-k3-status-cell.is-err {
+        border-color: rgba(239, 68, 68, 0.44);
+        background: linear-gradient(180deg, rgba(239, 68, 68, 0.10) 0%, #090b0f 100%);
+      }
+      .tp-k3-status-label {
+        display: block;
+        font-size: 10px;
+        font-weight: 700;
+        line-height: 1.2;
+        letter-spacing: 0.045em;
+        text-transform: uppercase;
+        color: var(--muted, #9098a9);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .tp-k3-status-val {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        font-size: 12.5px;
+        font-weight: 700;
+        line-height: 1.25;
+        color: var(--text, #f0f2f6);
+      }
+      .tp-k3-status-val-text {
+        min-width: 0;
+        flex: 1 1 auto;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .tp-k3-status-cell.is-ok .tp-k3-status-val-text { color: #d1fae5; }
+      .tp-k3-status-cell.is-warn .tp-k3-status-val-text { color: #fde68a; }
+      .tp-k3-status-cell.is-err .tp-k3-status-val-text { color: #fecaca; }
+      body[data-theme="light"] .tp-k3-status-cell {
+        background: #f8fafc;
+        border-color: rgba(15, 23, 42, 0.11);
+      }
+      body[data-theme="light"] .tp-k3-status-cell.is-ok {
+        background: #f0fdf4;
+        border-color: rgba(5, 150, 105, 0.30);
+      }
+      body[data-theme="light"] .tp-k3-status-cell.is-warn {
+        background: #fffbeb;
+        border-color: rgba(217, 119, 6, 0.36);
+      }
+      body[data-theme="light"] .tp-k3-status-cell.is-err {
+        background: #fef2f2;
+        border-color: rgba(220, 38, 38, 0.36);
+      }
+      body[data-theme="light"] .tp-k3-status-label { color: #475569; }
+      body[data-theme="light"] .tp-k3-status-val { color: #0f172a; }
+      body[data-theme="light"] .tp-k3-status-cell.is-ok .tp-k3-status-val-text { color: #065f46; }
+      body[data-theme="light"] .tp-k3-status-cell.is-warn .tp-k3-status-val-text { color: #92400e; }
+      body[data-theme="light"] .tp-k3-status-cell.is-err .tp-k3-status-val-text { color: #991b1b; }
+      body[data-theme="cyberpunk"] .tp-k3-status-cell {
+        background: rgba(14, 6, 36, 0.92);
+        border-color: rgba(0, 240, 255, 0.28);
+      }
+      body[data-theme="cyberpunk"] .tp-k3-status-cell.is-ok {
+        background: linear-gradient(180deg, rgba(0, 245, 160, 0.12) 0%, rgba(12, 5, 32, 0.94) 100%);
+        border-color: rgba(0, 245, 160, 0.52);
+      }
+      body[data-theme="cyberpunk"] .tp-k3-status-cell.is-warn {
+        background: linear-gradient(180deg, rgba(251, 191, 36, 0.13) 0%, rgba(12, 5, 32, 0.94) 100%);
+        border-color: rgba(251, 191, 36, 0.58);
+      }
+      body[data-theme="cyberpunk"] .tp-k3-status-cell.is-err {
+        background: linear-gradient(180deg, rgba(255, 30, 142, 0.16) 0%, rgba(12, 5, 32, 0.94) 100%);
+        border-color: rgba(255, 30, 142, 0.65);
+      }
+      body[data-theme="cyberpunk"] .tp-k3-status-label { color: #a69fd4; }
+      body[data-theme="cyberpunk"] .tp-k3-status-cell.is-ok .tp-k3-status-val-text { color: #62ffd0; }
+      body[data-theme="cyberpunk"] .tp-k3-status-cell.is-warn .tp-k3-status-val-text { color: #fde68a; }
+      body[data-theme="cyberpunk"] .tp-k3-status-cell.is-err .tp-k3-status-val-text { color: #ff8bc6; }
+      body[data-device="tv"] .tp-k3-status-strip { gap: 10px; }
+      body[data-device="tv"] .tp-k3-status-cell { padding: 11px 14px; border-radius: 11px; }
+      body[data-device="tv"] .tp-k3-status-label { font-size: 11.5px; }
+      body[data-device="tv"] .tp-k3-status-val { font-size: 15px; gap: 8px; }
       /* Native TelePort Key-Import & Onboarding-Konsole fuer angemeldete Geraete ohne Film-Schluessel */
       .tp-device-onboarding-card {
         position: relative;
@@ -3700,198 +3829,368 @@
         animation: none !important;
       }
 
-      /* ===== HEIMKINO / OLED DARK THEME (tiefes Schwarz ohne Grauschleier; Light & Cyberpunk unberührt, TV-safe) ===== */
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) {
-        background-color: #020203;
+      /* ===== AMOLED PURE DARK HARMONY PACK (#000000 Basis, 0 Grauschleier, alle GUI-Bereiche, TV-safe) ===== */
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]),
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) #tmaBootSplashscreen {
+        background-color: #000000;
       }
       body:not([data-theme="light"]):not([data-theme="cyberpunk"]) header#topUnifiedBar {
-        background: rgba(2, 2, 4, 0.92);
-        box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.06), 0 6px 20px rgba(0, 0, 0, 0.72);
+        background: rgba(0, 0, 0, 0.94);
+        box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.08), 0 6px 20px rgba(0, 0, 0, 0.82);
       }
       body:not([data-theme="light"]):not([data-theme="cyberpunk"]).hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar,
       body:not([data-theme="light"]):not([data-theme="cyberpunk"]).modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar {
         background-color: transparent !important;
-        background-image: linear-gradient(180deg, rgba(2, 2, 3, 0.84) 0%, rgba(2, 2, 3, 0.34) 64%, rgba(2, 2, 3, 0) 100%) !important;
+        background-image: linear-gradient(180deg, rgba(0, 0, 0, 0.86) 0%, rgba(0, 0, 0, 0.36) 64%, rgba(0, 0, 0, 0) 100%) !important;
         box-shadow: none !important;
       }
       body:not([data-theme="light"]):not([data-theme="cyberpunk"]) header#topUnifiedBar :is(#sidebarToggleBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #topBarBackBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #navBtnWishlist:not(:hover):not(.spatial-focus):not(:focus-visible), .top-adj-nav-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .hero-hide-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .brand-logo:not(:hover):not(.spatial-focus):not(:focus-visible)) {
-        background: rgba(8, 9, 13, 0.76) !important;
-        border-color: rgba(255, 255, 255, 0.11) !important;
-        color: #e6e8ed !important;
+        background: rgba(8, 9, 12, 0.86) !important;
+        border-color: rgba(255, 255, 255, 0.12) !important;
+        color: #f0f2f6 !important;
       }
       body:not([data-theme="light"]):not([data-theme="cyberpunk"]) header#topUnifiedBar .media-mode-switch-inline {
-        background: rgba(7, 8, 12, 0.78) !important;
-        border-color: rgba(255, 255, 255, 0.11) !important;
-      }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) header#topUnifiedBar :is(.media-mode-tab.active-movie, .media-mode-tab.active-series) {
-        background: #dce0e8 !important;
-        color: #050608 !important;
-        border-color: #dce0e8 !important;
-      }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) header#topUnifiedBar .search-bar {
-        background: rgba(6, 7, 10, 0.84) !important;
+        background: rgba(7, 8, 11, 0.88) !important;
         border-color: rgba(255, 255, 255, 0.12) !important;
       }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) header#topUnifiedBar :is(.media-mode-tab.active-movie, .media-mode-tab.active-series) {
+        background: #f0f2f6 !important;
+        color: #000000 !important;
+        border-color: #f0f2f6 !important;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) header#topUnifiedBar .search-bar {
+        background: rgba(6, 7, 10, 0.90) !important;
+        border-color: rgba(255, 255, 255, 0.13) !important;
+      }
       body:not([data-theme="light"]):not([data-theme="cyberpunk"]) header#topUnifiedBar :is(.search-bar:focus-within, .search-bar.is-search-focused) {
-        background: rgba(10, 12, 16, 0.96) !important;
+        background: rgba(9, 11, 15, 0.98) !important;
         border-color: #38bdf8 !important;
       }
       body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .hero-stage-wrap {
-        background: #020203;
+        background: #000000;
       }
       body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .hero-scrim-layer {
         background:
-          linear-gradient(180deg, rgba(2, 2, 3, 0.34) 0%, rgba(2, 2, 3, 0) 60px),
-          linear-gradient(0deg, #020203 0%, rgba(2, 2, 3, 0.95) 10%, rgba(2, 2, 3, 0.50) 26%, rgba(2, 2, 3, 0.10) 44%, rgba(2, 2, 3, 0) 60%),
-          linear-gradient(90deg, rgba(2, 2, 3, 0.90) 0%, rgba(2, 2, 3, 0.68) 24%, rgba(2, 2, 3, 0.30) 46%, rgba(2, 2, 3, 0.05) 66%, rgba(2, 2, 3, 0) 80%),
-          linear-gradient(90deg, #020203 0%, rgba(2, 2, 3, 0) 3.5%, rgba(2, 2, 3, 0) 96.5%, #020203 100%);
+          linear-gradient(180deg, rgba(0, 0, 0, 0.36) 0%, rgba(0, 0, 0, 0) 64px),
+          linear-gradient(0deg, #000000 0%, rgba(0, 0, 0, 0.96) 10%, rgba(0, 0, 0, 0.54) 26%, rgba(0, 0, 0, 0.12) 44%, rgba(0, 0, 0, 0) 60%),
+          linear-gradient(90deg, rgba(0, 0, 0, 0.92) 0%, rgba(0, 0, 0, 0.70) 24%, rgba(0, 0, 0, 0.32) 46%, rgba(0, 0, 0, 0.05) 66%, rgba(0, 0, 0, 0) 80%),
+          linear-gradient(90deg, #000000 0%, rgba(0, 0, 0, 0) 3.5%, rgba(0, 0, 0, 0) 96.5%, #000000 100%);
       }
       body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .hero-stage-wrap.hero-bright-backdrop .hero-scrim-layer {
         background:
-          linear-gradient(180deg, rgba(2, 2, 3, 0.52) 0%, rgba(2, 2, 3, 0) 100px),
-          linear-gradient(0deg, #020203 0%, rgba(2, 2, 3, 0.97) 12%, rgba(2, 2, 3, 0.58) 28%, rgba(2, 2, 3, 0.14) 46%, rgba(2, 2, 3, 0) 64%),
-          linear-gradient(90deg, rgba(2, 2, 3, 0.94) 0%, rgba(2, 2, 3, 0.78) 26%, rgba(2, 2, 3, 0.44) 48%, rgba(2, 2, 3, 0.10) 68%, rgba(2, 2, 3, 0) 84%),
-          linear-gradient(90deg, #020203 0%, rgba(2, 2, 3, 0) 3.5%, rgba(2, 2, 3, 0) 96.5%, #020203 100%);
+          linear-gradient(180deg, rgba(0, 0, 0, 0.54) 0%, rgba(0, 0, 0, 0) 100px),
+          linear-gradient(0deg, #000000 0%, rgba(0, 0, 0, 0.98) 12%, rgba(0, 0, 0, 0.60) 28%, rgba(0, 0, 0, 0.16) 46%, rgba(0, 0, 0, 0) 64%),
+          linear-gradient(90deg, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0.80) 26%, rgba(0, 0, 0, 0.44) 48%, rgba(0, 0, 0, 0.10) 68%, rgba(0, 0, 0, 0) 84%),
+          linear-gradient(90deg, #000000 0%, rgba(0, 0, 0, 0) 3.5%, rgba(0, 0, 0, 0) 96.5%, #000000 100%);
       }
       body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .hero-scroll-dim-overlay {
-        background: #020203;
+        background: #000000;
       }
       body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .hero-btn-play:not(.is-trailer-unavailable):not(:hover):not(.spatial-focus):not(:focus-visible) {
-        background: #e2e6ee;
-        border-color: #e2e6ee;
-        color: #050608;
+        background: #f0f2f6;
+        border-color: #f0f2f6;
+        color: #000000;
       }
       body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.hero-btn-info, .hero-btn-wishlist, .hero-scroll-down-hint, .hero-circle-arrow) {
-        background: rgba(8, 9, 13, 0.78);
-        border-color: rgba(255, 255, 255, 0.14);
+        background: rgba(6, 7, 10, 0.84);
+        border-color: rgba(255, 255, 255, 0.15);
       }
       body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .hero-dots-nav {
-        background: radial-gradient(ellipse at center, rgba(2, 2, 3, 0.78) 0%, rgba(2, 2, 3, 0.34) 75%, rgba(2, 2, 3, 0) 100%);
+        background: radial-gradient(ellipse at center, rgba(0, 0, 0, 0.82) 0%, rgba(0, 0, 0, 0.36) 75%, rgba(0, 0, 0, 0) 100%);
       }
       body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.sidebar-drawer, .tv-quick-jump-elevator) {
-        background: rgba(5, 6, 9, 0.98);
-        border-color: rgba(255, 255, 255, 0.08);
-      }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .sidebar-header {
-        background: rgba(9, 10, 14, 0.96);
-        border-bottom-color: rgba(255, 255, 255, 0.07);
-      }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .sidebar-drawer.has-subpanel .sidebar-body {
-        border-right-color: rgba(255, 255, 255, 0.07);
-      }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .tv-quick-jump-elevator.has-subpanel .tv-elevator-main-col {
-        border-left-color: rgba(255, 255, 255, 0.07);
-      }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.sidebar-right-subpanel, .tv-elevator-subpanel) {
-        background: rgba(3, 3, 5, 0.98);
-      }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.sidebar-section, .rm-filter-panel, .rm-time-filter-group) {
-        background: rgba(255, 255, 255, 0.025);
-        border-color: rgba(255, 255, 255, 0.065);
-      }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .sidebar-menu-row {
-        background: rgba(255, 255, 255, 0.03);
-        border-color: rgba(255, 255, 255, 0.07);
-      }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .sidebar-menu-row.active {
-        background: rgba(255, 255, 255, 0.10);
-        border-color: rgba(255, 255, 255, 0.22);
-      }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .direct-filter-card:not(.state-inc):not(.state-exc) {
-        background: rgba(255, 255, 255, 0.03);
-        border-color: rgba(255, 255, 255, 0.08);
-      }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .floating-filter-bar {
-        background: rgba(6, 7, 10, 0.92);
-        border-color: rgba(255, 255, 255, 0.075);
-      }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.ff-controls-grid > .btn:not(.red):not(.danger):not(.blue):not(.green):not(.purple):not(.amber):not(.active):not(.ff-quick-reset-btn), .ff-tab-btn, .sort-select, .mode-filter-select, .new-filter-select) {
-        background-color: rgba(255, 255, 255, 0.035);
-        border-color: rgba(255, 255, 255, 0.085);
-        color: #dce0e8;
-      }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.sort-select option, .mode-filter-select option, .new-filter-select option) {
-        background-color: #090a0e;
-        color: #e6e8ed;
-      }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.mode-filter-select.active-mode, .new-filter-select.active-new) {
-        background-color: rgba(255, 255, 255, 0.075);
-        border-color: rgba(255, 255, 255, 0.18);
-      }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .card .card-poster-wrap {
-        background: #08090c;
-        border-color: rgba(255, 255, 255, 0.06);
-      }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.panel-box, .modal, .submodal-box, .tp-overlay-card, .tp-acc-modal, .page-jump-modal-box, .person-spotlight-card, .search-autocomplete-box, .search-genre-dropdown-overlay, .tp-status-ampel-banner, .tp-device-onboarding-card, .tp-k3-onboard-card, .lightbox-toolbar) {
-        background: #08090d;
+        background: rgba(4, 5, 7, 0.99);
         border-color: rgba(255, 255, 255, 0.09);
       }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.tp-acc-card, .tp-acc-drawer, .world-portal-card, .detail-delivery-popover) {
-        background: #0d0f15;
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .sidebar-header {
+        background: #08090c;
+        border-bottom-color: rgba(255, 255, 255, 0.08);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .sidebar-drawer.has-subpanel .sidebar-body {
+        border-right-color: rgba(255, 255, 255, 0.08);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .tv-quick-jump-elevator.has-subpanel .tv-elevator-main-col {
+        border-left-color: rgba(255, 255, 255, 0.08);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.sidebar-right-subpanel, .tv-elevator-subpanel) {
+        background: #020203;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.sidebar-section, .rm-filter-panel, .rm-time-filter-group) {
+        background: #08090c;
         border-color: rgba(255, 255, 255, 0.08);
       }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.rm-ctrl-select, .rm-ctrl-input, .tma-input, .tma-select, .tma-textarea, .backup-input, .backup-select) {
-        background-color: #050609;
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .sidebar-menu-row {
+        background: #0b0d12;
+        border-color: rgba(255, 255, 255, 0.08);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .sidebar-menu-row.active {
+        background: rgba(255, 255, 255, 0.11);
+        border-color: rgba(255, 255, 255, 0.26);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .direct-filter-card:not(.state-inc):not(.state-exc) {
+        background: #090b0f;
+        border-color: rgba(255, 255, 255, 0.09);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .floating-filter-bar {
+        background: rgba(4, 5, 7, 0.94);
+        border-color: rgba(255, 255, 255, 0.09);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.ff-controls-grid > .btn:not(.red):not(.danger):not(.blue):not(.green):not(.purple):not(.amber):not(.active):not(.ff-quick-reset-btn), .ff-tab-btn, .sort-select, .mode-filter-select, .new-filter-select) {
+        background-color: #0b0d12;
+        border-color: rgba(255, 255, 255, 0.10);
+        color: #e6e9f0;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.sort-select option, .mode-filter-select option, .new-filter-select option) {
+        background-color: #08090c;
+        color: #f0f2f6;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.mode-filter-select.active-mode, .new-filter-select.active-new) {
+        background-color: #13161e;
+        border-color: rgba(255, 255, 255, 0.22);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .card .card-poster-wrap {
+        background: #06070a;
+        border-color: rgba(255, 255, 255, 0.07);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.panel-box, .modal, .submodal-box, .tp-overlay-card, .tp-acc-modal, .page-jump-modal-box, .person-spotlight-card, .search-autocomplete-box, .search-genre-dropdown-overlay, .tp-status-ampel-banner, .tp-device-onboarding-card, .tp-k3-onboard-card, .tp-vip-empty-state-card, .tp-vault-banner, .tp-kb-help-card, .lightbox-toolbar) {
+        background: #07080b;
         border-color: rgba(255, 255, 255, 0.10);
       }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.detail-curtain-shell, .detail-content-body, .detail-sticky-mini-header) {
-        background-color: #030305;
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.tp-overlay-backdrop, .submodal-backdrop, .tp-k3-sheet-backdrop) {
+        background: rgba(0, 0, 0, 0.86);
       }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) #smartPageIndicatorBtn {
-        background: rgba(6, 7, 10, 0.94);
-        border-color: rgba(255, 255, 255, 0.11);
-        color: #dce0e8;
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.tp-acc-card, .tp-acc-drawer, .tp-acc-profile-bar, .tp-onboard-step:not(.is-primary), .tp-onboard-more-details, .tp-keyring-section, .tp-status-ampel-item:not(.is-ok):not(.is-warn):not(.is-err), .tp-k3-live-box, .tp-overlay-guide, .tp-overlay-qr-box, .world-portal-card, .detail-delivery-popover, .tp-device-card, .tp-account-diag-row, .cw-card, .backup-cockpit-box) {
+        background: #0c0e13;
+        border-color: rgba(255, 255, 255, 0.09);
       }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .page-counter-pill {
-        background: rgba(8, 9, 13, 0.88);
-        border-color: rgba(255, 255, 255, 0.10);
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .tp-onboard-step.is-primary {
+        background: linear-gradient(180deg, rgba(56, 189, 248, 0.08) 0%, #090b10 100%);
+        border-color: rgba(56, 189, 248, 0.34);
       }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .catalog-focus-info-bar {
-        background: rgba(3, 4, 7, 0.93);
-        border-color: rgba(56, 189, 248, 0.24);
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .tp-kcommit-diag-card {
+        background: linear-gradient(145deg, rgba(239, 68, 68, 0.14) 0%, #08090d 100%);
+        border-color: rgba(248, 113, 113, 0.48);
       }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.catalog-edge-trigger-left, .catalog-edge-trigger-right) {
-        background: rgba(8, 9, 13, 0.84);
-        border-color: rgba(255, 255, 255, 0.10);
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.tp-acc-seg, .tp-acc-subseg, .tp-k3-seg, .tp-keyring-tabs) {
+        background: #040507;
+        border-color: rgba(255, 255, 255, 0.09);
       }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) #hudToast {
-        background: rgba(7, 8, 12, 0.96);
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.rm-ctrl-select, .rm-ctrl-input, .tma-input, .tma-select, .tma-textarea, .backup-input, .backup-select, .tp-onboard-input, .tp-k3-code-input, .tp-keyring-url-row, .tp-onboard-pair-code) {
+        background-color: #030406;
         border-color: rgba(255, 255, 255, 0.12);
       }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.detail-curtain-shell, .detail-content-body, .detail-sticky-mini-header) {
+        background-color: #000000;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .tp-random-pull-stage {
+        background: linear-gradient(180deg, #000000 0%, #08090c 100%);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .tp-random-pull-card {
+        background: #0a0b0f;
+        border-color: rgba(255, 255, 255, 0.10);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) #busyOverlayBar {
+        background: rgba(6, 7, 10, 0.96);
+        border-color: rgba(56, 189, 248, 0.34);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) #smartPageIndicatorBtn {
+        background: rgba(5, 6, 9, 0.96);
+        border-color: rgba(255, 255, 255, 0.12);
+        color: #e6e9f0;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .page-counter-pill {
+        background: rgba(7, 8, 11, 0.92);
+        border-color: rgba(255, 255, 255, 0.11);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .catalog-focus-info-bar {
+        background: rgba(2, 3, 5, 0.95);
+        border-color: rgba(56, 189, 248, 0.28);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.catalog-edge-trigger-left, .catalog-edge-trigger-right) {
+        background: rgba(7, 8, 11, 0.90);
+        border-color: rgba(255, 255, 255, 0.11);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) #hudToast {
+        background: rgba(6, 7, 10, 0.97);
+        border-color: rgba(255, 255, 255, 0.13);
+      }
       body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.detail-btn-glass, .detail-version-select) {
-        background: rgba(8, 9, 13, 0.82);
+        background: rgba(7, 8, 11, 0.86);
         border-color: rgba(255, 255, 255, 0.16);
       }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.detail-btn-play-white) {
-        background: #e2e6ee;
-        border-color: #e2e6ee;
-        color: #050608;
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .detail-btn-play-white {
+        background: #f0f2f6;
+        border-color: #f0f2f6;
+        color: #000000;
       }
-      body:not([data-theme="light"]):not([data-theme="cyberpunk"])[data-device="tv"] :is(header#topUnifiedBar, .sidebar-drawer, .tv-quick-jump-elevator, .floating-filter-bar, .panel-box, .modal, .submodal-box, .tp-overlay-card, .tp-acc-modal, #smartPageIndicatorBtn, .catalog-focus-info-bar, .catalog-edge-trigger-left, .catalog-edge-trigger-right, #hudToast) {
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"])[data-device="tv"] :is(.tp-status-ampel-banner, .tp-device-onboarding-card, .tp-vip-empty-state-card) {
+        background: #08090c;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"])[data-device="tv"] :is(header#topUnifiedBar, .sidebar-drawer, .tv-quick-jump-elevator, .floating-filter-bar, .panel-box, .modal, .submodal-box, .tp-overlay-card, .tp-acc-modal, .tp-device-onboarding-card, .tp-k3-onboard-card, #smartPageIndicatorBtn, .catalog-focus-info-bar, .catalog-edge-trigger-left, .catalog-edge-trigger-right, #hudToast) {
         box-shadow: none !important;
       }
 
-      /* ===== CYBERPUNK HARMONY PACK (Topbar, Hero, Sidebar, Filterbar, Page-Indicator, Hover-Toast, Edge-Trigger; TV-safe) ===== */
+      /* ===== WHITE / DAYLIGHT STUDIO HARMONY PACK (Alle GUI-Bereiche, hoher Kontrast, keine dunklen Reste) ===== */
+      body[data-theme="light"] :is(.submodal-backdrop, .tp-k3-sheet-backdrop) {
+        background: rgba(15, 23, 42, 0.48);
+      }
+      body[data-theme="light"] :is(.submodal-box, .page-jump-modal-box, .person-spotlight-card, .tp-kb-help-card, .tp-k3-onboard-card) {
+        background: #ffffff;
+        color: #0f172a;
+        border-color: rgba(15, 23, 42, 0.12);
+        box-shadow: 0 18px 44px rgba(15, 23, 42, 0.16);
+      }
+      body[data-theme="light"] .tp-status-slim-btn.is-accent {
+        background: #fef3c7;
+        border-color: rgba(217, 119, 6, 0.42);
+        color: #92400e;
+      }
+      body[data-theme="light"] .tp-keyring-status-banner {
+        background: #f0f9ff;
+        border-color: rgba(2, 132, 199, 0.34);
+        color: #0c4a6e;
+      }
+      body[data-theme="light"] .tp-keyring-status-banner.is-ok {
+        background: #ecfdf5;
+        border-color: rgba(5, 150, 105, 0.36);
+        color: #065f46;
+      }
+      body[data-theme="light"] .tp-keyring-status-banner.is-err {
+        background: #fef2f2;
+        border-color: rgba(220, 38, 38, 0.36);
+        color: #991b1b;
+      }
+      body[data-theme="light"] .tp-keyring-sas-card {
+        background: #ecfdf5;
+        border-color: rgba(5, 150, 105, 0.46);
+        color: #065f46;
+      }
+      body[data-theme="light"] .tp-keyring-sas-card.is-amber {
+        background: #fffbeb;
+        border-color: rgba(217, 119, 6, 0.46);
+        color: #92400e;
+      }
+      body[data-theme="light"] :is(.tp-overlay-guide, .tp-overlay-qr-box) {
+        background: #f8fafc;
+        border-color: rgba(15, 23, 42, 0.14);
+        color: #334155;
+      }
+      body[data-theme="light"] .tp-overlay-qr-box {
+        border-color: #0284c7;
+        color: #0f172a;
+      }
+      body[data-theme="light"] .tp-overlay-badge {
+        background: #e0f2fe;
+        border-color: rgba(2, 132, 199, 0.34);
+        color: #0369a1;
+      }
+      body[data-theme="light"] .tp-overlay-badge.is-ok {
+        background: #ecfdf5;
+        border-color: rgba(5, 150, 105, 0.34);
+        color: #047857;
+      }
+      body[data-theme="light"] :is(.tp-k3-inapp-guide, .tp-k3-tofu-compare, .tp-tofu-note) {
+        background: #fffbeb;
+        border-color: rgba(217, 119, 6, 0.38);
+        color: #1e293b;
+      }
+      body[data-theme="light"] .tp-onboard-sas-box {
+        background: #ecfdf5;
+        border-color: rgba(5, 150, 105, 0.36);
+        color: #065f46;
+      }
+      body[data-theme="light"] .tp-onboard-step.is-active {
+        border-color: rgba(5, 150, 105, 0.50);
+      }
+      body[data-theme="light"] .tp-ref-link-box {
+        background: #f0fdf4;
+        border-color: rgba(5, 150, 105, 0.34);
+      }
+      body[data-theme="light"] .tp-acc-avatar {
+        background: #ecfdf5;
+        border-color: rgba(5, 150, 105, 0.32);
+        color: #047857;
+      }
+      body[data-theme="light"] .tp-acc-feedback {
+        color: #dc2626;
+      }
+      body[data-theme="light"] .tp-acc-modal .tp-account-diag-details {
+        border-color: rgba(15, 23, 42, 0.12);
+      }
+      body[data-theme="light"] :is(.tp-device-card, .tp-account-diag-row, .cw-card) {
+        background: #ffffff;
+        border-color: rgba(15, 23, 42, 0.11);
+        color: #0f172a;
+      }
+      body[data-theme="light"] .stream-meta-pill {
+        background: #f1f5f9;
+        border-color: #cbd5e1;
+        color: #334155;
+      }
+      body[data-theme="light"] .stream-meta-pill.size {
+        background: #e0f2fe;
+        border-color: #7dd3fc;
+        color: #0369a1;
+      }
+      body[data-theme="light"] .stream-meta-pill.tags {
+        background: #ede9fe;
+        border-color: #c4b5fd;
+        color: #5b21b6;
+      }
+      body[data-theme="light"] .ep-progress-badge {
+        background: #f1f5f9;
+        border-color: #cbd5e1;
+        color: #334155;
+      }
+      body[data-theme="light"] .ep-progress-badge.next {
+        background: #e0f2fe;
+        border-color: #7dd3fc;
+        color: #0369a1;
+      }
+      body[data-theme="light"] :is(.detail-curtain-shell, .detail-content-body, .detail-sticky-mini-header) {
+        background-color: #f5f7fa;
+      }
+      body[data-theme="light"] .detail-delivery-popover {
+        background: #ffffff;
+        border-color: rgba(15, 23, 42, 0.14);
+        color: #0f172a;
+        box-shadow: 0 14px 36px rgba(15, 23, 42, 0.14);
+      }
+      body[data-theme="light"] .tp-binge-next-btn {
+        background: #ecfdf5;
+        border-color: rgba(5, 150, 105, 0.42);
+        color: #065f46;
+      }
+      body[data-theme="light"] .tp-delta-sync-badge {
+        background: #f0f9ff;
+        border-color: rgba(2, 132, 199, 0.30);
+        color: #0369a1;
+      }
+      body[data-theme="light"][data-device="tv"] :is(header#topUnifiedBar, .sidebar-drawer, .tv-quick-jump-elevator, .floating-filter-bar, .panel-box, .modal, .submodal-box, .tp-overlay-card, .tp-acc-modal, .tp-device-onboarding-card, .tp-k3-onboard-card, #smartPageIndicatorBtn, .catalog-focus-info-bar, #hudToast) {
+        box-shadow: none !important;
+      }
+
+      /* ===== CYBERPUNK HARMONY PACK (Alle GUI-Bereiche auf AMOLED-tiefem #03000a; TV-safe) ===== */
       /* 1. Topbar (über Hero/Detail transparent mit Cyber-Tönung & gescrollt neon-indigo) */
       body[data-theme="cyberpunk"] header#topUnifiedBar {
-        background: linear-gradient(90deg, rgba(16, 4, 34, 0.96) 0%, rgba(8, 3, 24, 0.96) 54%, rgba(4, 16, 34, 0.96) 100%);
+        background: linear-gradient(90deg, rgba(14, 3, 30, 0.97) 0%, rgba(6, 2, 20, 0.97) 54%, rgba(3, 14, 30, 0.97) 100%);
         border-bottom: 1px solid rgba(0, 240, 255, 0.56);
         box-shadow: inset 0 -1px 0 rgba(255, 30, 142, 0.48), 0 6px 26px rgba(0, 240, 255, 0.14), 0 2px 16px rgba(255, 30, 142, 0.22);
       }
       body[data-theme="cyberpunk"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar,
       body[data-theme="cyberpunk"].modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar {
         background-color: transparent !important;
-        background-image: linear-gradient(180deg, rgba(12, 3, 30, 0.86) 0%, rgba(18, 4, 38, 0.42) 60%, rgba(4, 1, 12, 0) 100%) !important;
+        background-image: linear-gradient(180deg, rgba(10, 2, 24, 0.88) 0%, rgba(15, 3, 32, 0.42) 60%, rgba(3, 0, 10, 0) 100%) !important;
         border-bottom: 0 !important;
         box-shadow: inset 0 -1px 0 rgba(0, 240, 255, 0.18) !important;
       }
       body[data-theme="cyberpunk"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar :is(#sidebarToggleBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #topBarBackBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #navBtnWishlist:not(:hover):not(.spatial-focus):not(:focus-visible), .top-adj-nav-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .hero-hide-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .brand-logo:not(:hover):not(.spatial-focus):not(:focus-visible)),
       body[data-theme="cyberpunk"].modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar :is(#sidebarToggleBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #topBarBackBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #navBtnWishlist:not(:hover):not(.spatial-focus):not(:focus-visible), .top-adj-nav-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .hero-hide-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .brand-logo:not(:hover):not(.spatial-focus):not(:focus-visible)),
       body[data-theme="cyberpunk"] header#topUnifiedBar :is(#sidebarToggleBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #topBarBackBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #navBtnWishlist:not(:hover):not(.spatial-focus):not(:focus-visible), .top-adj-nav-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .hero-hide-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .brand-logo:not(:hover):not(.spatial-focus):not(:focus-visible)) {
-        background: rgba(14, 6, 36, 0.78) !important;
+        background: rgba(12, 5, 32, 0.82) !important;
         border-color: rgba(0, 240, 255, 0.42) !important;
-        color: #eefcff !important;
-        box-shadow: 0 2px 12px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 30, 142, 0.22) !important;
+        color: #f0fdff !important;
+        box-shadow: 0 2px 12px rgba(0, 0, 0, 0.46), inset 0 1px 0 rgba(255, 30, 142, 0.22) !important;
       }
       body[data-theme="cyberpunk"] header#topUnifiedBar .teleport-logo-svg circle:first-child { stroke: #00f0ff; }
       body[data-theme="cyberpunk"] header#topUnifiedBar .teleport-logo-svg circle:nth-child(2) { stroke: #ff1e8e; }
@@ -3900,30 +4199,30 @@
       body[data-theme="cyberpunk"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .media-mode-switch-inline,
       body[data-theme="cyberpunk"].modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .media-mode-switch-inline,
       body[data-theme="cyberpunk"] header#topUnifiedBar .media-mode-switch-inline {
-        background: rgba(12, 5, 32, 0.80) !important;
+        background: rgba(10, 4, 28, 0.84) !important;
         border-color: rgba(0, 240, 255, 0.42) !important;
-        box-shadow: 0 2px 12px rgba(0, 0, 0, 0.40) !important;
+        box-shadow: 0 2px 12px rgba(0, 0, 0, 0.44) !important;
       }
       body[data-theme="cyberpunk"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar :is(.media-mode-tab.active-movie, .media-mode-tab.active-series),
       body[data-theme="cyberpunk"].modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar :is(.media-mode-tab.active-movie, .media-mode-tab.active-series),
       body[data-theme="cyberpunk"] header#topUnifiedBar :is(.media-mode-tab.active-movie, .media-mode-tab.active-series) {
         background: linear-gradient(135deg, #00f0ff 0%, #ff1e8e 100%) !important;
-        color: #04010c !important;
+        color: #03000a !important;
         border-color: rgba(255, 255, 255, 0.45) !important;
         box-shadow: 0 0 12px rgba(0, 240, 255, 0.34) !important;
       }
       body[data-theme="cyberpunk"] header#topUnifiedBar :is(.media-mode-tab.active-movie, .media-mode-tab.active-series) * {
-        color: #04010c !important;
+        color: #03000a !important;
       }
       body[data-theme="cyberpunk"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-bar,
       body[data-theme="cyberpunk"].modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-bar,
       body[data-theme="cyberpunk"] header#topUnifiedBar .search-bar {
-        background: rgba(8, 3, 22, 0.84) !important;
+        background: rgba(7, 2, 20, 0.88) !important;
         border-color: rgba(0, 240, 255, 0.46) !important;
-        box-shadow: 0 2px 14px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 30, 142, 0.22) !important;
+        box-shadow: 0 2px 14px rgba(0, 0, 0, 0.46), inset 0 1px 0 rgba(255, 30, 142, 0.22) !important;
       }
       body[data-theme="cyberpunk"] header#topUnifiedBar :is(.search-bar:focus-within, .search-bar.is-search-focused) {
-        background: rgba(12, 5, 34, 0.96) !important;
+        background: rgba(10, 4, 30, 0.98) !important;
         border-color: #00f0ff !important;
         box-shadow: 0 0 0 2px rgba(0, 240, 255, 0.36), 0 0 18px rgba(255, 30, 142, 0.26) !important;
       }
@@ -3940,11 +4239,11 @@
         box-shadow: inset 0 0 0 1px rgba(0, 240, 255, 0.52) !important;
       }
       body[data-theme="cyberpunk"] header#topUnifiedBar .search-input-wrap input {
-        color: #eefcff !important;
+        color: #f0fdff !important;
         caret-color: #00f0ff;
       }
       body[data-theme="cyberpunk"] header#topUnifiedBar .search-input-wrap input::placeholder {
-        color: rgba(166, 159, 212, 0.85) !important;
+        color: rgba(172, 165, 218, 0.85) !important;
       }
       body[data-theme="cyberpunk"] header#topUnifiedBar .search-clear-btn:not(:hover):not(.spatial-focus):not(:focus-visible) {
         background: rgba(255, 30, 142, 0.22) !important;
@@ -3959,7 +4258,7 @@
       body[data-theme="cyberpunk"] header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):is(.spatial-focus, :focus-visible),
       body[data-theme="cyberpunk"] header#topUnifiedBar > .btn:is(.spatial-focus, :focus-visible) {
         background: linear-gradient(135deg, #00f0ff 0%, #7ef9ff 100%) !important;
-        color: #04010c !important;
+        color: #03000a !important;
         border-color: #00f0ff !important;
         outline: 2.5px solid #ff1e8e !important;
         outline-offset: 2px !important;
@@ -3977,7 +4276,7 @@
       }
       body[data-theme="cyberpunk"] header#topUnifiedBar :is(.search-genre-trigger-btn, .mobile-search-collapse-btn, .search-clear-btn, .search-submit-btn):is(.spatial-focus, :focus-visible) {
         background: #00f0ff !important;
-        color: #04010c !important;
+        color: #03000a !important;
         border-color: #00f0ff !important;
         outline-color: #ff1e8e !important;
       }
@@ -3987,14 +4286,14 @@
         body[data-theme="cyberpunk"] header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):hover,
         body[data-theme="cyberpunk"] header#topUnifiedBar > .btn:hover {
           background: linear-gradient(135deg, #00f0ff 0%, #ff47a3 100%) !important;
-          color: #04010c !important;
+          color: #03000a !important;
           border-color: #ffffff !important;
           outline: 2px solid #00f0ff !important;
           outline-offset: 2px !important;
           box-shadow: 0 0 20px rgba(0, 240, 255, 0.44), 0 0 14px rgba(255, 30, 142, 0.40) !important;
         }
-        body[data-theme="cyberpunk"] header#topUnifiedBar .brand-logo:hover .teleport-logo-svg circle { stroke: #04010c !important; }
-        body[data-theme="cyberpunk"] header#topUnifiedBar .brand-logo:hover .teleport-logo-svg path { fill: #04010c !important; }
+        body[data-theme="cyberpunk"] header#topUnifiedBar .brand-logo:hover .teleport-logo-svg circle { stroke: #03000a !important; }
+        body[data-theme="cyberpunk"] header#topUnifiedBar .brand-logo:hover .teleport-logo-svg path { fill: #03000a !important; }
         body[data-theme="cyberpunk"] header#topUnifiedBar :is(.search-genre-trigger-btn, .mobile-search-collapse-btn, .search-submit-btn):hover {
           background: rgba(0, 240, 255, 0.18) !important;
           color: #ffffff !important;
@@ -4006,50 +4305,50 @@
         }
       }
 
-      /* 2. Hero Slider (Synthwave-Cyber-Fade statt flachem Schwarz + flackerfreier Play-Hover) */
+      /* 2. Hero Slider (Synthwave-Cyber-Fade auf #03000a) */
       body[data-theme="cyberpunk"] .hero-stage-wrap {
-        background: #04010c;
+        background: #03000a;
       }
       body[data-theme="cyberpunk"] .hero-scrim-layer {
         background:
-          linear-gradient(180deg, rgba(12, 3, 30, 0.46) 0%, rgba(12, 3, 30, 0) 68px),
-          linear-gradient(0deg, #04010c 0%, rgba(12, 4, 28, 0.94) 10%, rgba(18, 5, 38, 0.50) 27%, rgba(12, 4, 28, 0.10) 46%, rgba(4, 1, 12, 0) 64%),
-          linear-gradient(90deg, rgba(4, 1, 12, 0.92) 0%, rgba(14, 4, 34, 0.72) 24%, rgba(18, 5, 42, 0.34) 48%, rgba(4, 1, 12, 0.04) 70%, rgba(4, 1, 12, 0) 84%),
-          linear-gradient(90deg, #04010c 0%, rgba(4, 1, 12, 0) 4%, rgba(4, 1, 12, 0) 96%, #04010c 100%),
+          linear-gradient(180deg, rgba(10, 2, 24, 0.48) 0%, rgba(10, 2, 24, 0) 68px),
+          linear-gradient(0deg, #03000a 0%, rgba(10, 3, 24, 0.95) 10%, rgba(16, 4, 34, 0.50) 27%, rgba(10, 3, 24, 0.10) 46%, rgba(3, 0, 10, 0) 64%),
+          linear-gradient(90deg, rgba(3, 0, 10, 0.94) 0%, rgba(12, 3, 30, 0.74) 24%, rgba(16, 4, 38, 0.34) 48%, rgba(3, 0, 10, 0.04) 70%, rgba(3, 0, 10, 0) 84%),
+          linear-gradient(90deg, #03000a 0%, rgba(3, 0, 10, 0) 4%, rgba(3, 0, 10, 0) 96%, #03000a 100%),
           radial-gradient(ellipse 68% 54% at 10% 94%, rgba(255, 30, 142, 0.24) 0%, transparent 66%),
           radial-gradient(ellipse 58% 46% at 94% 18%, rgba(0, 240, 255, 0.20) 0%, transparent 64%);
       }
       body[data-theme="cyberpunk"] .hero-stage-wrap.hero-bright-backdrop .hero-scrim-layer {
         background:
-          linear-gradient(180deg, rgba(12, 3, 30, 0.62) 0%, rgba(12, 3, 30, 0) 104px),
-          linear-gradient(0deg, #04010c 0%, rgba(12, 4, 28, 0.96) 12%, rgba(18, 5, 38, 0.58) 30%, rgba(12, 4, 28, 0.14) 48%, rgba(4, 1, 12, 0) 66%),
-          linear-gradient(90deg, rgba(4, 1, 12, 0.95) 0%, rgba(14, 4, 34, 0.80) 28%, rgba(18, 5, 42, 0.46) 52%, rgba(4, 1, 12, 0.08) 74%, rgba(4, 1, 12, 0) 88%),
-          linear-gradient(90deg, #04010c 0%, rgba(4, 1, 12, 0) 4%, rgba(4, 1, 12, 0) 96%, #04010c 100%),
+          linear-gradient(180deg, rgba(10, 2, 24, 0.64) 0%, rgba(10, 2, 24, 0) 104px),
+          linear-gradient(0deg, #03000a 0%, rgba(10, 3, 24, 0.97) 12%, rgba(16, 4, 34, 0.58) 30%, rgba(10, 3, 24, 0.14) 48%, rgba(3, 0, 10, 0) 66%),
+          linear-gradient(90deg, rgba(3, 0, 10, 0.96) 0%, rgba(12, 3, 30, 0.80) 28%, rgba(16, 4, 38, 0.46) 52%, rgba(3, 0, 10, 0.08) 74%, rgba(3, 0, 10, 0) 88%),
+          linear-gradient(90deg, #03000a 0%, rgba(3, 0, 10, 0) 4%, rgba(3, 0, 10, 0) 96%, #03000a 100%),
           radial-gradient(ellipse 66% 52% at 10% 94%, rgba(255, 30, 142, 0.22) 0%, transparent 66%),
           radial-gradient(ellipse 56% 44% at 94% 18%, rgba(0, 240, 255, 0.18) 0%, transparent 64%);
       }
       body[data-theme="cyberpunk"]:not([data-device="tv"]) .hero-scrim-layer {
         background-image:
-          repeating-linear-gradient(0deg, rgba(0, 240, 255, 0.028) 0px, rgba(0, 240, 255, 0.028) 1px, transparent 1px, transparent 4px),
-          linear-gradient(180deg, rgba(12, 3, 30, 0.46) 0%, rgba(12, 3, 30, 0) 68px),
-          linear-gradient(0deg, #04010c 0%, rgba(12, 4, 28, 0.94) 10%, rgba(18, 5, 38, 0.50) 27%, rgba(12, 4, 28, 0.10) 46%, rgba(4, 1, 12, 0) 64%),
-          linear-gradient(90deg, rgba(4, 1, 12, 0.92) 0%, rgba(14, 4, 34, 0.72) 24%, rgba(18, 5, 42, 0.34) 48%, rgba(4, 1, 12, 0.04) 70%, rgba(4, 1, 12, 0) 84%),
-          linear-gradient(90deg, #04010c 0%, rgba(4, 1, 12, 0) 4%, rgba(4, 1, 12, 0) 96%, #04010c 100%),
+          repeating-linear-gradient(0deg, rgba(0, 240, 255, 0.025) 0px, rgba(0, 240, 255, 0.025) 1px, transparent 1px, transparent 4px),
+          linear-gradient(180deg, rgba(10, 2, 24, 0.48) 0%, rgba(10, 2, 24, 0) 68px),
+          linear-gradient(0deg, #03000a 0%, rgba(10, 3, 24, 0.95) 10%, rgba(16, 4, 34, 0.50) 27%, rgba(10, 3, 24, 0.10) 46%, rgba(3, 0, 10, 0) 64%),
+          linear-gradient(90deg, rgba(3, 0, 10, 0.94) 0%, rgba(12, 3, 30, 0.74) 24%, rgba(16, 4, 38, 0.34) 48%, rgba(3, 0, 10, 0.04) 70%, rgba(3, 0, 10, 0) 84%),
+          linear-gradient(90deg, #03000a 0%, rgba(3, 0, 10, 0) 4%, rgba(3, 0, 10, 0) 96%, #03000a 100%),
           radial-gradient(ellipse 68% 54% at 10% 94%, rgba(255, 30, 142, 0.28) 0%, transparent 66%),
           radial-gradient(ellipse 58% 46% at 94% 18%, rgba(0, 240, 255, 0.24) 0%, transparent 64%);
       }
-      body[data-theme="cyberpunk"] .hero-scroll-dim-overlay { background: #04010c; }
+      body[data-theme="cyberpunk"] .hero-scroll-dim-overlay { background: #03000a; }
       body[data-theme="cyberpunk"] .hero-kicker { color: #ff7cc0; text-shadow: 0 0 12px rgba(255, 30, 142, 0.45); }
       body[data-theme="cyberpunk"] .hero-btn-play:not(.is-trailer-unavailable) {
         background: linear-gradient(135deg, #00f5a0 0%, #00d9ff 100%);
         border-color: #62ffd0;
-        color: #041219;
+        color: #030f16;
         box-shadow: 0 0 18px rgba(0, 245, 160, 0.32), 0 6px 20px rgba(0, 0, 0, 0.56);
       }
       body[data-theme="cyberpunk"] .hero-btn-play:not(.is-trailer-unavailable):is(.spatial-focus, :focus-visible) {
         background: linear-gradient(135deg, #52ffc7 0%, #4de8ff 100%);
         border-color: #ffffff;
-        color: #04010c;
+        color: #03000a;
         transform: scale(1.025);
         box-shadow: 0 0 0 2.5px #00f0ff, 0 0 24px rgba(0, 240, 255, 0.56), 0 0 14px rgba(255, 30, 142, 0.38);
       }
@@ -4057,16 +4356,16 @@
         body[data-theme="cyberpunk"] .hero-btn-play:not(.is-trailer-unavailable):hover {
           background: linear-gradient(135deg, #52ffc7 0%, #4de8ff 100%);
           border-color: #ffffff;
-          color: #04010c;
+          color: #03000a;
           transform: scale(1.025);
           box-shadow: 0 0 0 2.5px #00f0ff, 0 0 24px rgba(0, 240, 255, 0.56), 0 0 14px rgba(255, 30, 142, 0.38);
         }
       }
       body[data-theme="cyberpunk"] :is(.hero-btn-info, .hero-btn-wishlist) {
-        background: rgba(16, 7, 42, 0.80);
+        background: rgba(14, 6, 38, 0.84);
         border-color: rgba(0, 240, 255, 0.42);
-        color: #eefcff;
-        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 30, 142, 0.22);
+        color: #f0fdff;
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 30, 142, 0.22);
       }
       body[data-theme="cyberpunk"] :is(.hero-btn-info, .hero-btn-wishlist).spatial-focus {
         background: rgba(0, 240, 255, 0.22);
@@ -4089,21 +4388,21 @@
         color: #c8ffea;
       }
       body[data-theme="cyberpunk"] .hero-scroll-down-hint {
-        background: rgba(12, 5, 34, 0.82);
+        background: rgba(10, 4, 30, 0.86);
         border-color: rgba(0, 240, 255, 0.44);
         color: #9ffbff;
-        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.56), 0 0 12px rgba(255, 30, 142, 0.20);
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.58), 0 0 12px rgba(255, 30, 142, 0.20);
       }
       body[data-theme="cyberpunk"] .hero-scroll-down-hint.spatial-focus {
         background: linear-gradient(135deg, #00f0ff 0%, #ff1e8e 100%);
         border-color: #ffffff;
-        color: #04010c;
+        color: #03000a;
       }
       body[data-theme="cyberpunk"] .hero-dots-nav {
-        background: radial-gradient(ellipse at center, rgba(16, 4, 34, 0.72) 0%, rgba(16, 4, 34, 0.32) 74%, rgba(4, 1, 12, 0) 100%);
+        background: radial-gradient(ellipse at center, rgba(14, 3, 30, 0.74) 0%, rgba(14, 3, 30, 0.32) 74%, rgba(3, 0, 10, 0) 100%);
       }
       body[data-theme="cyberpunk"] .hero-circle-arrow {
-        background: rgba(16, 7, 42, 0.76);
+        background: rgba(14, 6, 38, 0.80);
         border-color: rgba(0, 240, 255, 0.42);
         color: #9ffbff;
       }
@@ -4117,14 +4416,14 @@
         box-shadow: 0 0 10px rgba(0, 240, 255, 0.55);
       }
 
-      /* 3. Sidebars & Untermenüs (links & rechts, kein Grau mehr + Cyber-Hovers) */
+      /* 3. Sidebars & Untermenüs (links & rechts) */
       body[data-theme="cyberpunk"] :is(.sidebar-drawer, .tv-quick-jump-elevator) {
-        background: linear-gradient(170deg, rgba(13, 5, 36, 0.98) 0%, rgba(6, 2, 20, 0.99) 100%);
+        background: linear-gradient(170deg, rgba(11, 4, 32, 0.99) 0%, rgba(4, 1, 15, 0.99) 100%);
         border-color: rgba(0, 240, 255, 0.48);
         box-shadow: 0 0 42px rgba(0, 240, 255, 0.16), 0 0 24px rgba(255, 30, 142, 0.18);
       }
       body[data-theme="cyberpunk"] .sidebar-header {
-        background: linear-gradient(90deg, rgba(24, 8, 56, 0.94) 0%, rgba(10, 14, 38, 0.94) 100%);
+        background: linear-gradient(90deg, rgba(22, 7, 52, 0.96) 0%, rgba(8, 12, 34, 0.96) 100%);
         border-bottom: 1px solid rgba(0, 240, 255, 0.32);
       }
       body[data-theme="cyberpunk"] .sidebar-drawer.has-subpanel .sidebar-body {
@@ -4134,21 +4433,21 @@
         border-left: 1px solid rgba(0, 240, 255, 0.28);
       }
       body[data-theme="cyberpunk"] :is(.sidebar-right-subpanel, .tv-elevator-subpanel) {
-        background: linear-gradient(180deg, rgba(6, 2, 18, 0.97) 0%, rgba(12, 5, 32, 0.99) 100%);
+        background: linear-gradient(180deg, rgba(4, 1, 14, 0.98) 0%, rgba(10, 4, 28, 0.99) 100%);
         border: 0;
-        box-shadow: inset 12px 0 28px rgba(0, 0, 0, 0.42);
+        box-shadow: inset 12px 0 28px rgba(0, 0, 0, 0.45);
       }
       body[data-theme="cyberpunk"] :is(.sidebar-section, .rm-filter-panel, .rm-time-filter-group) {
-        background: rgba(18, 8, 46, 0.88);
+        background: rgba(16, 7, 42, 0.90);
         border-color: rgba(0, 240, 255, 0.26);
       }
       body[data-theme="cyberpunk"] :is(.sidebar-section-title, .right-sidebar-header-title) {
         color: #7df9ff;
       }
       body[data-theme="cyberpunk"] .sidebar-menu-row {
-        background: rgba(24, 11, 60, 0.82);
+        background: rgba(22, 9, 56, 0.84);
         border-color: rgba(0, 240, 255, 0.24);
-        color: #eefcff;
+        color: #f0fdff;
       }
       body[data-theme="cyberpunk"] .sidebar-menu-row.spatial-focus {
         background: linear-gradient(90deg, rgba(0, 240, 255, 0.24) 0%, rgba(255, 30, 142, 0.18) 100%);
@@ -4175,15 +4474,15 @@
         color: #7df9ff;
       }
       body[data-theme="cyberpunk"] .direct-filter-card:not(.state-inc):not(.state-exc) {
-        background: rgba(22, 10, 56, 0.88);
+        background: rgba(20, 9, 52, 0.90);
         border-color: rgba(0, 240, 255, 0.24);
       }
-      body[data-theme="cyberpunk"] :is(.rm-ctrl-select, .rm-ctrl-input) {
-        background: #0a041f;
-        border-color: rgba(0, 240, 255, 0.36);
-        color: #eefcff;
+      body[data-theme="cyberpunk"] :is(.rm-ctrl-select, .rm-ctrl-input, .tma-select, .tma-textarea, .backup-input, .backup-select, .tp-onboard-input, .tp-k3-code-input, .tp-keyring-url-row, .tp-onboard-pair-code) {
+        background: #070216;
+        border-color: rgba(0, 240, 255, 0.38);
+        color: #f0fdff;
       }
-      body[data-theme="cyberpunk"] :is(.rm-ctrl-select, .rm-ctrl-input):is(:focus, .spatial-focus) {
+      body[data-theme="cyberpunk"] :is(.rm-ctrl-select, .rm-ctrl-input, .tp-onboard-input, .tp-k3-code-input):is(:focus, .spatial-focus) {
         border-color: #00f0ff;
         box-shadow: 0 0 0 2px rgba(0, 240, 255, 0.30);
       }
@@ -4191,7 +4490,7 @@
         body[data-theme="cyberpunk"] .rm-az-chip:hover {
           background: linear-gradient(135deg, #00f0ff, #ff1e8e);
           border-color: #ffffff;
-          color: #04010c;
+          color: #03000a;
         }
         body[data-theme="cyberpunk"] .direct-filter-card:not(.state-inc):not(.state-exc):hover {
           background: rgba(0, 240, 255, 0.14);
@@ -4201,14 +4500,14 @@
 
       /* 4. Floating Filter Bar, Dropdowns & Quick-Reset */
       body[data-theme="cyberpunk"] .floating-filter-bar {
-        background: rgba(11, 5, 28, 0.90);
+        background: rgba(9, 4, 24, 0.92);
         border-color: rgba(0, 240, 255, 0.36);
-        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 30, 142, 0.28);
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 30, 142, 0.28);
       }
       body[data-theme="cyberpunk"] :is(.ff-controls-grid > .btn:not(.blue):not(.green):not(.red):not(.danger):not(.ff-quick-reset-btn), .ff-tab-btn, .sort-select, .mode-filter-select, .new-filter-select) {
-        background-color: rgba(24, 11, 60, 0.88);
+        background-color: rgba(20, 9, 52, 0.90);
         border-color: rgba(0, 240, 255, 0.34);
-        color: #eefcff;
+        color: #f0fdff;
       }
       body[data-theme="cyberpunk"] :is(.sort-select, .mode-filter-select, .new-filter-select) {
         background-image:
@@ -4216,8 +4515,8 @@
           linear-gradient(135deg, #7df9ff 50%, transparent 50%);
       }
       body[data-theme="cyberpunk"] :is(.sort-select option, .mode-filter-select option, .new-filter-select option) {
-        background-color: #0d0524;
-        color: #eefcff;
+        background-color: #0a041f;
+        color: #f0fdff;
       }
       body[data-theme="cyberpunk"] :is(.mode-filter-select.active-mode, .new-filter-select.active-new) {
         background-color: rgba(255, 30, 142, 0.20);
@@ -4249,7 +4548,7 @@
         }
       }
       body[data-theme="cyberpunk"] .world-portal-card {
-        background: rgba(20, 9, 52, 0.90);
+        background: rgba(18, 8, 48, 0.90);
         border-color: rgba(0, 240, 255, 0.28);
       }
       body[data-theme="cyberpunk"] .world-portal-card.spatial-focus {
@@ -4265,10 +4564,10 @@
 
       /* 5. Seitenanzeige unten rechts & Page-Jump-Popup */
       body[data-theme="cyberpunk"] #smartPageIndicatorBtn {
-        background: rgba(11, 5, 30, 0.94);
+        background: rgba(9, 4, 26, 0.95);
         border-color: rgba(0, 240, 255, 0.46);
         color: #9ffbff;
-        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.72), 0 0 16px rgba(255, 30, 142, 0.22);
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.74), 0 0 16px rgba(255, 30, 142, 0.22);
       }
       body[data-theme="cyberpunk"] #smartPageIndicatorBtn.is-scrolling-active,
       body[data-theme="cyberpunk"] #smartPageIndicatorBtn.spatial-focus {
@@ -4284,24 +4583,29 @@
         }
       }
       body[data-theme="cyberpunk"] .page-counter-pill {
-        background: rgba(20, 9, 52, 0.90);
+        background: rgba(18, 8, 48, 0.92);
         border-color: rgba(0, 240, 255, 0.38);
         color: #9ffbff;
       }
-      body[data-theme="cyberpunk"] .page-jump-modal-box {
-        background: linear-gradient(165deg, #0d0524 0%, #070216 100%);
-        border: 1px solid rgba(0, 240, 255, 0.52);
-        box-shadow: 0 20px 52px rgba(0, 0, 0, 0.84), 0 0 26px rgba(255, 30, 142, 0.24);
+      body[data-theme="cyberpunk"] :is(.page-jump-modal-box, .submodal-box, .person-spotlight-card, .tp-kb-help-card, .panel-box, .tp-k3-onboard-card, .tp-vip-empty-state-card, .tp-vault-banner) {
+        background: linear-gradient(165deg, #0b0420 0%, #050112 100%);
+        border: 1px solid rgba(0, 240, 255, 0.50);
+        box-shadow: 0 20px 52px rgba(0, 0, 0, 0.84), 0 0 24px rgba(255, 30, 142, 0.22);
       }
 
-      /* 6. Cover-Hover Info-Toast (.catalog-focus-info-bar) */
+      /* 6. Cover-Hover Info-Toast (.catalog-focus-info-bar) & Busy Bar */
       body[data-theme="cyberpunk"] .catalog-focus-info-bar {
-        background: linear-gradient(135deg, rgba(12, 5, 34, 0.95) 0%, rgba(5, 16, 34, 0.95) 100%);
+        background: linear-gradient(135deg, rgba(10, 4, 30, 0.96) 0%, rgba(4, 14, 30, 0.96) 100%);
         border-color: rgba(0, 240, 255, 0.52);
-        color: #eefcff;
-        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.74), 0 0 20px rgba(0, 240, 255, 0.18), inset 0 1px 0 rgba(255, 30, 142, 0.45);
+        color: #f0fdff;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.76), 0 0 20px rgba(0, 240, 255, 0.18), inset 0 1px 0 rgba(255, 30, 142, 0.45);
       }
-      body[data-theme="cyberpunk"] .cfi-meta { color: #a69fd4; }
+      body[data-theme="cyberpunk"] #busyOverlayBar {
+        background: rgba(10, 4, 30, 0.96);
+        border-color: rgba(0, 240, 255, 0.52);
+        color: #f0fdff;
+      }
+      body[data-theme="cyberpunk"] .cfi-meta { color: #aca5da; }
       body[data-theme="cyberpunk"] .cfi-title { color: #ffffff; }
       body[data-theme="cyberpunk"] .cfi-vip-dot { background: #00f5a0; box-shadow: 0 0 8px rgba(0, 245, 160, 0.85); }
       body[data-theme="cyberpunk"] .cfi-saved-mark { color: #62ffd0; }
@@ -4310,10 +4614,10 @@
 
       /* 7. Sidebar Edge-Trigger Indikatoren */
       body[data-theme="cyberpunk"] :is(.catalog-edge-trigger-left, .catalog-edge-trigger-right) {
-        background: rgba(13, 5, 34, 0.90);
+        background: rgba(11, 4, 30, 0.92);
         border-color: rgba(0, 240, 255, 0.48);
         color: #7df9ff;
-        box-shadow: 0 6px 22px rgba(0, 0, 0, 0.60), 0 0 14px rgba(255, 30, 142, 0.22);
+        box-shadow: 0 6px 22px rgba(0, 0, 0, 0.62), 0 0 14px rgba(255, 30, 142, 0.22);
       }
       @media (hover: hover) {
         body[data-theme="cyberpunk"] :is(.catalog-edge-trigger-left, .catalog-edge-trigger-right):hover {
@@ -4324,8 +4628,141 @@
         }
       }
 
-      /* 8. Fire TV GPU-Schutz für alle Cyberpunk-Elemente */
-      body[data-theme="cyberpunk"][data-device="tv"] :is(header#topUnifiedBar, header#topUnifiedBar *, .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .hero-scroll-down-hint, .hero-dot, .sidebar-drawer, .tv-quick-jump-elevator, .sidebar-right-subpanel, .tv-elevator-subpanel, .floating-filter-bar, .sort-select, .mode-filter-select, .new-filter-select, .ff-controls-grid > .btn, #smartPageIndicatorBtn, .page-jump-modal-box, .catalog-focus-info-bar, .cfi-vip-dot, .catalog-edge-trigger-left, .catalog-edge-trigger-right, .rm-ctrl-select, .rm-ctrl-input) {
+      /* 8. Onboarding, K3-Sheets, Konto-/Keyring-/TOFU-Modals, Detail-Ansicht, Episoden, Streams & Admin */
+      body[data-theme="cyberpunk"] :is(.tp-overlay-backdrop, .submodal-backdrop, .tp-k3-sheet-backdrop) {
+        background: rgba(3, 0, 12, 0.86);
+      }
+      body[data-theme="cyberpunk"] .tp-device-onboarding-card {
+        background: linear-gradient(165deg, rgba(14, 5, 36, 0.97) 0%, rgba(6, 2, 18, 0.98) 100%);
+        border-color: rgba(0, 240, 255, 0.48);
+        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72), 0 0 22px rgba(255, 30, 142, 0.16);
+      }
+      body[data-theme="cyberpunk"] :is(.tp-onboard-step, .tp-onboard-more-details, .tp-acc-profile-bar, .tp-keyring-section, .tp-status-ampel-item, .tp-k3-live-box, .tp-overlay-guide, .tp-overlay-qr-box, .tp-device-card, .tp-account-diag-row, .cw-card, .backup-cockpit-box, .detail-delivery-popover) {
+        background: rgba(16, 7, 42, 0.90);
+        border-color: rgba(0, 240, 255, 0.28);
+      }
+      body[data-theme="cyberpunk"] .tp-onboard-step.is-primary {
+        background: linear-gradient(180deg, rgba(0, 240, 255, 0.12) 0%, rgba(16, 7, 42, 0.92) 100%);
+        border-color: rgba(0, 240, 255, 0.50);
+      }
+      body[data-theme="cyberpunk"] :is(.tp-acc-seg, .tp-acc-subseg, .tp-k3-seg, .tp-keyring-tabs) {
+        background: rgba(7, 2, 20, 0.92);
+        border-color: rgba(0, 240, 255, 0.30);
+      }
+      body[data-theme="cyberpunk"] :is(.tp-k3-seg-btn.is-active, .tp-keyring-tab.is-active) {
+        background: linear-gradient(135deg, rgba(0, 240, 255, 0.26) 0%, rgba(255, 30, 142, 0.28) 100%);
+        border-color: #00f0ff;
+        color: #ffffff;
+      }
+      body[data-theme="cyberpunk"] .tp-k3-primary-btn {
+        background: linear-gradient(135deg, #00f0ff 0%, #ff1e8e 100%);
+        border-color: rgba(255, 255, 255, 0.42);
+        color: #03000a;
+        font-weight: 800;
+      }
+      body[data-theme="cyberpunk"] .tp-k3-secondary-btn {
+        background: rgba(22, 9, 56, 0.90);
+        border-color: rgba(0, 240, 255, 0.38);
+        color: #e6fbff;
+      }
+      body[data-theme="cyberpunk"] .tp-k3-crest {
+        background: rgba(0, 240, 255, 0.14);
+        border-color: rgba(0, 240, 255, 0.48);
+        color: #00f0ff;
+      }
+      body[data-theme="cyberpunk"] .tp-k3-crest.is-vip {
+        background: rgba(255, 30, 142, 0.16);
+        border-color: rgba(255, 30, 142, 0.56);
+        color: #ff7cc0;
+      }
+      body[data-theme="cyberpunk"] .tp-k3-digit-cell {
+        background: rgba(0, 240, 255, 0.12);
+        border-color: rgba(0, 240, 255, 0.48);
+        color: #9ffbff;
+      }
+      body[data-theme="cyberpunk"] .tp-k3-sas3-chip {
+        background: rgba(0, 245, 160, 0.14);
+        border-color: rgba(0, 245, 160, 0.48);
+        color: #62ffd0;
+      }
+      body[data-theme="cyberpunk"] .tp-status-slim-btn.is-primary {
+        background: rgba(0, 240, 255, 0.18);
+        border-color: rgba(0, 240, 255, 0.52);
+        color: #9ffbff;
+      }
+      body[data-theme="cyberpunk"] .tp-status-slim-btn.is-subtle {
+        background: rgba(255, 255, 255, 0.06);
+        border-color: rgba(0, 240, 255, 0.28);
+        color: #e6fbff;
+      }
+      body[data-theme="cyberpunk"] .tp-status-slim-btn.is-accent {
+        background: rgba(255, 30, 142, 0.20);
+        border-color: rgba(255, 30, 142, 0.58);
+        color: #ff9dd0;
+      }
+      body[data-theme="cyberpunk"] .tp-keyring-status-banner {
+        background: rgba(0, 240, 255, 0.12);
+        border-color: rgba(0, 240, 255, 0.44);
+      }
+      body[data-theme="cyberpunk"] .tp-keyring-sas-card {
+        background: rgba(0, 245, 160, 0.12);
+        border-color: rgba(0, 245, 160, 0.55);
+      }
+      body[data-theme="cyberpunk"] :is(.detail-curtain-shell, .detail-content-body, .detail-sticky-mini-header) {
+        background-color: #03000a;
+      }
+      body[data-theme="cyberpunk"] :is(.detail-btn-glass, .detail-version-select) {
+        background: rgba(14, 6, 38, 0.86);
+        border-color: rgba(0, 240, 255, 0.42);
+        color: #f0fdff;
+      }
+      body[data-theme="cyberpunk"] .detail-btn-play-white {
+        background: linear-gradient(135deg, #00f5a0 0%, #00d9ff 100%);
+        border-color: #62ffd0;
+        color: #030f16;
+      }
+      body[data-theme="cyberpunk"] .ep-row {
+        border-bottom-color: rgba(0, 240, 255, 0.14);
+      }
+      body[data-theme="cyberpunk"] .ep-row.ep-next-up {
+        background: rgba(0, 240, 255, 0.08);
+      }
+      body[data-theme="cyberpunk"] .btn-stream-clean {
+        background: rgba(20, 9, 52, 0.88);
+        border-color: rgba(0, 240, 255, 0.34);
+        color: #f0fdff;
+      }
+      body[data-theme="cyberpunk"] .btn-stream-clean.is-direct-play {
+        background: rgba(0, 240, 255, 0.16);
+        border-color: rgba(0, 240, 255, 0.52);
+        color: #9ffbff;
+      }
+      body[data-theme="cyberpunk"] .tp-delivery-confirm-banner {
+        background: rgba(0, 245, 160, 0.12);
+        border-color: rgba(0, 245, 160, 0.48);
+        color: #c8ffea;
+      }
+      body[data-theme="cyberpunk"] .tp-binge-next-btn {
+        background: rgba(0, 245, 160, 0.16);
+        border-color: rgba(0, 245, 160, 0.52);
+        color: #c8ffea;
+      }
+      body[data-theme="cyberpunk"] .tp-random-pull-stage {
+        background: linear-gradient(180deg, #03000a 0%, #0c0424 100%);
+        border-bottom-color: rgba(0, 240, 255, 0.34);
+      }
+      body[data-theme="cyberpunk"] .tp-random-pull-card {
+        background: #0d0524;
+        border-color: rgba(0, 240, 255, 0.42);
+      }
+      body[data-theme="cyberpunk"] .tp-delta-sync-badge {
+        background: rgba(0, 240, 255, 0.14);
+        border-color: rgba(0, 240, 255, 0.42);
+        color: #9ffbff;
+      }
+
+      /* 9. Fire TV GPU-Schutz für alle Cyberpunk-Elemente */
+      body[data-theme="cyberpunk"][data-device="tv"] :is(header#topUnifiedBar, header#topUnifiedBar *, .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .hero-scroll-down-hint, .hero-dot, .sidebar-drawer, .tv-quick-jump-elevator, .sidebar-right-subpanel, .tv-elevator-subpanel, .floating-filter-bar, .sort-select, .mode-filter-select, .new-filter-select, .ff-controls-grid > .btn, #smartPageIndicatorBtn, .page-jump-modal-box, .submodal-box, .person-spotlight-card, .tp-kb-help-card, .panel-box, .tp-device-onboarding-card, .tp-k3-onboard-card, .tp-vip-empty-state-card, .tp-vault-banner, .catalog-focus-info-bar, .cfi-vip-dot, .catalog-edge-trigger-left, .catalog-edge-trigger-right, .rm-ctrl-select, .rm-ctrl-input) {
         box-shadow: none !important;
       }
       body[data-theme="cyberpunk"][data-device="tv"] :is(.hero-kicker) {
@@ -4333,6 +4770,97 @@
       }
       body[data-theme="cyberpunk"][data-device="tv"] header#topUnifiedBar {
         border-bottom: 2px solid #00f0ff !important;
+      }
+
+      /* ===== GLOBAL WINDOW & CONTROL NO-LINE-WRAP GUARD (Desktop, Mobile & TV) ===== */
+      :is(.tp-overlay-header, .tp-k3-header-bar, .tp-acc-profile-bar, .tp-k3-sheet-footer, .tp-catalog-sync-progress-head, .sidebar-header) {
+        min-width: 0;
+      }
+      :is(.tp-overlay-title-wrap, .tp-onboard-head-lead, .tp-onboard-head-copy, .tp-k3-brand-lockup, .tp-k3-title-block, .tp-acc-profile-id, .tp-acc-profile-text) {
+        min-width: 0;
+      }
+      :is(.tp-overlay-title, .tp-onboard-title, .tp-k3-title, .tp-acc-card-title) {
+        text-wrap: balance;
+        overflow-wrap: break-word;
+      }
+      .tp-onboard-meta {
+        flex-wrap: nowrap;
+      }
+      :is(.tp-onboard-meta .btn, .tp-onboard-touch-btn, .tp-onboard-step-badge, .tp-onboard-live-chip, .tp-overlay-badge, .tp-ref-pill, .tp-device-badge, .tp-account-diag-pill, .tp-delta-sync-badge, .stream-meta-pill, .ep-progress-badge, .tp-k3-sas3-chip, .tp-k3-seg-btn, .tp-acc-seg-btn, .tp-keyring-tab, .tp-admin-primary-tab, .season-tab-btn, .ep-ghost-btn, .tp-k3-primary-btn, .tp-k3-secondary-btn, .tp-k3-footer-link, .tp-acc-quick-grid .btn, .tp-acc-logout-btn, .tp-ref-revoke-btn, .tp-overlay-tab-row > .btn, .tp-overlay-actions > .btn, .tp-ref-btn-row > .btn, .tp-onboard-actions > .btn, .tp-k3-kicker-accent, .tp-onboard-kicker, .sidebar-subpanel-title, .right-sidebar-header-title) {
+        white-space: nowrap;
+      }
+      :is(.tp-k3-seg-btn, .tp-acc-seg-btn, .tp-keyring-tab, .tp-admin-primary-tab, .tp-acc-quick-grid .btn, .tp-k3-sas3-chip, .tp-k3-primary-btn, .tp-k3-secondary-btn) {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .tp-acc-drawer-summary > span:first-child {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .tp-acc-drawer-summary-meta {
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+      .tp-ref-row > :first-child {
+        min-width: 0;
+        flex: 1 1 auto;
+      }
+      @media (max-width: 540px) {
+        .tp-onboard-head {
+          flex-direction: column;
+          align-items: stretch;
+          gap: 10px;
+        }
+        .tp-onboard-head-lead {
+          flex: 0 1 auto;
+        }
+        .tp-onboard-meta {
+          width: 100%;
+          justify-content: flex-end;
+          flex-wrap: wrap;
+        }
+        .tp-k3-code-row,
+        .tp-onboard-input-row {
+          flex-direction: column;
+          align-items: stretch;
+        }
+        .tp-k3-code-row > button,
+        .tp-onboard-input-row > button {
+          width: 100%;
+        }
+      }
+      @media (max-width: 440px) {
+        .tp-k3-actions-row,
+        .tp-acc-quick-grid {
+          grid-template-columns: 1fr;
+        }
+        .tp-k3-sas3-strip {
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+          gap: 5px;
+        }
+        .tp-k3-sas3-chip {
+          padding: 6px 5px;
+          font-size: 11px;
+        }
+        .tp-k3-sheet-footer {
+          flex-wrap: wrap;
+          gap: 6px;
+        }
+        .tp-acc-profile-bar {
+          flex-wrap: wrap;
+        }
+        .tp-acc-logout-btn {
+          margin-left: auto;
+        }
+        .tp-overlay-tab-row {
+          flex-wrap: wrap;
+        }
+        .tp-overlay-tab-row > .btn {
+          flex: 1 1 120px;
+        }
       }
     </style>
     <!-- @TMA_STATIC_CSS_END -->
