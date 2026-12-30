@@ -8484,8 +8484,8 @@ async function main() {
       .get() as { name?: string; checksum_sha256?: string } | undefined;
     assert.equal(
       String(sm14?.checksum_sha256 || ''),
-      'v14_2026_additive_v4',
-      `Expected schema_migrations version=14 marker v14_2026_additive_v4, got: ${JSON.stringify(sm14)}`
+      'v14_2026_additive_v5',
+      `Expected schema_migrations version=14 marker v14_2026_additive_v5, got: ${JSON.stringify(sm14)}`
     );
     const getCronProbeFn = evalInSandbox<(e: Record<string, any>) => Promise<any>>('getCombinedCronFastProbeFromD1');
     const unifiedProbe = await getCronProbeFn(env);

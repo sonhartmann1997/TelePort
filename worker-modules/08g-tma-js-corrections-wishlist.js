@@ -2084,7 +2084,7 @@
             '<span class="tp-view-header-title"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg><span>Merkliste &amp; Playlisten (<span id="wishlistCountSpan">' + filteredItems.length + '</span> Einträge)</span></span>' +
             '<div class="tp-view-header-actions">' +
               (folders.length > 0 ? '<button type="button" class="btn ' + (isManageOpen ? 'active' : '') + '" onclick="toggleWishlistFoldersManager()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Ordner &amp; Playlisten (' + folders.length + ') ' + (isManageOpen ? '▴' : '▾') + '</button>' : '') +
-              '<button type="button" class="btn close-slate tp-close-btn" onclick="goHome()" title="Ansicht schließen · Zurück zum Katalog" aria-label="Ansicht schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
+              '<button type="button" class="btn close-slate tp-close-btn" onclick="const q=(document.getElementById(\\'searchInput\\')?.value||\\'\\').trim();if(q){state.currentView=\\'discover\\';runSearch(false,q);}else{goHome();}" title="Ansicht schließen · Zurück zum Katalog" aria-label="Ansicht schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
             '</div>' +
           '</div>' +
           '<div class="chip-grid" style="margin-bottom:8px">' + folderBtns + '</div>' +

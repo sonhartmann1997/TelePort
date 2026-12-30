@@ -1728,6 +1728,7 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
   };
 
   // Optional Season-Packing buffer: packs all episodes of (mediaId, season) into 1 media_sources row (season=S, episode=0)
+  // Also buffers season-level (season>0, episode=0) rows so they merge cleanly into the same key without delta hash ping-pong.
   const packedSeasons = new Map<
     string,
     {
@@ -1736,6 +1737,7 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
       season: number;
       updatedAt: number;
       episodes: Record<string, unknown[]>;
+      seasonSources: unknown[];
     }
   >();
 
@@ -1960,16 +1962,27 @@ function buildZkSourceAllowlistSqlStatements(
           collectCanonicalChannelIds(srcRow.sourcesPayload, discoveredStorageChannels);
           collectZkAllowlistSourceRefs(srcRow.sourcesPayload, discoveredZkSourceRefs);
         }
-        if (opts.packSeasons && srcRow.season > 0 && srcRow.episode > 0) {
+        if (opts.packSeasons && srcRow.season > 0 && srcRow.episode >= 0) {
           const packKey = `${srcRow.mediaId}::${srcRow.season}`;
-          const epKey = String(srcRow.episode);
           if (srcRow.isDeleted === 1) {
-            // Prevent stale earlier live rows in packedSeasons from resurrecting a deleted episode!
-            const existingBucket = packedSeasons.get(packKey);
-            if (existingBucket) {
-              delete existingBucket.episodes[epKey];
-              if (Object.keys(existingBucket.episodes).length === 0) {
-                packedSeasons.delete(packKey);
+            if (srcRow.episode === 0) {
+              // Season-level tombstone: drop buffered seasonSources so an earlier live row cannot resurrect it.
+              const existingBucket = packedSeasons.get(packKey);
+              if (existingBucket) {
+                existingBucket.seasonSources = [];
+                if (Object.keys(existingBucket.episodes).length === 0) {
+                  packedSeasons.delete(packKey);
+                }
+              }
+            } else {
+              // Prevent stale earlier live rows in packedSeasons from resurrecting a deleted episode!
+              const epKey = String(srcRow.episode);
+              const existingBucket = packedSeasons.get(packKey);
+              if (existingBucket) {
+                delete existingBucket.episodes[epKey];
+                if (Object.keys(existingBucket.episodes).length === 0 && existingBucket.seasonSources.length === 0) {
+                  packedSeasons.delete(packKey);
+                }
               }
             }
             await emitSourcesRow(srcRow);
@@ -1988,12 +2001,18 @@ function buildZkSourceAllowlistSqlStatements(
               season: srcRow.season,
               updatedAt: srcRow.updatedAt,
               episodes: {},
+              seasonSources: [],
             };
             packedSeasons.set(packKey, bucket);
           }
           if (srcRow.updatedAt > bucket.updatedAt) bucket.updatedAt = srcRow.updatedAt;
-          if (!bucket.episodes[epKey]) bucket.episodes[epKey] = [];
-          bucket.episodes[epKey].push(...rawSources);
+          if (srcRow.episode === 0) {
+            bucket.seasonSources.push(...rawSources);
+          } else {
+            const epKey = String(srcRow.episode);
+            if (!bucket.episodes[epKey]) bucket.episodes[epKey] = [];
+            bucket.episodes[epKey].push(...rawSources);
+          }
           continue;
         }
         await emitSourcesRow(srcRow);
@@ -2005,15 +2024,34 @@ function buildZkSourceAllowlistSqlStatements(
     // automatically fall back to individual (season, episode) rows so SQLITE_TOOBIG can NEVER occur!
     const MAX_PACKED_SEASON_JSON_BYTES = 45_000;
     for (const bucket of packedSeasons.values()) {
+      const hasPackedEpisodes = Object.keys(bucket.episodes).length > 0;
       const packedPayload: Record<string, unknown> = {
         schema_version: 2,
         tmdb_id: bucket.tmdbId,
         season: bucket.season,
         episode: 0,
-        packed_episodes: bucket.episodes,
-        sources: [],
+        ...(hasPackedEpisodes ? { packed_episodes: bucket.episodes } : {}),
+        sources: bucket.seasonSources,
       };
-      if (Buffer.byteLength(JSON.stringify(packedPayload), 'utf8') > MAX_PACKED_SEASON_JSON_BYTES) {
+      if (hasPackedEpisodes && Buffer.byteLength(JSON.stringify(packedPayload), 'utf8') > MAX_PACKED_SEASON_JSON_BYTES) {
+        if (bucket.seasonSources.length > 0) {
+          await emitSourcesRow({
+            mediaId: bucket.mediaId,
+            tmdbId: bucket.tmdbId,
+            season: bucket.season,
+            episode: 0,
+            isDeleted: 0,
+            deletedAt: 0,
+            updatedAt: bucket.updatedAt,
+            sourcesPayload: {
+              schema_version: 2,
+              tmdb_id: bucket.tmdbId,
+              season: bucket.season,
+              episode: 0,
+              sources: bucket.seasonSources,
+            },
+          });
+        }
         const epKeys = Object.keys(bucket.episodes).sort((a, b) => Number(a) - Number(b));
         for (const epKey of epKeys) {
           const epNum = Number(epKey);

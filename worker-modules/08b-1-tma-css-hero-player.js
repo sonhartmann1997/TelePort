@@ -391,8 +391,11 @@
         display: inline-flex;
         align-items: center;
         flex-wrap: wrap;
-        gap: 4px;
+        gap: 0;
         color: #cbd5e1;
+      }
+      .hero-meta-genres > span:not(.hero-meta-genre) {
+        white-space: pre;
       }
       .hero-meta-genre {
         cursor: pointer;
@@ -563,13 +566,15 @@
         justify-content: center;
         gap: 8px;
         box-shadow: 0 6px 20px rgba(0, 0, 0, 0.6);
-        transition: transform 0.15s ease, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+        transition: transform 0.14s ease, border-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease, filter 0.14s ease;
+        backface-visibility: hidden;
+        -webkit-backface-visibility: hidden;
       }
       .hero-btn-play:not(.is-trailer-unavailable):is(.spatial-focus, :focus-visible) {
         background: #38bdf8;
         color: #090d16;
         border-color: #7dd3fc;
-        transform: translateY(-1px) scale(1.03);
+        transform: scale(1.025);
         box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.42), 0 8px 22px rgba(0, 0, 0, 0.72);
       }
       @media (hover: hover) {
@@ -577,7 +582,7 @@
           background: #38bdf8;
           color: #090d16;
           border-color: #7dd3fc;
-          transform: translateY(-1px) scale(1.03);
+          transform: scale(1.025);
           box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.42), 0 8px 22px rgba(0, 0, 0, 0.72);
         }
       }
@@ -1235,17 +1240,36 @@
       .new-filter-select {
         height: calc(34px * var(--scale-menu));
         box-sizing: border-box;
+        margin: 0;
+        vertical-align: middle;
+        align-self: center;
+        font-family: inherit;
+        line-height: calc(34px * var(--scale-menu) - 2px);
+        appearance: none !important;
+        -webkit-appearance: none !important;
+        -moz-appearance: none !important;
         background-color: rgba(255, 255, 255, 0.05);
+        background-image:
+          linear-gradient(45deg, transparent 50%, rgba(226, 232, 240, 0.85) 50%),
+          linear-gradient(135deg, rgba(226, 232, 240, 0.85) 50%, transparent 50%);
+        background-position:
+          calc(100% - 14px) 50%,
+          calc(100% - 9px) 50%;
+        background-size: 5px 5px, 5px 5px;
+        background-repeat: no-repeat;
         color: #e2e8f0;
         border: 1px solid rgba(255, 255, 255, 0.11);
         border-radius: 9px;
-        padding: 0 calc(10px * var(--scale-menu));
+        padding: 0 calc(28px * var(--scale-menu)) 0 calc(11px * var(--scale-menu));
         font-size: calc(11.5px * var(--scale-menu));
         font-weight: 700;
         cursor: pointer;
         outline: none;
         color-scheme: dark;
         transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+      }
+      :is(.sort-select, .mode-filter-select, .new-filter-select)::picker-icon {
+        display: none;
       }
       .sort-select option,
       .mode-filter-select option,

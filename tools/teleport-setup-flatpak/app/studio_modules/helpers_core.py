@@ -1160,12 +1160,66 @@ def _collect_channel_ids_from_json_obj(obj: object, counts: Dict[str, int]) -> N
                         counts[norm] = counts.get(norm, 0) + 1
 
 
-def scan_channel_ids_from_catalog(file_path: str) -> List[Tuple[str, int]]:
-    """Streams a local catalog file (.ndjson/.json/.csv) and counts canonical Telegram channel IDs (-100...)."""
+def format_catalog_bytes_human(num_bytes: int) -> str:
+    """Formats byte totals concisely in German decimal style (TB / GB / MB)."""
+    val = max(0, int(num_bytes or 0))
+    if val >= 1024 ** 4:
+        return f"{val / (1024 ** 4):.2f} TB".replace(".", ",")
+    if val >= 1024 ** 3:
+        return f"{val / (1024 ** 3):.1f} GB".replace(".", ",")
+    if val >= 1024 ** 2:
+        return f"{val / (1024 ** 2):.1f} MB".replace(".", ",")
+    return f"{val} B"
+
+
+def _fmt_int_de(num: int) -> str:
+    return f"{int(num):,}".replace(",", ".")
+
+
+def detect_contiguous_channel_msg_ranges(details: List[Dict[str, object]]) -> List[Tuple[str, int, str, int]]:
+    """Detects channel pairs whose Telegram bot_api_message_id ranges continue directly after one another."""
+    ranged: List[Tuple[int, int, str]] = []
+    for d in details:
+        cid = str(d.get("channel_id") or "")
+        lo = d.get("min_msg")
+        hi = d.get("max_msg")
+        if cid and isinstance(lo, int) and isinstance(hi, int) and hi >= lo:
+            ranged.append((lo, hi, cid))
+    ranged.sort(key=lambda t: (t[0], t[1]))
+    hits: List[Tuple[str, int, str, int]] = []
+    for i in range(len(ranged) - 1):
+        _lo1, hi1, cid1 = ranged[i]
+        lo2, _hi2, cid2 = ranged[i + 1]
+        if cid1 != cid2 and hi1 < lo2 <= hi1 + 10000:
+            hits.append((cid1, hi1, cid2, lo2))
+    return hits
+
+
+def scan_channel_details_from_catalog(file_path: str, max_samples: int = 3) -> List[Dict[str, object]]:
+    """Streams a local catalog file (.ndjson/.json/.csv) and collects per-channel stats and sample titles/links."""
     p = Path(file_path)
     if not file_path or not p.is_file():
         return []
-    counts: Dict[str, int] = {}
+    stats: Dict[str, Dict[str, object]] = {}
+    titles: Dict[str, str] = {}
+
+    def _ensure_bucket(cid: str) -> Dict[str, object]:
+        st = stats.get(cid)
+        if st is None:
+            st = {
+                "channel_id": cid,
+                "count": 0,
+                "movies": set(),
+                "tv": set(),
+                "bytes": 0,
+                "min_msg": None,
+                "max_msg": None,
+                "samples": [],
+                "_sample_ids": set(),
+            }
+            stats[cid] = st
+        return st
+
     try:
         with p.open("r", encoding="utf-8", errors="ignore") as fh:
             for line in fh:
@@ -1179,17 +1233,108 @@ def scan_channel_ids_from_catalog(file_path: str) -> List[Tuple[str, int]]:
                     except Exception:
                         parsed_json = None
                 if isinstance(parsed_json, dict):
-                    _collect_channel_ids_from_json_obj(parsed_json, counts)
+                    mid = str(parsed_json.get("media_id") or "").strip()
+                    mtype = str(parsed_json.get("media_type") or "").strip().lower()
+                    meta = parsed_json.get("meta")
+                    if mid and isinstance(meta, dict) and meta.get("title"):
+                        yr = meta.get("year")
+                        yr_txt = f" ({yr})" if yr else ""
+                        titles[mid] = f"{str(meta.get('title')).strip()}{yr_txt}"
+                    line_counts: Dict[str, int] = {}
+                    _collect_channel_ids_from_json_obj(parsed_json, line_counts)
+                    for cid, c_add in line_counts.items():
+                        st = _ensure_bucket(cid)
+                        st["count"] = int(st["count"]) + c_add
+                    # Collect chunk-level sizes, msg-id ranges, unique titles and sample t.me/c links
+                    srcs: List[object] = []
+                    raw_s = parsed_json.get("sources")
+                    raw_sp = parsed_json.get("sources_payload")
+                    if isinstance(raw_s, dict) and isinstance(raw_s.get("sources"), list):
+                        srcs = raw_s["sources"]
+                    elif isinstance(raw_sp, dict) and isinstance(raw_sp.get("sources"), list):
+                        srcs = raw_sp["sources"]
+                    for s_obj in srcs:
+                        if not isinstance(s_obj, dict):
+                            continue
+                        chunks = s_obj.get("chunks")
+                        if not isinstance(chunks, list):
+                            continue
+                        for ch in chunks:
+                            if not isinstance(ch, dict):
+                                continue
+                            norm_cid = normalize_telegram_channel_id(ch.get("channel_id"), allow_bare_positive=True)
+                            if not norm_cid:
+                                continue
+                            st = _ensure_bucket(norm_cid)
+                            try:
+                                bsz = int(ch.get("byte_size") or 0)
+                                if bsz > 0:
+                                    st["bytes"] = int(st["bytes"]) + bsz
+                            except Exception:
+                                pass
+                            msg_id = ch.get("bot_api_message_id")
+                            msg_int: Optional[int] = None
+                            if isinstance(msg_id, int) and msg_id > 0:
+                                msg_int = msg_id
+                                cur_min = st["min_msg"]
+                                cur_max = st["max_msg"]
+                                st["min_msg"] = msg_id if cur_min is None else min(int(cur_min), msg_id)
+                                st["max_msg"] = msg_id if cur_max is None else max(int(cur_max), msg_id)
+                            if mid:
+                                if mtype == "movie":
+                                    st["movies"].add(mid)  # type: ignore[union-attr]
+                                elif mtype == "tv":
+                                    st["tv"].add(mid)  # type: ignore[union-attr]
+                                sample_list: List[Dict[str, object]] = st["samples"]  # type: ignore[assignment]
+                                sample_ids: set = st["_sample_ids"]  # type: ignore[assignment]
+                                if len(sample_list) < max_samples and mid not in sample_ids:
+                                    sample_ids.add(mid)
+                                    label_title = titles.get(mid, mid)
+                                    ep_tag = ""
+                                    if mtype == "tv":
+                                        sn = parsed_json.get("season")
+                                        en = parsed_json.get("episode")
+                                        if sn is not None and en is not None:
+                                            ep_tag = f" S{sn}E{en}"
+                                    short_cid = norm_cid[4:] if norm_cid.startswith("-100") else norm_cid.lstrip("-")
+                                    url = f"https://t.me/c/{short_cid}/{msg_int}" if msg_int else f"https://t.me/c/{short_cid}/"
+                                    sample_list.append({
+                                        "media_id": mid,
+                                        "title": f"{label_title}{ep_tag}",
+                                        "media_type": mtype,
+                                        "msg_id": msg_int,
+                                        "url": url,
+                                    })
                     continue
                 for m in _RE_RAW_SCAN_COMBINED.finditer(stripped):
                     is_kv = bool(m.group("kv"))
                     raw_tok = m.group("tme") or m.group("tg") or m.group("kv") or m.group("neg100")
                     norm = normalize_telegram_channel_id(raw_tok, allow_bare_positive=is_kv)
                     if norm:
-                        counts[norm] = counts.get(norm, 0) + 1
+                        st = _ensure_bucket(norm)
+                        st["count"] = int(st["count"]) + 1
     except Exception:
         return []
-    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+
+    out: List[Dict[str, object]] = []
+    for cid, st in stats.items():
+        out.append({
+            "channel_id": cid,
+            "count": int(st["count"]),
+            "movies": len(st["movies"]),  # type: ignore[arg-type]
+            "tv": len(st["tv"]),  # type: ignore[arg-type]
+            "bytes": int(st["bytes"]),
+            "min_msg": st["min_msg"],
+            "max_msg": st["max_msg"],
+            "samples": list(st["samples"]),  # type: ignore[arg-type]
+        })
+    out.sort(key=lambda d: (-int(d["count"]), str(d["channel_id"])))
+    return out
+
+
+def scan_channel_ids_from_catalog(file_path: str) -> List[Tuple[str, int]]:
+    """Streams a local catalog file (.ndjson/.json/.csv) and counts canonical Telegram channel IDs (-100...)."""
+    return [(str(d["channel_id"]), int(d["count"])) for d in scan_channel_details_from_catalog(file_path, max_samples=0)]
 
 
 def detect_catalog_ndjson_path(configured_path: str, repo_dir: str) -> Optional[str]:

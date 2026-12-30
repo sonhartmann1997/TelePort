@@ -3847,6 +3847,10 @@
         color: #111418;
         box-shadow: 0 10px 28px rgba(17, 20, 24, 0.16);
       }
+      body.tp-acc-modal-open #hudToast {
+        top: max(14px, calc(12px + var(--tg-safe-top, env(safe-area-inset-top, 0px))));
+        bottom: auto;
+      }
       .hud-toast-action-btn {
         background: #0284c7;
         color: #ffffff;
@@ -4163,7 +4167,7 @@
       /* Android TV / Fire TV Lite-GPU Performance-Profil: deaktiviert teure Blur-Ebenen gezielt (ohne Universal-Selektor * für 0ms Style-Recalc!) */
       body[data-device="tv"] header,
       body[data-device="tv"] :is(.sidebar-drawer, .sidebar-right-subpanel, .sidebar-backdrop, .sidebar-section, .floating-filter-bar, .catalog-focus-info-bar, .catalog-edge-trigger-left, .catalog-edge-trigger-right, .modal-backdrop, .submodal-backdrop, .lightbox-backdrop, .elevator-backdrop, .page-jump-modal-backdrop, .person-spotlight-backdrop, .tv-quick-jump-elevator, .hero-btn-info, .hero-btn-wishlist, .hero-circle-arrow, .hero-scroll-down-hint, .detail-btn-glass, .detail-carousel-side-btn, .detail-cinema-player-dock, .detail-credits-glass-strip, .detail-kicker-link, .detail-seek-ripple-badge, .detail-sticky-mini-header, .detail-delivery-popover, .detail-version-select, .cinema-dock-btn, .cinema-end-overlay, .cinema-overlay-btn, .cinema-pause-bottom-curtain, .cinema-top-hud-close, .cinema-vol-popover, .search-autocomplete-box, .search-genre-dropdown-overlay, .season-toolbar-row, .tp-status-ampel-banner, .tp-status-ampel-item, .tp-device-onboarding-card, .tp-k3-onboard-card, .tp-vip-empty-state-card, .tp-overlay-backdrop, .tp-overlay-card, .tp-vault-banner, .tp-antispam-hud-card, .tp-kb-help-backdrop),
-      body[data-device="tv"] :is(#tvSofaRemoteDock, #controllerHudBar, #hudToast, #liveZoomBadgeEl, #smartPageIndicatorBtn, #tpMtprotoLoginModalOverlay, #tpEmergencyVaultConfigOverlay, #tpBotNotStartedModal, #tpVaultOpenBrowserModal, #tpWebCodecHintOverlay, #tpV1KeyringModalOverlay, #manualNoTmdbConfirmModalOverlay, #tpSecureContextGuardModal),
+      body[data-device="tv"] :is(#tvSofaRemoteDock, #controllerHudBar, #hudToast, #liveZoomBadgeEl, #smartPageIndicatorBtn, #tpMtprotoLoginModalOverlay, #tpEmergencyVaultConfigOverlay, #tpBotNotStartedModal, #tpVaultOpenBrowserModal, #tpWebCodecHintOverlay, #tpV1KeyringModalOverlay, #manualNoTmdbConfirmModalOverlay, #tpSecureContextGuardModal, #tpSwUpdateBanner, #tpDeviceRevokedOverlay, .tp-acc-card, .tp-acc-drawer),
       body[data-device="tv"] .expandable-desc-box.is-expanded {
         backdrop-filter: none !important;
         -webkit-backdrop-filter: none !important;

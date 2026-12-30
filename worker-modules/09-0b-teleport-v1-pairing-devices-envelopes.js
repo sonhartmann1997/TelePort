@@ -859,8 +859,8 @@
 
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const dirSql = includeAll
-        ? "SELECT u.user_hash, u.role, u.status, u.is_vip, u.created_at AS user_created_at, (SELECT COUNT(1) FROM recovery_vaults rv WHERE rv.user_hash = u.user_hash) AS has_vault, (SELECT COUNT(1) FROM br_password_accounts bpa WHERE bpa.user_hash = u.user_hash) AS has_br_pw, d.device_id, d.platform, d.device_name, d.device_tier, COALESCE(d.onboarded_key_version, 0) AS onboarded_key_version, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.reg_mac_b64u, d.revoked_by_admin, d.revoked_at, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM device_revocations dr WHERE dr.device_id = d.device_id) AS is_banned_globally, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key, (SELECT COALESCE(MAX(k2.key_version), 0) FROM key_envelopes k2 WHERE k2.user_hash = u.user_hash AND (k2.device_id = d.device_id OR k2.device_id = '*') AND k2.status = 'active') AS max_envelope_key_version FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash ORDER BY u.created_at ASC, (d.revoked_at IS NOT NULL) ASC, d.last_seen_at DESC"
-        : "SELECT u.user_hash, u.role, u.status, u.is_vip, u.created_at AS user_created_at, (SELECT COUNT(1) FROM recovery_vaults rv WHERE rv.user_hash = u.user_hash) AS has_vault, (SELECT COUNT(1) FROM br_password_accounts bpa WHERE bpa.user_hash = u.user_hash) AS has_br_pw, d.device_id, d.platform, d.device_name, d.device_tier, COALESCE(d.onboarded_key_version, 0) AS onboarded_key_version, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.reg_mac_b64u, d.revoked_by_admin, d.revoked_at, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM device_revocations dr WHERE dr.device_id = d.device_id) AS is_banned_globally, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key, (SELECT COALESCE(MAX(k2.key_version), 0) FROM key_envelopes k2 WHERE k2.user_hash = u.user_hash AND (k2.device_id = d.device_id OR k2.device_id = '*') AND k2.status = 'active') AS max_envelope_key_version FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.revoked_at IS NULL WHERE u.status = 'active' ORDER BY u.created_at ASC";
+        ? "SELECT u.user_hash, u.role, u.status, u.is_vip, u.created_at AS user_created_at, COALESCE(u.invited_by_user_hash, '') AS invited_by_user_hash, COALESCE(u.trust_depth, 0) AS trust_depth, COALESCE(u.vouch_quota, 2) AS vouch_quota, COALESCE(u.vouch_frozen, 0) AS vouch_frozen, (SELECT COUNT(1) FROM allowed_users uc WHERE uc.invited_by_user_hash = u.user_hash AND u.user_hash != '') AS vouched_count, (SELECT COUNT(1) FROM referral_invites ri WHERE ri.sponsor_user_hash = u.user_hash AND ri.status = 'pending') AS pending_referrals_count, (SELECT COUNT(1) FROM recovery_vaults rv WHERE rv.user_hash = u.user_hash) AS has_vault, (SELECT COUNT(1) FROM br_password_accounts bpa WHERE bpa.user_hash = u.user_hash) AS has_br_pw, d.device_id, d.platform, d.device_name, d.device_tier, COALESCE(d.onboarded_key_version, 0) AS onboarded_key_version, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.reg_mac_b64u, d.revoked_by_admin, d.revoked_at, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM device_revocations dr WHERE dr.device_id = d.device_id) AS is_banned_globally, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key, (SELECT COALESCE(MAX(k2.key_version), 0) FROM key_envelopes k2 WHERE k2.user_hash = u.user_hash AND (k2.device_id = d.device_id OR k2.device_id = '*') AND k2.status = 'active') AS max_envelope_key_version FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash ORDER BY u.created_at ASC, (d.revoked_at IS NOT NULL) ASC, d.last_seen_at DESC"
+        : "SELECT u.user_hash, u.role, u.status, u.is_vip, u.created_at AS user_created_at, COALESCE(u.invited_by_user_hash, '') AS invited_by_user_hash, COALESCE(u.trust_depth, 0) AS trust_depth, COALESCE(u.vouch_quota, 2) AS vouch_quota, COALESCE(u.vouch_frozen, 0) AS vouch_frozen, (SELECT COUNT(1) FROM allowed_users uc WHERE uc.invited_by_user_hash = u.user_hash AND u.user_hash != '') AS vouched_count, (SELECT COUNT(1) FROM referral_invites ri WHERE ri.sponsor_user_hash = u.user_hash AND ri.status = 'pending') AS pending_referrals_count, (SELECT COUNT(1) FROM recovery_vaults rv WHERE rv.user_hash = u.user_hash) AS has_vault, (SELECT COUNT(1) FROM br_password_accounts bpa WHERE bpa.user_hash = u.user_hash) AS has_br_pw, d.device_id, d.platform, d.device_name, d.device_tier, COALESCE(d.onboarded_key_version, 0) AS onboarded_key_version, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.reg_mac_b64u, d.revoked_by_admin, d.revoked_at, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM device_revocations dr WHERE dr.device_id = d.device_id) AS is_banned_globally, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key, (SELECT COALESCE(MAX(k2.key_version), 0) FROM key_envelopes k2 WHERE k2.user_hash = u.user_hash AND (k2.device_id = d.device_id OR k2.device_id = '*') AND k2.status = 'active') AS max_envelope_key_version FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.revoked_at IS NULL WHERE u.status = 'active' ORDER BY u.created_at ASC";
       const rowsRes = await rawDb.prepare(dirSql).bind(currentKeyVer).all();
 
       const usersMap = new Map();
@@ -875,6 +875,12 @@
             created_at: Number(r.user_created_at || 0),
             has_recovery_vault: Number(r.has_vault || 0) > 0,
             has_br_password: Number(r.has_br_pw || 0) > 0,
+            invited_by_user_hash: String(r.invited_by_user_hash || ""),
+            trust_depth: Number(r.trust_depth || 0),
+            vouch_quota: Number(r.vouch_quota ?? 2),
+            vouch_frozen: Number(r.vouch_frozen || 0) === 1,
+            vouched_count: Number(r.vouched_count || 0),
+            pending_referrals_count: Number(r.pending_referrals_count || 0),
             devices: [],
           });
         }
@@ -977,6 +983,18 @@
           )
           .bind(userHash, role, status, isVipInt, now, now, explicitVipFalse ? 1 : 0),
       ];
+      let cascadedSponsorUh = "";
+      if (status === "revoked" && body?.cascade_sponsor === true) {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const spRow = await rawDb
+          .prepare("SELECT invited_by_user_hash FROM allowed_users WHERE user_hash = ?1 LIMIT 1")
+          .bind(userHash)
+          .first();
+        const sponsorUh = String(spRow?.invited_by_user_hash || "").trim();
+        if (sponsorUh && sponsorUh !== userHash && tpV1IsValidSafeId(sponsorUh)) {
+          cascadedSponsorUh = sponsorUh;
+        }
+      }
       if (status === "revoked") {
         stmts.push(
           rawDb
@@ -1016,8 +1034,35 @@
               "UPDATE live_pairing_tickets SET status = 'expired', wrapped_welcome_b64u = '' WHERE (target_user_hash = ?1 OR device_id IN (SELECT device_id FROM user_devices WHERE user_hash = ?1)) AND status IN ('waiting', 'approved')"
             )
             .bind(userHash),
-          rawDb.prepare("DELETE FROM active_delivery_chunks WHERE user_hash = ?1").bind(userHash)
+          rawDb.prepare("DELETE FROM active_delivery_chunks WHERE user_hash = ?1").bind(userHash),
+          rawDb
+            .prepare(
+              "UPDATE referral_invites SET status = 'revoked', envelope_b64u = '' WHERE sponsor_user_hash = ?1 AND status = 'pending'"
+            )
+            .bind(userHash),
+          rawDb
+            .prepare(
+              "UPDATE allowed_users SET vouch_frozen = 1, updated_at = ?1 WHERE user_hash = (SELECT invited_by_user_hash FROM allowed_users WHERE user_hash = ?2 AND invited_by_user_hash != '') AND status != 'revoked'"
+            )
+            .bind(now, userHash)
         );
+        if (cascadedSponsorUh) {
+          stmts.push(
+            rawDb
+              .prepare("UPDATE allowed_users SET status = 'revoked', is_vip = 0, vouch_frozen = 1, updated_at = ?1 WHERE user_hash = ?2 AND role != 'admin'")
+              .bind(now, cascadedSponsorUh),
+            rawDb
+              .prepare("UPDATE user_devices SET revoked_at = ?1, revoked_by_admin = 1 WHERE user_hash = ?2 AND revoked_at IS NULL AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?2 AND status = 'revoked')")
+              .bind(now, cascadedSponsorUh),
+            rawDb
+              .prepare("INSERT OR IGNORE INTO device_revocations (device_id, user_hash, revoked_by_seq, revoked_at) SELECT d.device_id, d.user_hash, COALESCE((SELECT MAX(revoked_by_seq) FROM device_revocations), 0) + 1, ?2 FROM user_devices d WHERE d.user_hash = ?1 AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked')")
+              .bind(cascadedSponsorUh, now),
+            rawDb.prepare("DELETE FROM key_envelopes WHERE user_hash = ?1 AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked')").bind(cascadedSponsorUh),
+            rawDb.prepare("UPDATE guest_passes SET is_revoked = 1, wrapped_readonly_app_key_b64u = '' WHERE owner_user_hash = ?1 AND is_revoked = 0 AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked')").bind(cascadedSponsorUh),
+            rawDb.prepare("UPDATE referral_invites SET status = 'revoked', envelope_b64u = '' WHERE sponsor_user_hash = ?1 AND status = 'pending' AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked')").bind(cascadedSponsorUh),
+            rawDb.prepare("DELETE FROM active_delivery_chunks WHERE user_hash = ?1 AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked')").bind(cascadedSponsorUh)
+          );
+        }
       }
       await tpV1RunD1BatchWithRetry(rawDb, stmts);
       if (status === "revoked" && typeof tpV14InvalidateDeviceRevocationCache === "function") {
@@ -1025,6 +1070,9 @@
       }
       if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
         tpV1InvalidateCatalogKeyVipCache(rawDb, userHash);
+        if (cascadedSponsorUh) {
+          tpV1InvalidateCatalogKeyVipCache(rawDb, cascadedSponsorUh);
+        }
       }
       return tpV1JsonResponse(request, url, env, {
         ok: true,

@@ -602,7 +602,7 @@
           b.style.borderColor = "";
           if (state && state.isAuthenticated && state.authUser) {
             const u = state.authUser;
-            const label = u.customUsername || (u.tgUsername ? "@" + u.tgUsername : ("ID " + u.telegramId));
+            const label = u.customUsername || (u.tgUsername ? "@" + u.tgUsername : (u.telegramId ? ("ID " + u.telegramId) : (u.firstName || "Browser-Konto")));
             b.classList.add("btn", "sidebar-account-btn", "is-auth");
             b.classList.remove("is-guest");
             const leftChildren = [tpUiIcoNodeClient("dot", "ui-ico-xs"), String(label)];

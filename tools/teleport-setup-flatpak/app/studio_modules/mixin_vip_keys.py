@@ -1383,7 +1383,7 @@ class VipKeysMixin:
         sw_card_trusted = Adw.SwitchRow(
             title=GLib.markup_escape_text("Zweitgerät-Kopplung erlauben (Trusted-Tier)"),
             subtitle=GLib.markup_escape_text(
-                "Standard AUS (Abspielgerät/Leaf). AN: Karteninhaber erhält einen Konto-PSK und darf eigene Zweitgeräte (z. B. TV) per 6-Ziffern-Live-Code koppeln. Nur für vertraute Personen aktivieren."
+                "Standard AUS (nur zum Abspielen). AN: Karteninhaber darf eigene Zweitgeräte (z. B. TV) per 6-Ziffern-Code koppeln. Nur für vertraute Personen aktivieren."
             ),
         )
         sw_card_trusted.set_active(False)
@@ -1601,7 +1601,7 @@ class VipKeysMixin:
                     qr_fragment_url = str(parsed.get("qr_fragment_url") or "")
                 except Exception:
                     pass
-                tier_label = "Trusted · Zweitgeräte koppelbar" if card_tier == "trusted" else "Abspielgerät/Leaf"
+                tier_label = "Hauptgerät · Zweitgeräte koppelbar" if card_tier == "trusted" else "Nur Wiedergabe"
                 if tg_val:
                     bind_note = f"fest an Telegram-ID {tg_val} gebunden · {tier_label}"
                 elif require_tg:

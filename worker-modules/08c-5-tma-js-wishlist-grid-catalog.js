@@ -1193,10 +1193,15 @@
               commitHealedCoverClient(localHealedUrl, Boolean(localHealedUrl || hasLocalTmdbApiKeyClient()));
               return;
             }
+            // Zero-Knowledge Cover-Heal: niemals Klartext-Titel/Jahr an den Worker senden!
+            // Synthetische IDs (>= 8_000_000) haben ohnehin keinen TMDb-Eintrag -> direkt lokal/SVG lösen.
+            if (numId >= 8000000) {
+              const localSyntheticUrl = await tryLocalTmdbCoverHeal();
+              commitHealedCoverClient(localSyntheticUrl, Boolean(localSyntheticUrl || hasLocalTmdbApiKeyClient()));
+              return;
+            }
             try {
               const qs = new URLSearchParams({ type: tc, id: String(numId), size });
-              if (opts.title) qs.set("title", String(opts.title).slice(0, 120));
-              if (opts.year) qs.set("year", String(opts.year).slice(0, 4));
               if (brokenUrl && brokenUrl.startsWith("https://")) qs.set("broken", brokenUrl.slice(0, 260));
               const res = await fetch(API_BASE + "/heal-cover?" + qs.toString(), {
                 method: "GET",

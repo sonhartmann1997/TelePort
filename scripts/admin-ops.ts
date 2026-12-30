@@ -3312,6 +3312,10 @@ async function main() {
   let allowNewUnboundAccountFlag = false;
   let forceNewPskFlag = false;
   let forceOfflinePruneFlag = false;
+  let cascadeSponsorFlag = false;
+  let vouchQuotaArg = '';
+  let vouchFreezeFlag = false;
+  let vouchUnfreezeFlag = false;
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
@@ -3347,6 +3351,10 @@ async function main() {
     else if (a === '--force-new-psk') forceNewPskFlag = true;
     else if (a === '--allow-new-unbound-account') allowNewUnboundAccountFlag = true;
     else if (a === '--force-offline-prune') forceOfflinePruneFlag = true;
+    else if (a === '--cascade-sponsor') cascadeSponsorFlag = true;
+    else if (a === '--vouch-quota') vouchQuotaArg = args[++i] ?? '';
+    else if (a === '--freeze') vouchFreezeFlag = true;
+    else if (a === '--unfreeze') vouchUnfreezeFlag = true;
     else if (a === '--active-only') activeOnlyFlag = true;
     else if (a === '--rotate') rotatePskFlag = true;
     else if (a === '--ensure-psk') ensurePskFlag = true;
@@ -3701,6 +3709,7 @@ async function main() {
           ...(userHashArg ? { user_hash: userHashArg } : {}),
           role,
           status,
+          ...(cascadeSponsorFlag && status === 'revoked' ? { cascade_sponsor: true } : {}),
         },
         adminPrivKey32: adminPriv,
       });
@@ -3739,6 +3748,37 @@ async function main() {
         }
       }
       console.log(JSON.stringify(outObj, null, 2));
+      return;
+    }
+
+    if (sub === 'referral-policy') {
+      if (!userHashArg) {
+        throw new Error('MISSING_USER_HASH: Pass --user-hash <hash>');
+      }
+      const payload: Record<string, unknown> = { user_hash: userHashArg };
+      if (vouchQuotaArg !== '') {
+        const q = Math.floor(Number(vouchQuotaArg));
+        if (!Number.isFinite(q) || q < 0 || q > 10) {
+          throw new Error('INVALID_VOUCH_QUOTA: Must be integer 0..10');
+        }
+        payload.vouch_quota = q;
+      }
+      if (vouchFreezeFlag && vouchUnfreezeFlag) {
+        throw new Error('CONFLICTING_FLAGS: Use either --freeze or --unfreeze');
+      }
+      if (vouchFreezeFlag) payload.vouch_frozen = 1;
+      if (vouchUnfreezeFlag) payload.vouch_frozen = 0;
+      if (payload.vouch_quota === undefined && payload.vouch_frozen === undefined) {
+        throw new Error('EMPTY_POLICY_UPDATE: Pass --vouch-quota <0..10>, --freeze, or --unfreeze');
+      }
+      const res = await signedAdminFetch({
+        workerUrl,
+        method: 'POST',
+        apiPath: '/api/v1/admin/referrals/policy',
+        body: payload,
+        adminPrivKey32: adminPriv,
+      });
+      console.log(JSON.stringify(res.data, null, 2));
       return;
     }
 
@@ -5375,7 +5415,7 @@ async function main() {
     }
 
     console.error(
-      'Usage: npx tsx scripts/admin-ops.ts <list-devices|upsert-user|revoke-device|remove-device|logout-all-devices|grant-all-devices|rotate-keyring-epoch|init-escrow-key|create-vip-invite|list-vip-invites|revoke-vip-invite|lookup-live-pairing|approve-live-pairing|create-club-card|list-club-cards|revoke-club-card|export-club-card-html|prune-expired-local|set-webhook|bot-auto-setup|list-delivery-bots|upsert-delivery-bot|delete-delivery-bot|airlock-queue|list-proposals|review-proposal|replication-jobs|replication-step|set-beacon-config|vault-export|vault-restore|shamir-split|shamir-recover|build-emergency-db|list-wishes|set-wish-status|list-guest-passes|revoke-guest-pass> ...'
+      'Usage: npx tsx scripts/admin-ops.ts <list-devices|upsert-user|referral-policy|revoke-device|remove-device|logout-all-devices|grant-all-devices|rotate-keyring-epoch|init-escrow-key|create-vip-invite|list-vip-invites|revoke-vip-invite|lookup-live-pairing|approve-live-pairing|create-club-card|list-club-cards|revoke-club-card|export-club-card-html|prune-expired-local|set-webhook|bot-auto-setup|list-delivery-bots|upsert-delivery-bot|delete-delivery-bot|airlock-queue|list-proposals|review-proposal|replication-jobs|replication-step|set-beacon-config|vault-export|vault-restore|shamir-split|shamir-recover|build-emergency-db|list-wishes|set-wish-status|list-guest-passes|revoke-guest-pass> ...'
     );
     process.exit(1);
   } finally {

@@ -42,6 +42,9 @@
           background: rgba(56, 189, 248, 0.55);
         }
       }
+      body[data-theme="cyberpunk"]:not([data-device="tv"]) :is(.modal, .sidebar-body, .sidebar-right-subpanel, .rm-entries-scroll, .search-autocomplete-box) {
+        scrollbar-color: rgba(0, 240, 255, 0.55) #070316;
+      }
       body[data-theme="light"]:not([data-device="tv"]) .modal,
       body[data-theme="light"]:not([data-device="tv"]) .sidebar-body,
       body[data-theme="light"]:not([data-device="tv"]) .sidebar-right-subpanel,
@@ -2077,6 +2080,107 @@
         color: var(--text, #f3f4f6);
         user-select: none;
       }
+      .tp-acc-drawer-summary:is(.spatial-focus, :focus-visible) {
+        outline: 2px solid #38bdf8;
+        outline-offset: -2px;
+        background: rgba(56, 189, 248, 0.10);
+      }
+      body[data-device="tv"] .tp-acc-drawer-chevron {
+        transition: none;
+      }
+      .tp-ref-link-box {
+        padding: 10px 12px;
+        margin-bottom: 10px;
+        border-color: rgba(16, 185, 129, 0.35);
+        background: rgba(16, 185, 129, 0.08);
+      }
+      .tp-ref-btn-row {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin-top: 6px;
+      }
+      .tp-ref-btn-row > .btn {
+        flex: 1 1 120px;
+        min-height: 40px;
+      }
+      .tp-ref-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        contain: layout style;
+      }
+      .tp-ref-row {
+        padding: 8px 10px;
+        display: flex;
+        flex-direction: row;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        content-visibility: auto;
+        contain-intrinsic-size: auto 56px;
+      }
+      .tp-ref-row-meta {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin-top: 2px;
+      }
+      .tp-ref-pill {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 7px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        border: 1px solid transparent;
+      }
+      .tp-ref-pill.is-open {
+        color: #6ee7b7;
+        background: rgba(16, 185, 129, 0.14);
+        border-color: rgba(16, 185, 129, 0.32);
+      }
+      .tp-ref-pill.is-used {
+        color: #bae6fd;
+        background: rgba(14, 165, 233, 0.14);
+        border-color: rgba(56, 189, 248, 0.32);
+      }
+      .tp-ref-pill.is-revoked {
+        color: #fca5a5;
+        background: rgba(239, 68, 68, 0.14);
+        border-color: rgba(239, 68, 68, 0.32);
+      }
+      .tp-ref-pill.is-expired {
+        color: var(--muted, #9ca3af);
+        background: rgba(148, 163, 184, 0.12);
+        border-color: rgba(148, 163, 184, 0.24);
+      }
+      body[data-theme="light"] .tp-ref-pill.is-open { color: #047857; }
+      body[data-theme="light"] .tp-ref-pill.is-used { color: #0369a1; }
+      body[data-theme="light"] .tp-ref-pill.is-revoked { color: #b91c1c; }
+      .tp-ref-revoke-btn {
+        flex-shrink: 0;
+        font-size: 12px;
+        min-height: 36px;
+        padding: 6px 10px;
+      }
+      .tp-ref-warn {
+        color: #fde68a;
+        line-height: 1.45;
+        margin-bottom: 8px;
+      }
+      .tp-ref-warn.is-frozen {
+        color: #fca5a5;
+      }
+      body[data-theme="light"] .tp-ref-warn { color: #92400e; }
+      body[data-theme="light"] .tp-ref-warn.is-frozen { color: #b91c1c; }
+      .tp-acc-drawer .btn:is(.spatial-focus, :focus-visible),
+      .tp-acc-drawer .tp-acc-input:is(.spatial-focus, :focus-visible) {
+        outline: 2px solid #38bdf8;
+        outline-offset: 2px;
+      }
       .tp-acc-drawer-summary::-webkit-details-marker {
         display: none;
       }
@@ -2656,7 +2760,7 @@
         color: #7dd3fc;
         white-space: nowrap;
         pointer-events: none;
-        margin-right: 4px;
+        margin-right: 28px;
       }
       body[data-theme="light"] .tp-search-hit-count {
         background: rgba(2, 132, 199, 0.12);
@@ -3056,12 +3160,16 @@
           width: 100%;
           min-width: 0;
           min-height: calc(42px * var(--scale-menu));
-          height: auto;
+          height: calc(42px * var(--scale-menu));
           padding-left: 10px;
           padding-right: 10px;
           justify-content: center;
           overflow: hidden;
           text-overflow: ellipsis;
+        }
+        .ff-controls-grid > select {
+          padding-right: calc(28px * var(--scale-menu));
+          line-height: calc(42px * var(--scale-menu) - 2px);
         }
         .ff-tab-btn {
           min-height: calc(42px * var(--scale-menu));
@@ -3075,7 +3183,8 @@
         .new-filter-select {
           font-size: 16px;
           min-height: calc(42px * var(--scale-menu));
-          height: auto;
+          height: calc(42px * var(--scale-menu));
+          line-height: calc(42px * var(--scale-menu) - 2px);
       }
         .tp-header-vip-badge {
           height: 22px;
@@ -3402,7 +3511,12 @@
       body:not([data-device="tv"]) .ff-controls-grid > .btn,
       body:not([data-device="tv"]) :is(.sort-select, .mode-filter-select, .new-filter-select, .ff-tab-btn) {
           min-height: calc(44px * var(--scale-menu));
-          height: auto;
+          height: calc(44px * var(--scale-menu));
+        }
+        body:not([data-device="tv"]) :is(.sort-select, .mode-filter-select, .new-filter-select) {
+          line-height: calc(44px * var(--scale-menu) - 2px);
+          padding-top: 0;
+          padding-bottom: 0;
         }
         body:not([data-device="tv"]) .wl-az-btn {
           min-width: 36px;
@@ -3584,6 +3698,641 @@
       body[data-tv-profile="firetv"] :is(.sidebar-drawer, .sidebar-right-subpanel, .sidebar-menu-row, .tv-quick-jump-elevator, .tv-elevator-subpanel, .tv-elevator-btn, .rm-entry-card, .rm-az-chip, .detail-curtain-shell, .detail-content-body, .detail-sticky-mini-header, .card, .card-poster-wrap, .btn, .f-pill, .ff-tab-btn, .season-tab-btn, .btn-stream-clean) {
         transition: none !important;
         animation: none !important;
+      }
+
+      /* ===== HEIMKINO / OLED DARK THEME (tiefes Schwarz ohne Grauschleier; Light & Cyberpunk unberührt, TV-safe) ===== */
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) {
+        background-color: #020203;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) header#topUnifiedBar {
+        background: rgba(2, 2, 4, 0.92);
+        box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.06), 0 6px 20px rgba(0, 0, 0, 0.72);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]).hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar,
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]).modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar {
+        background-color: transparent !important;
+        background-image: linear-gradient(180deg, rgba(2, 2, 3, 0.84) 0%, rgba(2, 2, 3, 0.34) 64%, rgba(2, 2, 3, 0) 100%) !important;
+        box-shadow: none !important;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) header#topUnifiedBar :is(#sidebarToggleBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #topBarBackBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #navBtnWishlist:not(:hover):not(.spatial-focus):not(:focus-visible), .top-adj-nav-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .hero-hide-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .brand-logo:not(:hover):not(.spatial-focus):not(:focus-visible)) {
+        background: rgba(8, 9, 13, 0.76) !important;
+        border-color: rgba(255, 255, 255, 0.11) !important;
+        color: #e6e8ed !important;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) header#topUnifiedBar .media-mode-switch-inline {
+        background: rgba(7, 8, 12, 0.78) !important;
+        border-color: rgba(255, 255, 255, 0.11) !important;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) header#topUnifiedBar :is(.media-mode-tab.active-movie, .media-mode-tab.active-series) {
+        background: #dce0e8 !important;
+        color: #050608 !important;
+        border-color: #dce0e8 !important;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) header#topUnifiedBar .search-bar {
+        background: rgba(6, 7, 10, 0.84) !important;
+        border-color: rgba(255, 255, 255, 0.12) !important;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) header#topUnifiedBar :is(.search-bar:focus-within, .search-bar.is-search-focused) {
+        background: rgba(10, 12, 16, 0.96) !important;
+        border-color: #38bdf8 !important;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .hero-stage-wrap {
+        background: #020203;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .hero-scrim-layer {
+        background:
+          linear-gradient(180deg, rgba(2, 2, 3, 0.34) 0%, rgba(2, 2, 3, 0) 60px),
+          linear-gradient(0deg, #020203 0%, rgba(2, 2, 3, 0.95) 10%, rgba(2, 2, 3, 0.50) 26%, rgba(2, 2, 3, 0.10) 44%, rgba(2, 2, 3, 0) 60%),
+          linear-gradient(90deg, rgba(2, 2, 3, 0.90) 0%, rgba(2, 2, 3, 0.68) 24%, rgba(2, 2, 3, 0.30) 46%, rgba(2, 2, 3, 0.05) 66%, rgba(2, 2, 3, 0) 80%),
+          linear-gradient(90deg, #020203 0%, rgba(2, 2, 3, 0) 3.5%, rgba(2, 2, 3, 0) 96.5%, #020203 100%);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .hero-stage-wrap.hero-bright-backdrop .hero-scrim-layer {
+        background:
+          linear-gradient(180deg, rgba(2, 2, 3, 0.52) 0%, rgba(2, 2, 3, 0) 100px),
+          linear-gradient(0deg, #020203 0%, rgba(2, 2, 3, 0.97) 12%, rgba(2, 2, 3, 0.58) 28%, rgba(2, 2, 3, 0.14) 46%, rgba(2, 2, 3, 0) 64%),
+          linear-gradient(90deg, rgba(2, 2, 3, 0.94) 0%, rgba(2, 2, 3, 0.78) 26%, rgba(2, 2, 3, 0.44) 48%, rgba(2, 2, 3, 0.10) 68%, rgba(2, 2, 3, 0) 84%),
+          linear-gradient(90deg, #020203 0%, rgba(2, 2, 3, 0) 3.5%, rgba(2, 2, 3, 0) 96.5%, #020203 100%);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .hero-scroll-dim-overlay {
+        background: #020203;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .hero-btn-play:not(.is-trailer-unavailable):not(:hover):not(.spatial-focus):not(:focus-visible) {
+        background: #e2e6ee;
+        border-color: #e2e6ee;
+        color: #050608;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.hero-btn-info, .hero-btn-wishlist, .hero-scroll-down-hint, .hero-circle-arrow) {
+        background: rgba(8, 9, 13, 0.78);
+        border-color: rgba(255, 255, 255, 0.14);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .hero-dots-nav {
+        background: radial-gradient(ellipse at center, rgba(2, 2, 3, 0.78) 0%, rgba(2, 2, 3, 0.34) 75%, rgba(2, 2, 3, 0) 100%);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.sidebar-drawer, .tv-quick-jump-elevator) {
+        background: rgba(5, 6, 9, 0.98);
+        border-color: rgba(255, 255, 255, 0.08);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .sidebar-header {
+        background: rgba(9, 10, 14, 0.96);
+        border-bottom-color: rgba(255, 255, 255, 0.07);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .sidebar-drawer.has-subpanel .sidebar-body {
+        border-right-color: rgba(255, 255, 255, 0.07);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .tv-quick-jump-elevator.has-subpanel .tv-elevator-main-col {
+        border-left-color: rgba(255, 255, 255, 0.07);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.sidebar-right-subpanel, .tv-elevator-subpanel) {
+        background: rgba(3, 3, 5, 0.98);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.sidebar-section, .rm-filter-panel, .rm-time-filter-group) {
+        background: rgba(255, 255, 255, 0.025);
+        border-color: rgba(255, 255, 255, 0.065);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .sidebar-menu-row {
+        background: rgba(255, 255, 255, 0.03);
+        border-color: rgba(255, 255, 255, 0.07);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .sidebar-menu-row.active {
+        background: rgba(255, 255, 255, 0.10);
+        border-color: rgba(255, 255, 255, 0.22);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .direct-filter-card:not(.state-inc):not(.state-exc) {
+        background: rgba(255, 255, 255, 0.03);
+        border-color: rgba(255, 255, 255, 0.08);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .floating-filter-bar {
+        background: rgba(6, 7, 10, 0.92);
+        border-color: rgba(255, 255, 255, 0.075);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.ff-controls-grid > .btn:not(.red):not(.danger):not(.blue):not(.green):not(.purple):not(.amber):not(.active):not(.ff-quick-reset-btn), .ff-tab-btn, .sort-select, .mode-filter-select, .new-filter-select) {
+        background-color: rgba(255, 255, 255, 0.035);
+        border-color: rgba(255, 255, 255, 0.085);
+        color: #dce0e8;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.sort-select option, .mode-filter-select option, .new-filter-select option) {
+        background-color: #090a0e;
+        color: #e6e8ed;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.mode-filter-select.active-mode, .new-filter-select.active-new) {
+        background-color: rgba(255, 255, 255, 0.075);
+        border-color: rgba(255, 255, 255, 0.18);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .card .card-poster-wrap {
+        background: #08090c;
+        border-color: rgba(255, 255, 255, 0.06);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.panel-box, .modal, .submodal-box, .tp-overlay-card, .tp-acc-modal, .page-jump-modal-box, .person-spotlight-card, .search-autocomplete-box, .search-genre-dropdown-overlay, .tp-status-ampel-banner, .tp-device-onboarding-card, .tp-k3-onboard-card, .lightbox-toolbar) {
+        background: #08090d;
+        border-color: rgba(255, 255, 255, 0.09);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.tp-acc-card, .tp-acc-drawer, .world-portal-card, .detail-delivery-popover) {
+        background: #0d0f15;
+        border-color: rgba(255, 255, 255, 0.08);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.rm-ctrl-select, .rm-ctrl-input, .tma-input, .tma-select, .tma-textarea, .backup-input, .backup-select) {
+        background-color: #050609;
+        border-color: rgba(255, 255, 255, 0.10);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.detail-curtain-shell, .detail-content-body, .detail-sticky-mini-header) {
+        background-color: #030305;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) #smartPageIndicatorBtn {
+        background: rgba(6, 7, 10, 0.94);
+        border-color: rgba(255, 255, 255, 0.11);
+        color: #dce0e8;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .page-counter-pill {
+        background: rgba(8, 9, 13, 0.88);
+        border-color: rgba(255, 255, 255, 0.10);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) .catalog-focus-info-bar {
+        background: rgba(3, 4, 7, 0.93);
+        border-color: rgba(56, 189, 248, 0.24);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.catalog-edge-trigger-left, .catalog-edge-trigger-right) {
+        background: rgba(8, 9, 13, 0.84);
+        border-color: rgba(255, 255, 255, 0.10);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) #hudToast {
+        background: rgba(7, 8, 12, 0.96);
+        border-color: rgba(255, 255, 255, 0.12);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.detail-btn-glass, .detail-version-select) {
+        background: rgba(8, 9, 13, 0.82);
+        border-color: rgba(255, 255, 255, 0.16);
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.detail-btn-play-white) {
+        background: #e2e6ee;
+        border-color: #e2e6ee;
+        color: #050608;
+      }
+      body:not([data-theme="light"]):not([data-theme="cyberpunk"])[data-device="tv"] :is(header#topUnifiedBar, .sidebar-drawer, .tv-quick-jump-elevator, .floating-filter-bar, .panel-box, .modal, .submodal-box, .tp-overlay-card, .tp-acc-modal, #smartPageIndicatorBtn, .catalog-focus-info-bar, .catalog-edge-trigger-left, .catalog-edge-trigger-right, #hudToast) {
+        box-shadow: none !important;
+      }
+
+      /* ===== CYBERPUNK HARMONY PACK (Topbar, Hero, Sidebar, Filterbar, Page-Indicator, Hover-Toast, Edge-Trigger; TV-safe) ===== */
+      /* 1. Topbar (über Hero/Detail transparent mit Cyber-Tönung & gescrollt neon-indigo) */
+      body[data-theme="cyberpunk"] header#topUnifiedBar {
+        background: linear-gradient(90deg, rgba(16, 4, 34, 0.96) 0%, rgba(8, 3, 24, 0.96) 54%, rgba(4, 16, 34, 0.96) 100%);
+        border-bottom: 1px solid rgba(0, 240, 255, 0.56);
+        box-shadow: inset 0 -1px 0 rgba(255, 30, 142, 0.48), 0 6px 26px rgba(0, 240, 255, 0.14), 0 2px 16px rgba(255, 30, 142, 0.22);
+      }
+      body[data-theme="cyberpunk"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar,
+      body[data-theme="cyberpunk"].modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar {
+        background-color: transparent !important;
+        background-image: linear-gradient(180deg, rgba(12, 3, 30, 0.86) 0%, rgba(18, 4, 38, 0.42) 60%, rgba(4, 1, 12, 0) 100%) !important;
+        border-bottom: 0 !important;
+        box-shadow: inset 0 -1px 0 rgba(0, 240, 255, 0.18) !important;
+      }
+      body[data-theme="cyberpunk"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar :is(#sidebarToggleBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #topBarBackBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #navBtnWishlist:not(:hover):not(.spatial-focus):not(:focus-visible), .top-adj-nav-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .hero-hide-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .brand-logo:not(:hover):not(.spatial-focus):not(:focus-visible)),
+      body[data-theme="cyberpunk"].modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar :is(#sidebarToggleBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #topBarBackBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #navBtnWishlist:not(:hover):not(.spatial-focus):not(:focus-visible), .top-adj-nav-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .hero-hide-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .brand-logo:not(:hover):not(.spatial-focus):not(:focus-visible)),
+      body[data-theme="cyberpunk"] header#topUnifiedBar :is(#sidebarToggleBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #topBarBackBtn:not(:hover):not(.spatial-focus):not(:focus-visible), #navBtnWishlist:not(:hover):not(.spatial-focus):not(:focus-visible), .top-adj-nav-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .hero-hide-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .brand-logo:not(:hover):not(.spatial-focus):not(:focus-visible)) {
+        background: rgba(14, 6, 36, 0.78) !important;
+        border-color: rgba(0, 240, 255, 0.42) !important;
+        color: #eefcff !important;
+        box-shadow: 0 2px 12px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 30, 142, 0.22) !important;
+      }
+      body[data-theme="cyberpunk"] header#topUnifiedBar .teleport-logo-svg circle:first-child { stroke: #00f0ff; }
+      body[data-theme="cyberpunk"] header#topUnifiedBar .teleport-logo-svg circle:nth-child(2) { stroke: #ff1e8e; }
+      body[data-theme="cyberpunk"] header#topUnifiedBar .teleport-logo-svg path { fill: #00f0ff; }
+      body[data-theme="cyberpunk"] header#topUnifiedBar .teleport-accent { color: #ff5eb4; }
+      body[data-theme="cyberpunk"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .media-mode-switch-inline,
+      body[data-theme="cyberpunk"].modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .media-mode-switch-inline,
+      body[data-theme="cyberpunk"] header#topUnifiedBar .media-mode-switch-inline {
+        background: rgba(12, 5, 32, 0.80) !important;
+        border-color: rgba(0, 240, 255, 0.42) !important;
+        box-shadow: 0 2px 12px rgba(0, 0, 0, 0.40) !important;
+      }
+      body[data-theme="cyberpunk"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar :is(.media-mode-tab.active-movie, .media-mode-tab.active-series),
+      body[data-theme="cyberpunk"].modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar :is(.media-mode-tab.active-movie, .media-mode-tab.active-series),
+      body[data-theme="cyberpunk"] header#topUnifiedBar :is(.media-mode-tab.active-movie, .media-mode-tab.active-series) {
+        background: linear-gradient(135deg, #00f0ff 0%, #ff1e8e 100%) !important;
+        color: #04010c !important;
+        border-color: rgba(255, 255, 255, 0.45) !important;
+        box-shadow: 0 0 12px rgba(0, 240, 255, 0.34) !important;
+      }
+      body[data-theme="cyberpunk"] header#topUnifiedBar :is(.media-mode-tab.active-movie, .media-mode-tab.active-series) * {
+        color: #04010c !important;
+      }
+      body[data-theme="cyberpunk"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-bar,
+      body[data-theme="cyberpunk"].modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-bar,
+      body[data-theme="cyberpunk"] header#topUnifiedBar .search-bar {
+        background: rgba(8, 3, 22, 0.84) !important;
+        border-color: rgba(0, 240, 255, 0.46) !important;
+        box-shadow: 0 2px 14px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 30, 142, 0.22) !important;
+      }
+      body[data-theme="cyberpunk"] header#topUnifiedBar :is(.search-bar:focus-within, .search-bar.is-search-focused) {
+        background: rgba(12, 5, 34, 0.96) !important;
+        border-color: #00f0ff !important;
+        box-shadow: 0 0 0 2px rgba(0, 240, 255, 0.36), 0 0 18px rgba(255, 30, 142, 0.26) !important;
+      }
+      body[data-theme="cyberpunk"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar :is(.search-genre-trigger-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .mobile-search-collapse-btn:not(:hover):not(.spatial-focus):not(:focus-visible)),
+      body[data-theme="cyberpunk"].modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar :is(.search-genre-trigger-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .mobile-search-collapse-btn:not(:hover):not(.spatial-focus):not(:focus-visible)),
+      body[data-theme="cyberpunk"] header#topUnifiedBar :is(.search-genre-trigger-btn:not(:hover):not(.spatial-focus):not(:focus-visible), .mobile-search-collapse-btn:not(:hover):not(.spatial-focus):not(:focus-visible)) {
+        background: rgba(255, 30, 142, 0.10) !important;
+        color: #c9faff !important;
+        border-right-color: rgba(0, 240, 255, 0.28) !important;
+      }
+      body[data-theme="cyberpunk"] header#topUnifiedBar .search-genre-trigger-btn.has-active-genre:not(:hover):not(.spatial-focus):not(:focus-visible) {
+        background: rgba(0, 240, 255, 0.24) !important;
+        color: #ffffff !important;
+        box-shadow: inset 0 0 0 1px rgba(0, 240, 255, 0.52) !important;
+      }
+      body[data-theme="cyberpunk"] header#topUnifiedBar .search-input-wrap input {
+        color: #eefcff !important;
+        caret-color: #00f0ff;
+      }
+      body[data-theme="cyberpunk"] header#topUnifiedBar .search-input-wrap input::placeholder {
+        color: rgba(166, 159, 212, 0.85) !important;
+      }
+      body[data-theme="cyberpunk"] header#topUnifiedBar .search-clear-btn:not(:hover):not(.spatial-focus):not(:focus-visible) {
+        background: rgba(255, 30, 142, 0.22) !important;
+        border-color: rgba(255, 30, 142, 0.58) !important;
+        color: #ffd1e8 !important;
+      }
+      body[data-theme="cyberpunk"] header#topUnifiedBar .search-submit-btn:not(:hover):not(.spatial-focus):not(:focus-visible) {
+        color: #7df9ff !important;
+      }
+      body[data-theme="cyberpunk"] header#topUnifiedBar :is(#sidebarToggleBtn, #topBarBackBtn, #navBtnWishlist):is(.spatial-focus, :focus-visible),
+      body[data-theme="cyberpunk"] header#topUnifiedBar :is(.brand-logo, .top-adj-nav-btn, .hero-hide-btn, .return-last-detail-chip):is(.spatial-focus, :focus-visible),
+      body[data-theme="cyberpunk"] header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):is(.spatial-focus, :focus-visible),
+      body[data-theme="cyberpunk"] header#topUnifiedBar > .btn:is(.spatial-focus, :focus-visible) {
+        background: linear-gradient(135deg, #00f0ff 0%, #7ef9ff 100%) !important;
+        color: #04010c !important;
+        border-color: #00f0ff !important;
+        outline: 2.5px solid #ff1e8e !important;
+        outline-offset: 2px !important;
+        box-shadow: 0 0 18px rgba(0, 240, 255, 0.42), 0 0 12px rgba(255, 30, 142, 0.34) !important;
+      }
+      body[data-theme="cyberpunk"] header#topUnifiedBar #searchInput:is(.spatial-focus, :focus-visible) {
+        background: rgba(0, 240, 255, 0.14) !important;
+        outline-color: #00f0ff !important;
+        box-shadow: inset 0 0 0 1.5px #00f0ff !important;
+      }
+      body[data-theme="cyberpunk"]:not([data-device="tv"]) header#topUnifiedBar #searchInput:focus-visible:not(.spatial-focus) {
+        background: transparent !important;
+        outline: none !important;
+        box-shadow: none !important;
+      }
+      body[data-theme="cyberpunk"] header#topUnifiedBar :is(.search-genre-trigger-btn, .mobile-search-collapse-btn, .search-clear-btn, .search-submit-btn):is(.spatial-focus, :focus-visible) {
+        background: #00f0ff !important;
+        color: #04010c !important;
+        border-color: #00f0ff !important;
+        outline-color: #ff1e8e !important;
+      }
+      @media (hover: hover) {
+        body[data-theme="cyberpunk"] header#topUnifiedBar :is(#sidebarToggleBtn, #topBarBackBtn, #navBtnWishlist):hover,
+        body[data-theme="cyberpunk"] header#topUnifiedBar :is(.brand-logo, .top-adj-nav-btn, .hero-hide-btn, .return-last-detail-chip):hover,
+        body[data-theme="cyberpunk"] header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):hover,
+        body[data-theme="cyberpunk"] header#topUnifiedBar > .btn:hover {
+          background: linear-gradient(135deg, #00f0ff 0%, #ff47a3 100%) !important;
+          color: #04010c !important;
+          border-color: #ffffff !important;
+          outline: 2px solid #00f0ff !important;
+          outline-offset: 2px !important;
+          box-shadow: 0 0 20px rgba(0, 240, 255, 0.44), 0 0 14px rgba(255, 30, 142, 0.40) !important;
+        }
+        body[data-theme="cyberpunk"] header#topUnifiedBar .brand-logo:hover .teleport-logo-svg circle { stroke: #04010c !important; }
+        body[data-theme="cyberpunk"] header#topUnifiedBar .brand-logo:hover .teleport-logo-svg path { fill: #04010c !important; }
+        body[data-theme="cyberpunk"] header#topUnifiedBar :is(.search-genre-trigger-btn, .mobile-search-collapse-btn, .search-submit-btn):hover {
+          background: rgba(0, 240, 255, 0.18) !important;
+          color: #ffffff !important;
+        }
+        body[data-theme="cyberpunk"] header#topUnifiedBar .search-clear-btn:hover {
+          background: #ff1e8e !important;
+          border-color: #ff8bc6 !important;
+          color: #ffffff !important;
+        }
+      }
+
+      /* 2. Hero Slider (Synthwave-Cyber-Fade statt flachem Schwarz + flackerfreier Play-Hover) */
+      body[data-theme="cyberpunk"] .hero-stage-wrap {
+        background: #04010c;
+      }
+      body[data-theme="cyberpunk"] .hero-scrim-layer {
+        background:
+          linear-gradient(180deg, rgba(12, 3, 30, 0.46) 0%, rgba(12, 3, 30, 0) 68px),
+          linear-gradient(0deg, #04010c 0%, rgba(12, 4, 28, 0.94) 10%, rgba(18, 5, 38, 0.50) 27%, rgba(12, 4, 28, 0.10) 46%, rgba(4, 1, 12, 0) 64%),
+          linear-gradient(90deg, rgba(4, 1, 12, 0.92) 0%, rgba(14, 4, 34, 0.72) 24%, rgba(18, 5, 42, 0.34) 48%, rgba(4, 1, 12, 0.04) 70%, rgba(4, 1, 12, 0) 84%),
+          linear-gradient(90deg, #04010c 0%, rgba(4, 1, 12, 0) 4%, rgba(4, 1, 12, 0) 96%, #04010c 100%),
+          radial-gradient(ellipse 68% 54% at 10% 94%, rgba(255, 30, 142, 0.24) 0%, transparent 66%),
+          radial-gradient(ellipse 58% 46% at 94% 18%, rgba(0, 240, 255, 0.20) 0%, transparent 64%);
+      }
+      body[data-theme="cyberpunk"] .hero-stage-wrap.hero-bright-backdrop .hero-scrim-layer {
+        background:
+          linear-gradient(180deg, rgba(12, 3, 30, 0.62) 0%, rgba(12, 3, 30, 0) 104px),
+          linear-gradient(0deg, #04010c 0%, rgba(12, 4, 28, 0.96) 12%, rgba(18, 5, 38, 0.58) 30%, rgba(12, 4, 28, 0.14) 48%, rgba(4, 1, 12, 0) 66%),
+          linear-gradient(90deg, rgba(4, 1, 12, 0.95) 0%, rgba(14, 4, 34, 0.80) 28%, rgba(18, 5, 42, 0.46) 52%, rgba(4, 1, 12, 0.08) 74%, rgba(4, 1, 12, 0) 88%),
+          linear-gradient(90deg, #04010c 0%, rgba(4, 1, 12, 0) 4%, rgba(4, 1, 12, 0) 96%, #04010c 100%),
+          radial-gradient(ellipse 66% 52% at 10% 94%, rgba(255, 30, 142, 0.22) 0%, transparent 66%),
+          radial-gradient(ellipse 56% 44% at 94% 18%, rgba(0, 240, 255, 0.18) 0%, transparent 64%);
+      }
+      body[data-theme="cyberpunk"]:not([data-device="tv"]) .hero-scrim-layer {
+        background-image:
+          repeating-linear-gradient(0deg, rgba(0, 240, 255, 0.028) 0px, rgba(0, 240, 255, 0.028) 1px, transparent 1px, transparent 4px),
+          linear-gradient(180deg, rgba(12, 3, 30, 0.46) 0%, rgba(12, 3, 30, 0) 68px),
+          linear-gradient(0deg, #04010c 0%, rgba(12, 4, 28, 0.94) 10%, rgba(18, 5, 38, 0.50) 27%, rgba(12, 4, 28, 0.10) 46%, rgba(4, 1, 12, 0) 64%),
+          linear-gradient(90deg, rgba(4, 1, 12, 0.92) 0%, rgba(14, 4, 34, 0.72) 24%, rgba(18, 5, 42, 0.34) 48%, rgba(4, 1, 12, 0.04) 70%, rgba(4, 1, 12, 0) 84%),
+          linear-gradient(90deg, #04010c 0%, rgba(4, 1, 12, 0) 4%, rgba(4, 1, 12, 0) 96%, #04010c 100%),
+          radial-gradient(ellipse 68% 54% at 10% 94%, rgba(255, 30, 142, 0.28) 0%, transparent 66%),
+          radial-gradient(ellipse 58% 46% at 94% 18%, rgba(0, 240, 255, 0.24) 0%, transparent 64%);
+      }
+      body[data-theme="cyberpunk"] .hero-scroll-dim-overlay { background: #04010c; }
+      body[data-theme="cyberpunk"] .hero-kicker { color: #ff7cc0; text-shadow: 0 0 12px rgba(255, 30, 142, 0.45); }
+      body[data-theme="cyberpunk"] .hero-btn-play:not(.is-trailer-unavailable) {
+        background: linear-gradient(135deg, #00f5a0 0%, #00d9ff 100%);
+        border-color: #62ffd0;
+        color: #041219;
+        box-shadow: 0 0 18px rgba(0, 245, 160, 0.32), 0 6px 20px rgba(0, 0, 0, 0.56);
+      }
+      body[data-theme="cyberpunk"] .hero-btn-play:not(.is-trailer-unavailable):is(.spatial-focus, :focus-visible) {
+        background: linear-gradient(135deg, #52ffc7 0%, #4de8ff 100%);
+        border-color: #ffffff;
+        color: #04010c;
+        transform: scale(1.025);
+        box-shadow: 0 0 0 2.5px #00f0ff, 0 0 24px rgba(0, 240, 255, 0.56), 0 0 14px rgba(255, 30, 142, 0.38);
+      }
+      @media (hover: hover) {
+        body[data-theme="cyberpunk"] .hero-btn-play:not(.is-trailer-unavailable):hover {
+          background: linear-gradient(135deg, #52ffc7 0%, #4de8ff 100%);
+          border-color: #ffffff;
+          color: #04010c;
+          transform: scale(1.025);
+          box-shadow: 0 0 0 2.5px #00f0ff, 0 0 24px rgba(0, 240, 255, 0.56), 0 0 14px rgba(255, 30, 142, 0.38);
+        }
+      }
+      body[data-theme="cyberpunk"] :is(.hero-btn-info, .hero-btn-wishlist) {
+        background: rgba(16, 7, 42, 0.80);
+        border-color: rgba(0, 240, 255, 0.42);
+        color: #eefcff;
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 30, 142, 0.22);
+      }
+      body[data-theme="cyberpunk"] :is(.hero-btn-info, .hero-btn-wishlist).spatial-focus {
+        background: rgba(0, 240, 255, 0.22);
+        border-color: #00f0ff;
+        color: #ffffff;
+        transform: scale(1.025);
+      }
+      @media (hover: hover) {
+        body[data-theme="cyberpunk"] :is(.hero-btn-info, .hero-btn-wishlist):hover {
+          background: rgba(0, 240, 255, 0.22);
+          border-color: #00f0ff;
+          color: #ffffff;
+          transform: scale(1.025);
+          box-shadow: 0 0 16px rgba(0, 240, 255, 0.34);
+        }
+      }
+      body[data-theme="cyberpunk"] .hero-btn-wishlist.saved {
+        background: rgba(0, 245, 160, 0.22);
+        border-color: rgba(0, 245, 160, 0.72);
+        color: #c8ffea;
+      }
+      body[data-theme="cyberpunk"] .hero-scroll-down-hint {
+        background: rgba(12, 5, 34, 0.82);
+        border-color: rgba(0, 240, 255, 0.44);
+        color: #9ffbff;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.56), 0 0 12px rgba(255, 30, 142, 0.20);
+      }
+      body[data-theme="cyberpunk"] .hero-scroll-down-hint.spatial-focus {
+        background: linear-gradient(135deg, #00f0ff 0%, #ff1e8e 100%);
+        border-color: #ffffff;
+        color: #04010c;
+      }
+      body[data-theme="cyberpunk"] .hero-dots-nav {
+        background: radial-gradient(ellipse at center, rgba(16, 4, 34, 0.72) 0%, rgba(16, 4, 34, 0.32) 74%, rgba(4, 1, 12, 0) 100%);
+      }
+      body[data-theme="cyberpunk"] .hero-circle-arrow {
+        background: rgba(16, 7, 42, 0.76);
+        border-color: rgba(0, 240, 255, 0.42);
+        color: #9ffbff;
+      }
+      body[data-theme="cyberpunk"] .hero-circle-arrow.spatial-focus {
+        background: rgba(255, 30, 142, 0.34);
+        border-color: #00f0ff;
+        color: #ffffff;
+      }
+      body[data-theme="cyberpunk"] .hero-dot.active {
+        background: linear-gradient(90deg, #00f0ff, #ff1e8e);
+        box-shadow: 0 0 10px rgba(0, 240, 255, 0.55);
+      }
+
+      /* 3. Sidebars & Untermenüs (links & rechts, kein Grau mehr + Cyber-Hovers) */
+      body[data-theme="cyberpunk"] :is(.sidebar-drawer, .tv-quick-jump-elevator) {
+        background: linear-gradient(170deg, rgba(13, 5, 36, 0.98) 0%, rgba(6, 2, 20, 0.99) 100%);
+        border-color: rgba(0, 240, 255, 0.48);
+        box-shadow: 0 0 42px rgba(0, 240, 255, 0.16), 0 0 24px rgba(255, 30, 142, 0.18);
+      }
+      body[data-theme="cyberpunk"] .sidebar-header {
+        background: linear-gradient(90deg, rgba(24, 8, 56, 0.94) 0%, rgba(10, 14, 38, 0.94) 100%);
+        border-bottom: 1px solid rgba(0, 240, 255, 0.32);
+      }
+      body[data-theme="cyberpunk"] .sidebar-drawer.has-subpanel .sidebar-body {
+        border-right: 1px solid rgba(0, 240, 255, 0.28);
+      }
+      body[data-theme="cyberpunk"] .tv-quick-jump-elevator.has-subpanel .tv-elevator-main-col {
+        border-left: 1px solid rgba(0, 240, 255, 0.28);
+      }
+      body[data-theme="cyberpunk"] :is(.sidebar-right-subpanel, .tv-elevator-subpanel) {
+        background: linear-gradient(180deg, rgba(6, 2, 18, 0.97) 0%, rgba(12, 5, 32, 0.99) 100%);
+        border: 0;
+        box-shadow: inset 12px 0 28px rgba(0, 0, 0, 0.42);
+      }
+      body[data-theme="cyberpunk"] :is(.sidebar-section, .rm-filter-panel, .rm-time-filter-group) {
+        background: rgba(18, 8, 46, 0.88);
+        border-color: rgba(0, 240, 255, 0.26);
+      }
+      body[data-theme="cyberpunk"] :is(.sidebar-section-title, .right-sidebar-header-title) {
+        color: #7df9ff;
+      }
+      body[data-theme="cyberpunk"] .sidebar-menu-row {
+        background: rgba(24, 11, 60, 0.82);
+        border-color: rgba(0, 240, 255, 0.24);
+        color: #eefcff;
+      }
+      body[data-theme="cyberpunk"] .sidebar-menu-row.spatial-focus {
+        background: linear-gradient(90deg, rgba(0, 240, 255, 0.24) 0%, rgba(255, 30, 142, 0.18) 100%);
+        border-color: #00f0ff;
+        color: #ffffff;
+      }
+      @media (hover: hover) {
+        body[data-theme="cyberpunk"] .sidebar-menu-row:hover {
+          background: linear-gradient(90deg, rgba(0, 240, 255, 0.22) 0%, rgba(255, 30, 142, 0.16) 100%);
+          border-color: #00f0ff;
+          color: #ffffff;
+        }
+      }
+      body[data-theme="cyberpunk"] .sidebar-menu-row.active {
+        background: linear-gradient(90deg, rgba(0, 240, 255, 0.24) 0%, rgba(255, 30, 142, 0.26) 100%);
+        border-color: rgba(255, 30, 142, 0.72);
+        color: #ffffff;
+      }
+      body[data-theme="cyberpunk"] .sidebar-menu-row.has-inc {
+        background: rgba(0, 245, 160, 0.14);
+        border-color: rgba(0, 245, 160, 0.62);
+      }
+      body[data-theme="cyberpunk"] .sidebar-menu-row-right {
+        color: #7df9ff;
+      }
+      body[data-theme="cyberpunk"] .direct-filter-card:not(.state-inc):not(.state-exc) {
+        background: rgba(22, 10, 56, 0.88);
+        border-color: rgba(0, 240, 255, 0.24);
+      }
+      body[data-theme="cyberpunk"] :is(.rm-ctrl-select, .rm-ctrl-input) {
+        background: #0a041f;
+        border-color: rgba(0, 240, 255, 0.36);
+        color: #eefcff;
+      }
+      body[data-theme="cyberpunk"] :is(.rm-ctrl-select, .rm-ctrl-input):is(:focus, .spatial-focus) {
+        border-color: #00f0ff;
+        box-shadow: 0 0 0 2px rgba(0, 240, 255, 0.30);
+      }
+      @media (hover: hover) {
+        body[data-theme="cyberpunk"] .rm-az-chip:hover {
+          background: linear-gradient(135deg, #00f0ff, #ff1e8e);
+          border-color: #ffffff;
+          color: #04010c;
+        }
+        body[data-theme="cyberpunk"] .direct-filter-card:not(.state-inc):not(.state-exc):hover {
+          background: rgba(0, 240, 255, 0.14);
+          border-color: rgba(0, 240, 255, 0.56);
+        }
+      }
+
+      /* 4. Floating Filter Bar, Dropdowns & Quick-Reset */
+      body[data-theme="cyberpunk"] .floating-filter-bar {
+        background: rgba(11, 5, 28, 0.90);
+        border-color: rgba(0, 240, 255, 0.36);
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 30, 142, 0.28);
+      }
+      body[data-theme="cyberpunk"] :is(.ff-controls-grid > .btn:not(.blue):not(.green):not(.red):not(.danger):not(.ff-quick-reset-btn), .ff-tab-btn, .sort-select, .mode-filter-select, .new-filter-select) {
+        background-color: rgba(24, 11, 60, 0.88);
+        border-color: rgba(0, 240, 255, 0.34);
+        color: #eefcff;
+      }
+      body[data-theme="cyberpunk"] :is(.sort-select, .mode-filter-select, .new-filter-select) {
+        background-image:
+          linear-gradient(45deg, transparent 50%, #7df9ff 50%),
+          linear-gradient(135deg, #7df9ff 50%, transparent 50%);
+      }
+      body[data-theme="cyberpunk"] :is(.sort-select option, .mode-filter-select option, .new-filter-select option) {
+        background-color: #0d0524;
+        color: #eefcff;
+      }
+      body[data-theme="cyberpunk"] :is(.mode-filter-select.active-mode, .new-filter-select.active-new) {
+        background-color: rgba(255, 30, 142, 0.20);
+        border-color: rgba(0, 240, 255, 0.62);
+        color: #ffffff;
+      }
+      body[data-theme="cyberpunk"] :is(.ff-controls-grid > .btn, .ff-tab-btn, .sort-select, .mode-filter-select, .new-filter-select):is(.spatial-focus, :focus-visible) {
+        background-color: rgba(0, 240, 255, 0.24);
+        border-color: #00f0ff;
+        outline-color: #00f0ff;
+        box-shadow: 0 0 0 2px #00f0ff, 0 0 14px rgba(255, 30, 142, 0.30);
+        color: #ffffff;
+      }
+      body[data-theme="cyberpunk"] .ff-quick-reset-btn {
+        background: rgba(255, 30, 142, 0.20);
+        border-color: rgba(255, 42, 109, 0.72);
+        color: #ff9dd0;
+      }
+      @media (hover: hover) {
+        body[data-theme="cyberpunk"] :is(.ff-controls-grid > .btn:not(.blue):not(.green):not(.red):not(.danger):not(.ff-quick-reset-btn), .ff-tab-btn, .sort-select, .mode-filter-select, .new-filter-select):hover {
+          background-color: rgba(0, 240, 255, 0.18);
+          border-color: #00f0ff;
+          color: #ffffff;
+        }
+        body[data-theme="cyberpunk"] .ff-quick-reset-btn:hover {
+          background: rgba(255, 30, 142, 0.34) !important;
+          border-color: #ff8bc6 !important;
+          color: #ffffff !important;
+        }
+      }
+      body[data-theme="cyberpunk"] .world-portal-card {
+        background: rgba(20, 9, 52, 0.90);
+        border-color: rgba(0, 240, 255, 0.28);
+      }
+      body[data-theme="cyberpunk"] .world-portal-card.spatial-focus {
+        border-color: #00f0ff;
+        background: rgba(0, 240, 255, 0.16);
+      }
+      @media (hover: hover) {
+        body[data-theme="cyberpunk"]:not(.kb-nav-active):not(.touch-nav-active) .world-portal-card:hover {
+          border-color: #00f0ff;
+          background: rgba(0, 240, 255, 0.14);
+        }
+      }
+
+      /* 5. Seitenanzeige unten rechts & Page-Jump-Popup */
+      body[data-theme="cyberpunk"] #smartPageIndicatorBtn {
+        background: rgba(11, 5, 30, 0.94);
+        border-color: rgba(0, 240, 255, 0.46);
+        color: #9ffbff;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.72), 0 0 16px rgba(255, 30, 142, 0.22);
+      }
+      body[data-theme="cyberpunk"] #smartPageIndicatorBtn.is-scrolling-active,
+      body[data-theme="cyberpunk"] #smartPageIndicatorBtn.spatial-focus {
+        border-color: #00f0ff;
+        color: #ffffff;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.80), 0 0 0 2px rgba(0, 240, 255, 0.45), 0 0 18px rgba(255, 30, 142, 0.40);
+      }
+      @media (hover: hover) {
+        body[data-theme="cyberpunk"] #smartPageIndicatorBtn:hover {
+          border-color: #00f0ff;
+          color: #ffffff;
+          box-shadow: 0 12px 32px rgba(0, 0, 0, 0.80), 0 0 0 2px rgba(0, 240, 255, 0.45), 0 0 18px rgba(255, 30, 142, 0.40);
+        }
+      }
+      body[data-theme="cyberpunk"] .page-counter-pill {
+        background: rgba(20, 9, 52, 0.90);
+        border-color: rgba(0, 240, 255, 0.38);
+        color: #9ffbff;
+      }
+      body[data-theme="cyberpunk"] .page-jump-modal-box {
+        background: linear-gradient(165deg, #0d0524 0%, #070216 100%);
+        border: 1px solid rgba(0, 240, 255, 0.52);
+        box-shadow: 0 20px 52px rgba(0, 0, 0, 0.84), 0 0 26px rgba(255, 30, 142, 0.24);
+      }
+
+      /* 6. Cover-Hover Info-Toast (.catalog-focus-info-bar) */
+      body[data-theme="cyberpunk"] .catalog-focus-info-bar {
+        background: linear-gradient(135deg, rgba(12, 5, 34, 0.95) 0%, rgba(5, 16, 34, 0.95) 100%);
+        border-color: rgba(0, 240, 255, 0.52);
+        color: #eefcff;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.74), 0 0 20px rgba(0, 240, 255, 0.18), inset 0 1px 0 rgba(255, 30, 142, 0.45);
+      }
+      body[data-theme="cyberpunk"] .cfi-meta { color: #a69fd4; }
+      body[data-theme="cyberpunk"] .cfi-title { color: #ffffff; }
+      body[data-theme="cyberpunk"] .cfi-vip-dot { background: #00f5a0; box-shadow: 0 0 8px rgba(0, 245, 160, 0.85); }
+      body[data-theme="cyberpunk"] .cfi-saved-mark { color: #62ffd0; }
+      body[data-theme="cyberpunk"] .cfi-divider { background: rgba(0, 240, 255, 0.30); }
+      body[data-theme="cyberpunk"] .cfi-hint-btn { color: #9ffbff; }
+
+      /* 7. Sidebar Edge-Trigger Indikatoren */
+      body[data-theme="cyberpunk"] :is(.catalog-edge-trigger-left, .catalog-edge-trigger-right) {
+        background: rgba(13, 5, 34, 0.90);
+        border-color: rgba(0, 240, 255, 0.48);
+        color: #7df9ff;
+        box-shadow: 0 6px 22px rgba(0, 0, 0, 0.60), 0 0 14px rgba(255, 30, 142, 0.22);
+      }
+      @media (hover: hover) {
+        body[data-theme="cyberpunk"] :is(.catalog-edge-trigger-left, .catalog-edge-trigger-right):hover {
+          background: linear-gradient(180deg, rgba(255, 30, 142, 0.36) 0%, rgba(0, 240, 255, 0.30) 100%);
+          border-color: #00f0ff;
+          color: #ffffff;
+          box-shadow: 0 8px 26px rgba(0, 0, 0, 0.68), 0 0 20px rgba(0, 240, 255, 0.42);
+        }
+      }
+
+      /* 8. Fire TV GPU-Schutz für alle Cyberpunk-Elemente */
+      body[data-theme="cyberpunk"][data-device="tv"] :is(header#topUnifiedBar, header#topUnifiedBar *, .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .hero-scroll-down-hint, .hero-dot, .sidebar-drawer, .tv-quick-jump-elevator, .sidebar-right-subpanel, .tv-elevator-subpanel, .floating-filter-bar, .sort-select, .mode-filter-select, .new-filter-select, .ff-controls-grid > .btn, #smartPageIndicatorBtn, .page-jump-modal-box, .catalog-focus-info-bar, .cfi-vip-dot, .catalog-edge-trigger-left, .catalog-edge-trigger-right, .rm-ctrl-select, .rm-ctrl-input) {
+        box-shadow: none !important;
+      }
+      body[data-theme="cyberpunk"][data-device="tv"] :is(.hero-kicker) {
+        text-shadow: none !important;
+      }
+      body[data-theme="cyberpunk"][data-device="tv"] header#topUnifiedBar {
+        border-bottom: 2px solid #00f0ff !important;
       }
     </style>
     <!-- @TMA_STATIC_CSS_END -->

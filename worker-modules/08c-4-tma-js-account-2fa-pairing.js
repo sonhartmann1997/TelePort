@@ -185,6 +185,11 @@
             window.clearTelePortSessionExpiredClient();
           }
           if (typeof window.saveCachedAuthUserSnapshot === "function") window.saveCachedAuthUserSnapshot(sessionToken, r.user, false);
+          if (state && state.authUser && state.authUser.isV1Session && !state.authUser.telegramId && r.user && r.user.telegramId) {
+            window._tpPreLinkBrAuthUser = Object.assign({}, state.authUser);
+          } else if (!window._tpAccountLinkErrorState) {
+            window._tpPreLinkBrAuthUser = null;
+          }
           state.isAuthenticated = true;
           state.authUser = r.user;
           chatId = r.user && r.user.telegramId ? String(r.user.telegramId) : ("v1:" + String(r.user_hash || "").slice(0, 12));
@@ -208,6 +213,15 @@
               window._tpStatusBannerDismissed = false;
               if (v1Res && v1Res.ok && v1Res.bootstrapped_tag0) {
                 showHudToast("✅ Einladungs-Schlüssel (TPKEY1) automatisch mit deinem Konto verknüpft!");
+              }
+              if (v1Res && v1Res.bootstrap_error_code) {
+                if (typeof window.notifyTelePortAccountLinkFailureClient === "function") {
+                  window.notifyTelePortAccountLinkFailureClient(v1Res, "password_login");
+                }
+              } else if (v1Res && v1Res.ok) {
+                if (typeof window.clearTelePortAccountLinkErrorClient === "function") {
+                  window.clearTelePortAccountLinkErrorClient();
+                }
               }
               if (typeof syncDeviceOnboardingAutoCheckClient === "function") {
                 try { syncDeviceOnboardingAutoCheckClient(); } catch (_ac) {}
@@ -429,6 +443,8 @@
           window._tpKeyRotationState.rotatedVersion = 0;
           window._tpKeyRotationState.rotatedUntilMs = 0;
         }
+        window._tpAccountLinkErrorState = null;
+        window._tpPreLinkBrAuthUser = null;
         window._tpLastTofuDiagInfo = null;
         window._tpV1MovieSourcesCache = null;
         window.__lastResolvedTelePortV1Source = null;
@@ -473,6 +489,7 @@
       }
 
       function logoutWebSession() {
+        window._tpLastCreatedReferralUrl = "";
         if (typeof setExplicitLogoutActiveClient === "function") setExplicitLogoutActiveClient(true);
         const logoutEpoch = typeof bumpClientAuthEpochClient === "function" ? bumpClientAuthEpochClient() : 0;
         if (typeof window.unregisterTvPresenceBeforeLogoutClient === "function") {

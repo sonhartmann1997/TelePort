@@ -1533,17 +1533,17 @@
       normIfNoneMatch.endsWith('"')
     ) {
       const parsedEtagRev = Number(normIfNoneMatch.slice(userStateEtagPrefix.length, -1));
-      if (Number.isSafeInteger(parsedEtagRev) && parsedEtagRev > 0) {
+      if (Number.isSafeInteger(parsedEtagRev) && parsedEtagRev >= 0) {
         clientEtagRev = parsedEtagRev;
       }
     }
 
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const [progressRes, watchlistRes, headRevRes] = await rawDb.batch([
-      clientEtagRev > 0
+      clientEtagRev >= 0
         ? rawDb
             .prepare(
-              "SELECT profile_id, media_id, season, episode, revision_id, key_version, encrypted_state_b64u, updated_at FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2 AND (revision_id, media_id, season, episode) > (?3, ?4, ?5, ?6) AND COALESCE((SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2 LIMIT 1), -1) != ?8 ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT ?7"
+              "SELECT profile_id, media_id, season, episode, revision_id, key_version, encrypted_state_b64u, updated_at FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2 AND (revision_id, media_id, season, episode) > (?3, ?4, ?5, ?6) AND COALESCE((SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2 LIMIT 1), 0) != ?8 ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT ?7"
             )
             .bind(
               caller.user_hash,
@@ -1568,10 +1568,10 @@
               boundProgEpisode,
               queryLimit
             ),
-      clientEtagRev > 0
+      clientEtagRev >= 0
         ? rawDb
             .prepare(
-              "SELECT profile_id, media_id, revision_id, key_version, is_deleted, encrypted_item_b64u, updated_at FROM watchlist WHERE user_hash = ?1 AND profile_id = ?2 AND (revision_id, media_id) > (?3, ?4) AND COALESCE((SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2 LIMIT 1), -1) != ?6 ORDER BY revision_id ASC, media_id ASC LIMIT ?5"
+              "SELECT profile_id, media_id, revision_id, key_version, is_deleted, encrypted_item_b64u, updated_at FROM watchlist WHERE user_hash = ?1 AND profile_id = ?2 AND (revision_id, media_id) > (?3, ?4) AND COALESCE((SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2 LIMIT 1), 0) != ?6 ORDER BY revision_id ASC, media_id ASC LIMIT ?5"
             )
             .bind(caller.user_hash, profileId, boundWlRev, boundWlMediaId, queryLimit, clientEtagRev)
         : rawDb

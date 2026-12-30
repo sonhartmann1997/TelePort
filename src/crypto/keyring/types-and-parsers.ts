@@ -139,7 +139,7 @@ export interface TeleportSecurityErrorDetails {
 }
 
 export interface PendingMagicLinkPayload {
-  kind: 'welcome' | 'club_card' | 'guest_pass';
+  kind: 'welcome' | 'club_card' | 'guest_pass' | 'referral';
   id: string;
   secretOrCode: string;
   rawFragment: string;
@@ -171,6 +171,7 @@ export type KeyImportKind =
   | 'welcome_link'
   | 'club_card'
   | 'guest_pass'
+  | 'referral_link'
   | 'tpkey1'
   | 'live_app_key'
   | 'recovery_code'
@@ -195,6 +196,7 @@ export interface K3VipUnlockResult {
     | 'welcome'
     | 'club_card'
     | 'guest_pass'
+    | 'referral'
     | 'live_pairing'
     | 'recovery_2vault'
     | 'legacy_tpkey1'
@@ -365,6 +367,28 @@ export function parseMagicLinkFragment(rawHash: string): PendingMagicLinkPayload
     };
   };
 
+  const parseReferralToken = (rawVal: string): PendingMagicLinkPayload | null => {
+    const token = String(rawVal || '').trim().split(/[\s&]/)[0] || '';
+    const dotIdx = token.indexOf('.');
+    if (dotIdx <= 0 || dotIdx >= token.length - 1) return null;
+    const inviteId = token.slice(0, dotIdx).trim();
+    const secretB64u = token.slice(dotIdx + 1).trim();
+    if (!/^ref_[0-9a-f]{12,24}$/.test(inviteId)) return null;
+    if (!/^[A-Za-z0-9_-]{43}$/.test(secretB64u)) return null;
+    return {
+      kind: 'referral',
+      id: inviteId,
+      secretOrCode: secretB64u,
+      rawFragment: `#ref=${inviteId}.${secretB64u}`,
+      capturedAt: Date.now(),
+    };
+  };
+
+  if (/^ref=/i.test(clean)) {
+    const params = new URLSearchParams(clean.split(/\s+/)[0] || clean);
+    const val = String(params.get('ref') || '').trim();
+    return parseReferralToken(val);
+  }
   if (/^gp=/i.test(clean)) {
     const params = new URLSearchParams(clean.split(/\s+/)[0] || clean);
     const val = String(params.get('gp') || '').trim();
@@ -381,9 +405,11 @@ export function parseMagicLinkFragment(rawHash: string): PendingMagicLinkPayload
     const val = String(params.get('card') || '').trim();
     return parsePair(val, 'club_card');
   }
-  if (/(?:^|[&#?])(?:inv|card|gp)=/i.test(clean)) {
-    const tokenMatch = clean.match(/(?:inv|card|gp)=[^\s]+/i);
+  if (/(?:^|[&#?])(?:inv|card|gp|ref)=/i.test(clean)) {
+    const tokenMatch = clean.match(/(?:inv|card|gp|ref)=[^\s]+/i);
     const params = new URLSearchParams(tokenMatch ? tokenMatch[0] : clean);
+    const refVal = String(params.get('ref') || '').trim();
+    if (refVal) return parseReferralToken(refVal);
     const gpVal = String(params.get('gp') || '').trim();
     if (gpVal) return parseGuestPassToken(gpVal);
     const invVal = String(params.get('inv') || '').trim();
@@ -566,6 +592,15 @@ export function classifyKeyImportInput(rawInput: string): ClassifiedKeyImportInp
   if (hashIdx >= 0) {
     const parsedMagic = parseMagicLinkFragment(clean.slice(hashIdx));
     if (parsedMagic) {
+      if (parsedMagic.kind === 'referral') {
+        return {
+          kind: 'referral_link',
+          label: 'Freundes-Einladung (Bürgschaft) erkannt',
+          normalizedValue: `${parsedMagic.id}.${parsedMagic.secretOrCode}`,
+          requiresPassphrase: false,
+          inviteId: parsedMagic.id,
+        };
+      }
       if (parsedMagic.kind === 'guest_pass') {
         return {
           kind: 'guest_pass',

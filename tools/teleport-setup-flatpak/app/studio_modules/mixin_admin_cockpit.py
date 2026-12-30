@@ -20,14 +20,17 @@ from studio_modules.helpers_core import (
     MAX_AUTO_DETECTED_CHANNELS,
     build_storage_channels_upsert_sql,
     compute_user_hash_local,
+    detect_contiguous_channel_msg_ranges,
     encode_qr_matrix,
     extract_json_array_from_output,
     extract_json_object_from_output,
+    format_catalog_bytes_human,
     host_command_context,
     load_admin_contacts_0600,
     load_vault_secrets_0600,
     normalize_telegram_channel_id,
     save_admin_contact_0600,
+    scan_channel_details_from_catalog,
     scan_channel_ids_from_catalog,
     upsert_admin_contact_by_hash_0600,
 )
@@ -1066,7 +1069,23 @@ class AdminCockpitMixin:
             has_vault = bool(u.get("has_recovery_vault"))
 
             slot_txt = f"{len(active_u_devs)}/4 aktive Geräte (voll)" if len(active_u_devs) >= 4 else f"{len(active_u_devs)}/4 aktive Geräte"
-            u_desc = f"{role_lbl} · {st_lbl} · {slot_txt} · Zuletzt aktiv: {u_last_seen_str}"
+            invited_by = str(u.get("invited_by_user_hash") or "").strip()
+            vouch_quota = int(u.get("vouch_quota") if u.get("vouch_quota") is not None else 2)
+            vouch_frozen = bool(u.get("vouch_frozen"))
+            vouched_count = int(u.get("vouched_count") or 0)
+            pending_ref_count = int(u.get("pending_referrals_count") or 0)
+            ref_parts: list[str] = []
+            if invited_by:
+                sp_contact = contacts.get(invited_by) or {}
+                sp_lbl = str(sp_contact.get("label") or "").strip() or f"{invited_by[:10]}…"
+                ref_parts.append(f"Eingeladen von: {sp_lbl}")
+            if vouched_count > 0 or pending_ref_count > 0:
+                p_hint = f" ({pending_ref_count} offen)" if pending_ref_count > 0 else ""
+                ref_parts.append(f"Gebürgt für: {vouched_count}{p_hint}")
+            if u_role != "admin" and u_status == "active":
+                ref_parts.append(f"Einlade-Kontingent: {vouch_quota}")
+            ref_suffix = (" · " + " · ".join(ref_parts)) if ref_parts else ""
+            u_desc = f"{role_lbl} · {st_lbl} · {slot_txt} · Zuletzt aktiv: {u_last_seen_str}{ref_suffix}"
 
             u_grp = Adw.PreferencesGroup(
                 title=GLib.markup_escape_text(who_txt),
@@ -1102,6 +1121,13 @@ class AdminCockpitMixin:
                 vip_pill.add_css_class("tp-pill")
                 vip_pill.add_css_class("tp-pill-vip")
                 u_hdr_box.append(vip_pill)
+
+            if vouch_frozen:
+                vf_pill = self._make_status_pill("Einladen gesperrt", "tp-pill-revoked")
+                vf_pill.set_tooltip_text(
+                    "Einladerecht pausiert (Schutz-Stopp nach Sperre eines eingeladenen Gastes). Eigene Wiedergabe läuft weiter."
+                )
+                u_hdr_box.append(vf_pill)
 
             if u_status == "active":
                 b_qr_u = Gtk.Button(label="Gerät einladen")
@@ -1170,6 +1196,30 @@ class AdminCockpitMixin:
                     lambda h=uh: self._copy_text_to_clipboard(h, "Konto-Kennung kopiert."),
                 )
             )
+            if u_role != "admin":
+                u_pop_box.append(
+                    _make_menu_item(
+                        "system-users-symbolic",
+                        f"Einlade-Kontingent anpassen ({vouch_quota})…",
+                        lambda h=uh, w=who_txt, q=vouch_quota: self._on_admin_edit_vouch_quota_dialog(h, w, q),
+                    )
+                )
+            if vouch_frozen:
+                u_pop_box.append(
+                    _make_menu_item(
+                        "security-high-symbolic",
+                        "Einladerecht wieder freigeben",
+                        lambda h=uh, w=who_txt: self._on_admin_update_referral_policy(h, w, vouch_frozen=False),
+                    )
+                )
+            elif u_role != "admin" and u_status == "active":
+                u_pop_box.append(
+                    _make_menu_item(
+                        "changes-prevent-symbolic",
+                        "Einladerecht pausieren",
+                        lambda h=uh, w=who_txt: self._on_admin_update_referral_policy(h, w, vouch_frozen=True),
+                    )
+                )
             if len(active_u_devs) > 0:
                 u_pop_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
                 u_pop_box.append(
@@ -1194,13 +1244,24 @@ class AdminCockpitMixin:
                 u_pop_box.append(
                     _make_menu_item(
                         "action-unavailable-symbolic",
-                        "Nutzer dauerhaft bannen…",
+                        "Nur diesen Nutzer sperren…",
                         lambda h=uh, r=u_role, w=who_txt, u30=used_30d, m30=max_30d: self._on_admin_toggle_user_status(
                             h, r, "revoked", w, u30, m30
                         ),
                         danger=True,
                     )
                 )
+                if invited_by:
+                    u_pop_box.append(
+                        _make_menu_item(
+                            "dialog-error-symbolic",
+                            "Bürge + Kette mit sperren…",
+                            lambda h=uh, r=u_role, w=who_txt, u30=used_30d, m30=max_30d: self._on_admin_toggle_user_status(
+                                h, r, "revoked", w, u30, m30, cascade_sponsor=True
+                            ),
+                            danger=True,
+                        )
+                    )
             u_pop.set_child(u_pop_box)
             u_menu_btn.set_popover(u_pop)
             u_hdr_box.append(u_menu_btn)
@@ -1400,6 +1461,73 @@ class AdminCockpitMixin:
 
         self._run_background("Alle Nutzer & Geräte laden", task)
 
+    def _on_admin_update_referral_policy(
+        self,
+        user_hash: str,
+        who_txt: str,
+        vouch_quota: Optional[int] = None,
+        vouch_frozen: Optional[bool] = None,
+    ) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+        cmd = [
+            "npx", "tsx", "scripts/admin-ops.ts", "referral-policy",
+            "--worker-url", worker_url, "--vault-dir", vault_dir,
+            "--user-hash", user_hash,
+        ]
+        if vouch_quota is not None:
+            cmd.extend(["--vouch-quota", str(max(0, min(10, int(vouch_quota))))])
+        if vouch_frozen is True:
+            cmd.append("--freeze")
+        elif vouch_frozen is False:
+            cmd.append("--unfreeze")
+
+        def task() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(cmd, repo_dir, log_output=False)
+            if rc != 0:
+                return False, translate_teleport_cli_error(out, "Einladungs-Einstellung konnte nicht aktualisiert werden.")
+            self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+            if vouch_frozen is False:
+                return True, f"Einladerecht für {who_txt} wieder freigegeben!"
+            if vouch_frozen is True:
+                return True, f"Einladerecht für {who_txt} pausiert."
+            return True, f"Einlade-Kontingent für {who_txt} auf {vouch_quota} gesetzt!"
+
+        self._run_background("Bürgschafts-Einstellung aktualisieren", task)
+
+    def _on_admin_edit_vouch_quota_dialog(
+        self,
+        user_hash: str,
+        who_txt: str,
+        current_quota: int,
+    ) -> None:
+        dlg = Adw.AlertDialog(
+            heading="Einlade-Kontingent anpassen",
+            body=f"Wie viele Freunde darf {who_txt} insgesamt einladen (0 bis 10)?",
+        )
+        spin = Gtk.SpinButton.new_with_range(0, 10, 1)
+        spin.set_value(max(0, min(10, int(current_quota))))
+        spin.set_numeric(True)
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.CENTER)
+        box.set_margin_top(6)
+        box.append(Gtk.Label(label="Max. Einladungen:"))
+        box.append(spin)
+        dlg.set_extra_child(box)
+        dlg.add_response("cancel", "Abbrechen")
+        dlg.add_response("save", "Speichern")
+        dlg.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("save")
+        dlg.set_close_response("cancel")
+
+        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp == "save":
+                val = int(spin.get_value_as_int())
+                self._on_admin_update_referral_policy(user_hash, who_txt, vouch_quota=val)
+
+        dlg.connect("response", _on_resp)
+        dlg.present(self)
+
     def _on_admin_toggle_user_status(
         self,
         user_hash: str,
@@ -1408,6 +1536,7 @@ class AdminCockpitMixin:
         who_txt: str,
         used_30d: Optional[int] = None,
         max_30d: Optional[int] = None,
+        cascade_sponsor: bool = False,
     ) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
@@ -1421,18 +1550,19 @@ class AdminCockpitMixin:
 
         def _do() -> None:
             def task() -> Tuple[bool, str]:
-                rc, out = self._exec_sync_host(
-                    [
-                        "npx", "tsx", "scripts/admin-ops.ts", "upsert-user",
-                        "--worker-url", worker_url, "--vault-dir", vault_dir,
-                        "--user-hash", user_hash, "--role", role, "--status", target_status,
-                    ],
-                    repo_dir,
-                    log_output=False,
-                )
+                cmd = [
+                    "npx", "tsx", "scripts/admin-ops.ts", "upsert-user",
+                    "--worker-url", worker_url, "--vault-dir", vault_dir,
+                    "--user-hash", user_hash, "--role", role, "--status", target_status,
+                ]
+                if target_status == "revoked" and cascade_sponsor:
+                    cmd.append("--cascade-sponsor")
+                rc, out = self._exec_sync_host(cmd, repo_dir, log_output=False)
                 if rc != 0:
                     return False, translate_teleport_cli_error(out, "Status-Änderung fehlgeschlagen.")
                 self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+                if target_status == "revoked" and cascade_sponsor:
+                    return True, f"{who_txt} und Bürge wurden sofort gesperrt!"
                 return True, f"{who_txt} ist jetzt {status_de}!"
 
             self._run_background(f"Nutzerstatus auf „{status_de}“ setzen", task)
@@ -1440,13 +1570,24 @@ class AdminCockpitMixin:
         if target_status == "revoked":
             if used_30d is None or max_30d is None:
                 used_30d, max_30d = self._lookup_cached_user_revocations_30d(user_hash)
+            heading = (
+                f"{who_txt} und Bürge sofort sperren?"
+                if cascade_sponsor
+                else f"{who_txt} wirklich sofort sperren?"
+            )
+            detail = (
+                "Dieser Nutzer UND die einladende Person (Bürge, außer Admin) werden sofort gesperrt. Alle Geräte beider Konten werden widerrufen und Schlüssel-Hüllen gelöscht."
+                if cascade_sponsor
+                else "Alle Geräte dieses Nutzers werden dauerhaft widerrufen und sämtliche Schlüssel-Hüllen auf dem Server gelöscht. Falls der Nutzer von jemandem eingeladen wurde, wird dessen Einladerecht automatisch pausiert (eigene Wiedergabe läuft weiter)."
+            )
+            confirm_lbl = "Beide sofort sperren" if cascade_sponsor else "Ja, sofort sperren"
             self._confirm_revoke_with_limit(
-                f"{who_txt} wirklich sofort sperren?",
-                "Alle Geräte dieses Nutzers werden dauerhaft widerrufen und sämtliche Schlüssel-Hüllen auf dem Server gelöscht.",
+                heading,
+                detail,
                 who_txt,
                 int(used_30d),
                 int(max_30d),
-                "Ja, sofort sperren",
+                confirm_lbl,
                 _do,
             )
         elif target_status == "shadow_quarantine":
@@ -1886,10 +2027,21 @@ class AdminCockpitMixin:
                 h_txt = "Gesund" if health == "healthy" else health
                 if fails > 0:
                     h_txt += f" · Fehler: {fails}"
+                cached_map = getattr(self, "_last_channel_scan_details", None) or {}
+                d_info = cached_map.get(cid)
+                sub_parts = [f"{h_txt} · Zone: {zone}"]
+                if isinstance(d_info, dict):
+                    mv = int(d_info.get("movies") or 0)
+                    tv = int(d_info.get("tv") or 0)
+                    bsz = int(d_info.get("bytes") or 0)
+                    if mv or tv or bsz:
+                        mv_s = f"{mv:,}".replace(",", ".")
+                        tv_s = f"{tv:,}".replace(",", ".")
+                        sub_parts.append(f"{mv_s} Filme · {tv_s} Serien · {format_catalog_bytes_human(bsz)}")
 
                 row = Adw.ActionRow(
                     title=GLib.markup_escape_text(f"{role_lbl_map.get(role, role)} · {cid}"),
-                    subtitle=GLib.markup_escape_text(f"{h_txt} · Zone: {zone}"),
+                    subtitle=GLib.markup_escape_text(" · ".join(sub_parts)),
                 )
                 act_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
                 act_box.append(self._make_status_pill(pill_txt, pill_cls))
@@ -1935,14 +2087,43 @@ class AdminCockpitMixin:
         self._refresh_start_live_ampel()
         return False
 
-    def _present_channel_scan_multiselect_dialog(self, found: List[Tuple[str, int]], file_name: str) -> bool:
-        """Multi-select dialog when catalog scan discovers multiple -100… channel IDs."""
+    def _format_channel_detail_summary(self, d: Dict[str, object]) -> str:
+        """Builds a single concise German summary line for one scanned Telegram channel."""
+        mv = f"{int(d.get('movies') or 0):,}".replace(",", ".")
+        tv = f"{int(d.get('tv') or 0):,}".replace(",", ".")
+        cnt = f"{int(d.get('count') or 0):,}".replace(",", ".")
+        parts = [f"{mv} Filme", f"{tv} Serien", f"{cnt} Treffer"]
+        bsz = int(d.get("bytes") or 0)
+        if bsz > 0:
+            parts.append(format_catalog_bytes_human(bsz))
+        lo = d.get("min_msg")
+        hi = d.get("max_msg")
+        if isinstance(lo, int) and isinstance(hi, int):
+            lo_s = f"{lo:,}".replace(",", ".")
+            hi_s = f"{hi:,}".replace(",", ".")
+            parts.append(f"Msg {lo_s}–{hi_s}")
+        return " · ".join(parts)
+
+    def _copy_channel_sample_url(self, url: str) -> None:
+        disp = Gdk.Display.get_default()
+        if disp is not None:
+            disp.get_clipboard().set(url)
+            self.show_toast("Beispiel-Link in die Zwischenablage kopiert.")
+
+    def _present_channel_scan_multiselect_dialog(
+        self,
+        found: List[Tuple[str, int]],
+        file_name: str,
+        details_by_id: Optional[Dict[str, Dict[str, object]]] = None,
+    ) -> bool:
+        """Multi-select dialog when catalog scan discovers multiple -100… channel IDs, incl. content stats & sample links."""
         candidates = found[:MAX_AUTO_DETECTED_CHANNELS]
+        details_map = details_by_id if isinstance(details_by_id, dict) else {}
         zone = self._get_configured_channel_zone()
         dlg = Adw.Dialog(
             title=f"{len(candidates)} Kanäle in {file_name} erkannt",
-            content_width=560,
-            content_height=520,
+            content_width=640,
+            content_height=580,
         )
         tv = Adw.ToolbarView()
         tv.add_top_bar(Adw.HeaderBar())
@@ -1955,23 +2136,73 @@ class AdminCockpitMixin:
         box.set_margin_start(16)
         box.set_margin_end(16)
 
+        contiguous = detect_contiguous_channel_msg_ranges(list(details_map.values())) if details_map else []
+        if contiguous:
+            c1, hi1, c2, lo2 = contiguous[0]
+            hi1_s = f"{hi1:,}".replace(",", ".")
+            lo2_s = f"{lo2:,}".replace(",", ".")
+            grp_warn = Adw.PreferencesGroup()
+            warn_row = Adw.ActionRow(
+                title=GLib.markup_escape_text("Auffällige Nachrichten-ID-Folge erkannt"),
+                subtitle=GLib.markup_escape_text(
+                    f"{c1} endet bei Msg {hi1_s}, {c2} startet direkt bei Msg {lo2_s}. "
+                    "Bitte einen Beispiel-Link in Telegram prüfen (echter 2. Kanal oder geänderte Kanal-ID?)."
+                ),
+            )
+            warn_row.add_prefix(self._make_status_pill("Prüfen", "tp-pill-waiting"))
+            grp_warn.add(warn_row)
+            box.append(grp_warn)
+
         grp_sel = Adw.PreferencesGroup(
             title=GLib.markup_escape_text("Erkannte Telegram-Kanäle auswählen"),
             description=GLib.markup_escape_text(
-                f"Wähle die Kanäle aus, die übernommen oder direkt in D1 (Zone: {zone}) gespeichert werden sollen."
+                f"Übersicht pro Kanal aus {file_name}. Wähle die Kanäle für die Übernahme oder D1 (Zone: {zone})."
             ),
         )
         chk_items: List[Tuple[str, Gtk.CheckButton]] = []
-        for cid, cnt in candidates:
-            r = Adw.ActionRow(
-                title=GLib.markup_escape_text(cid),
-                subtitle=GLib.markup_escape_text(f"{cnt:,} Treffer in {file_name}".replace(",", ".")),
+        for idx, (cid, cnt) in enumerate(candidates):
+            d_info = details_map.get(cid)
+            samples = d_info.get("samples") if isinstance(d_info, dict) and isinstance(d_info.get("samples"), list) else []
+            subtitle_txt = (
+                self._format_channel_detail_summary(d_info)
+                if isinstance(d_info, dict)
+                else f"{cnt:,} Treffer in {file_name}".replace(",", ".")
             )
             cb = Gtk.CheckButton()
             cb.set_active(True)
             cb.set_valign(Gtk.Align.CENTER)
-            r.add_prefix(cb)
-            grp_sel.add(r)
+            if samples:
+                exp = Adw.ExpanderRow(
+                    title=GLib.markup_escape_text(cid),
+                    subtitle=GLib.markup_escape_text(subtitle_txt),
+                )
+                exp.add_prefix(cb)
+                exp.add_suffix(self._make_status_pill("Hauptkanal" if idx == 0 else f"Kanal {idx + 1}", "tp-pill-active" if idx == 0 else "tp-pill-neutral"))
+                for s_item in samples[:3]:
+                    if not isinstance(s_item, dict):
+                        continue
+                    s_title = str(s_item.get("title") or s_item.get("media_id") or "")
+                    s_url = str(s_item.get("url") or "")
+                    s_row = Adw.ActionRow(
+                        title=GLib.markup_escape_text(s_title),
+                        subtitle=GLib.markup_escape_text(s_url),
+                    )
+                    if s_url:
+                        btn_cp = Gtk.Button(label="Link kopieren")
+                        btn_cp.add_css_class("flat")
+                        btn_cp.set_valign(Gtk.Align.CENTER)
+                        btn_cp.set_tooltip_text(f"Telegram-Link kopieren: {s_url}")
+                        btn_cp.connect("clicked", lambda _b, u=s_url: self._copy_channel_sample_url(u))
+                        s_row.add_suffix(btn_cp)
+                    exp.add_row(s_row)
+                grp_sel.add(exp)
+            else:
+                r = Adw.ActionRow(
+                    title=GLib.markup_escape_text(cid),
+                    subtitle=GLib.markup_escape_text(subtitle_txt),
+                )
+                r.add_prefix(cb)
+                grp_sel.add(r)
             chk_items.append((cid, cb))
         box.append(grp_sel)
 
@@ -2070,17 +2301,29 @@ class AdminCockpitMixin:
 
         def task() -> Tuple[bool, str]:
             self._set_status("Durchsuche lokale Katalog-Datei nach Telegram-Kanälen…", 0.4)
-            found = scan_channel_ids_from_catalog(cat_file)
-            if not found:
+            detailed = scan_channel_details_from_catalog(cat_file, max_samples=3)
+            if not detailed:
                 return False, "Keine Telegram-Kanal-IDs (-100…) in der Datei gefunden."
+            found = [(str(d["channel_id"]), int(d["count"])) for d in detailed]
+            details_by_id = {str(d["channel_id"]): d for d in detailed}
+            self._last_channel_scan_details = details_by_id
             top_cid, top_cnt = found[0]
             file_name = Path(cat_file).name
-            details = ", ".join(f"{cid} ({cnt:,} Treffer)".replace(",", ".") for cid, cnt in found[:MAX_AUTO_DETECTED_CHANNELS])
-            self.append_log(f"Erkannte Kanäle in {file_name}: {details}")
+            details_log = " | ".join(
+                f"{str(d['channel_id'])} ({self._format_channel_detail_summary(d)})"
+                for d in detailed[:MAX_AUTO_DETECTED_CHANNELS]
+            )
+            self.append_log(f"Erkannte Kanäle in {file_name}: {details_log}")
+            contiguous = detect_contiguous_channel_msg_ranges(detailed)
+            if contiguous:
+                c1, hi1, c2, lo2 = contiguous[0]
+                self.append_log(
+                    f"Hinweis Msg-ID-Folge: {c1} endet bei {hi1}, {c2} startet direkt bei {lo2} — bitte Beispiel-Links prüfen!"
+                )
 
             if len(found) > 1:
-                GLib.idle_add(self._present_channel_scan_multiselect_dialog, found, file_name)
-                return True, f"{min(len(found), MAX_AUTO_DETECTED_CHANNELS)} Kanäle erkannt — Auswahl-Dialog geöffnet."
+                GLib.idle_add(self._present_channel_scan_multiselect_dialog, found, file_name, details_by_id)
+                return True, f"{min(len(found), MAX_AUTO_DETECTED_CHANNELS)} Kanäle erkannt — Übersichtsdialog geöffnet."
 
             def _apply_single() -> bool:
                 self.adm_channel_id_row.set_text(top_cid)
@@ -2092,7 +2335,7 @@ class AdminCockpitMixin:
                 return False
 
             GLib.idle_add(_apply_single)
-            return True, f"Gefunden: {top_cid} ({top_cnt:,} Treffer) — oben eingetragen, jetzt einfach „Kanal speichern“ klicken!".replace(",", ".")
+            return True, f"Gefunden: {top_cid} ({self._format_channel_detail_summary(detailed[0])}) — oben eingetragen!"
 
         self._run_background("Kanäle aus Katalog-Datei erkennen", task)
 

@@ -760,7 +760,7 @@ export class TelePortClientKeyring {
           }
         }
       }
-      if (!isLoggedIn && this.canUseDeviceChallengeAuth()) {
+      if (!isLoggedIn && this.canUseDeviceChallengeAuth() && !(bootstrapResult && !bootstrapResult.ok)) {
         const challengeOk = await this.authenticateStandaloneChallengeResponse().catch((err) => {
           if (isTeleportSecurityError(err)) throw err;
           return false;
@@ -1064,6 +1064,7 @@ export class TelePortClientKeyring {
     session_token?: string;
     status?: number;
     error?: string;
+    message?: string;
   }> {
     if (!this.isBrowserPlaceholderUserHash(this.meta.user_hash)) {
       return { ok: false, error: 'LOCAL_ACCOUNT_NOT_BROWSER_PLACEHOLDER' };
@@ -1129,18 +1130,23 @@ export class TelePortClientKeyring {
       is_vip?: boolean;
       session_token?: string;
       error?: string;
+      message?: string;
     } | null;
 
     if (!res.ok || !data || !data.ok || !data.user_hash) {
+      const errCode = String(data?.error || 'LINK_TELEGRAM_FAILED').trim();
+      const errMsg = String(data?.message || '').trim() || translateDeviceErrorToGerman(errCode);
       return {
         ok: false,
         status: res.status,
-        error: String(data?.error || 'LINK_TELEGRAM_FAILED'),
+        error: errCode,
+        message: errMsg,
       };
     }
 
     const previousUserHash = this.meta.user_hash;
     this.meta.user_hash = data.user_hash;
+    this.lastBootstrapError = null;
     if (previousUserHash && previousUserHash !== data.user_hash) {
       this.meta.migrated_from_user_hash = previousUserHash;
     }
@@ -2774,6 +2780,9 @@ export class TelePortClientKeyring {
         }
         return tmaResult;
       }
+      if (tmaResult.bootstrap_error_code) {
+        return tmaResult;
+      }
       // Falls initData nach langer Laufzeit abgelaufen ist, nahtlos per Ed25519-Geräte-Challenge authentifizieren (nur für registrierte Geräte)
       if (this.canUseDeviceChallengeAuth()) {
         const fallbackChallengeOk = await this.authenticateStandaloneChallengeResponse();
@@ -2797,6 +2806,30 @@ export class TelePortClientKeyring {
         }
       }
       return tmaResult;
+    }
+
+    // Browser-Telegram-Login (Widget / 1-Klick Bot-Code / Passwort): gültiges tma_session_token lesen.
+    // Falls lokal noch ein br_-Konto liegt, hat die Telegram-Verknüpfung IMMER Vorrang vor einer stillen br_-Challenge-Erneuerung!
+    let savedWebTok = '';
+    try {
+      const rawTok = String(localStorage.getItem('tma_session_token') || '').trim();
+      if (rawTok && !rawTok.startsWith('tp1s.')) {
+        savedWebTok = rawTok;
+      }
+    } catch (_e) {}
+    let triedSavedWebTok = false;
+    if (this.isBrowserPlaceholderUserHash(this.meta.user_hash) && savedWebTok) {
+      triedSavedWebTok = true;
+      const webRes = await this.authenticateWebSession(savedWebTok, dev).catch((err) => {
+        if (isTeleportSecurityError(err)) throw err;
+        return { ok: false as const, mode: 'tma' as const };
+      });
+      if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
+        return { ok: false, mode: 'unpaired_pwa', needs_pairing: true };
+      }
+      if (webRes.ok || ('bootstrap_error_code' in webRes && webRes.bootstrap_error_code)) {
+        return webRes;
+      }
     }
 
     // Standalone-PWA (ohne Telegram.WebApp.initData) oder bereits getauschte V1-Gerätesession:
@@ -2853,15 +2886,7 @@ export class TelePortClientKeyring {
       }
     }
 
-    // Browser-Telegram-Login (Widget / 1-Klick Bot-Code): gültiges tma_session_token nahtlos in V1-Session tauschen
-    let savedWebTok = '';
-    try {
-      const rawTok = String(localStorage.getItem('tma_session_token') || '').trim();
-      if (rawTok && !rawTok.startsWith('tp1s.')) {
-        savedWebTok = rawTok;
-      }
-    } catch (_e) {}
-    if (savedWebTok) {
+    if (savedWebTok && !triedSavedWebTok) {
       const webRes = await this.authenticateWebSession(savedWebTok, dev).catch((err) => {
         if (isTeleportSecurityError(err)) throw err;
         return { ok: false as const, mode: 'tma' as const };
@@ -2869,7 +2894,7 @@ export class TelePortClientKeyring {
       if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
         return { ok: false, mode: 'unpaired_pwa', needs_pairing: true };
       }
-      if (webRes.ok) {
+      if (webRes.ok || ('bootstrap_error_code' in webRes && webRes.bootstrap_error_code)) {
         return webRes;
       }
     }
@@ -2915,6 +2940,45 @@ export class TelePortClientKeyring {
       if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
         return false;
       }
+      const tgInitData = getTelegramWebApp()?.initData || '';
+      let savedWebTok = '';
+      try {
+        const rawTok = String(localStorage.getItem('tma_session_token') || '').trim();
+        if (rawTok && !rawTok.startsWith('tp1s.')) {
+          savedWebTok = rawTok;
+        }
+      } catch (_e) {}
+      const isBrLocal = this.isBrowserPlaceholderUserHash(this.meta.user_hash);
+      // Falls lokal ein br_-Konto liegt und bereits eine Telegram-Web-Session existiert:
+      // Verknüpfung zuerst prüfen statt die alte br_-Challenge still zu verlängern.
+      if (isBrLocal && tgInitData) {
+        const res = await this.authenticateTmaSession(tgInitData, dev);
+        if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
+          return false;
+        }
+        if (res.ok) {
+          this.initDataExchanged = true;
+          return true;
+        }
+        if (res.bootstrap_error_code) {
+          return false;
+        }
+      }
+      if (isBrLocal && savedWebTok) {
+        const webRes = await this.authenticateWebSession(savedWebTok, dev).catch((err) => {
+          if (isTeleportSecurityError(err)) throw err;
+          return { ok: false as const };
+        });
+        if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
+          return false;
+        }
+        if (webRes.ok) {
+          return true;
+        }
+        if ('bootstrap_error_code' in webRes && webRes.bootstrap_error_code) {
+          return false;
+        }
+      }
       // ZUERST gerätesignierte Ed25519 V1-Session erneuern – jedoch strikt nur für bereits registrierte Geräte,
       // damit neue/ungepairte Browser niemals 403 DEVICE_OR_USER_REVOKED auf /api/v1/auth/apk/verify auslösen!
       if (this.canUseDeviceChallengeAuth()) {
@@ -2930,8 +2994,7 @@ export class TelePortClientKeyring {
           return true;
         }
       }
-      const tgInitData = getTelegramWebApp()?.initData || '';
-      if (tgInitData) {
+      if (!isBrLocal && tgInitData) {
         const res = await this.authenticateTmaSession(tgInitData, dev);
         if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
           return false;
@@ -2942,14 +3005,7 @@ export class TelePortClientKeyring {
         return res.ok;
       }
       // Browser-Web-Session Fallback (Telegram Widget / Bot-Code / Passwort-Login)
-      let savedWebTok = '';
-      try {
-        const rawTok = String(localStorage.getItem('tma_session_token') || '').trim();
-        if (rawTok && !rawTok.startsWith('tp1s.')) {
-          savedWebTok = rawTok;
-        }
-      } catch (_e) {}
-      if (savedWebTok) {
+      if (!isBrLocal && savedWebTok) {
         const webRes = await this.authenticateWebSession(savedWebTok, dev).catch((err) => {
           if (isTeleportSecurityError(err)) throw err;
           return { ok: false as const };
@@ -3034,7 +3090,12 @@ export class TelePortClientKeyring {
       // Browser-Link zuerst -> danach Telegram-Login:
       // Falls dieser Browser ein aktives br_-Konto besitzt, atomar auf die Telegram-Identität migrieren.
       if (this.isBrowserPlaceholderUserHash(this.meta.user_hash) && initData) {
-        const linkRes = await this.linkBrowserAccountToTelegram({ initData }).catch(() => null);
+        const linkRes = await this.linkBrowserAccountToTelegram({ initData }).catch((err) => ({
+          ok: false as const,
+          status: 0,
+          error: 'LINK_TELEGRAM_FAILED',
+          message: err instanceof Error ? err.message : translateDeviceErrorToGerman('LINK_TELEGRAM_FAILED'),
+        }));
         if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
           return { ok: false, mode: 'tma' };
         }
@@ -3054,6 +3115,23 @@ export class TelePortClientKeyring {
             bootstrap_error_code: null,
           };
         }
+        const failCode = String(linkRes?.error || 'LINK_TELEGRAM_FAILED').trim();
+        const failStatus = Number(linkRes?.status || 0);
+        const failMsg = String(linkRes?.message || '').trim() || translateDeviceErrorToGerman(failCode);
+        this.lastBootstrapError = { ok: false, errorCode: failCode, httpStatus: failStatus, message: failMsg };
+        emitKeyringWindowEvent('tp:account-link-failed', {
+          errorCode: failCode,
+          httpStatus: failStatus,
+          message: failMsg,
+          previous_user_hash: this.meta.user_hash,
+        });
+        return {
+          ok: false,
+          mode: 'tma',
+          bootstrap_error_code: failCode,
+          bootstrap_http_status: failStatus,
+          bootstrap_message: failMsg,
+        };
       }
       return { ok: false, mode: 'tma' };
     }
@@ -3062,6 +3140,8 @@ export class TelePortClientKeyring {
     const token = data.session_token || data.sessionToken || '';
     let linkedFromBr = false;
     let linkBrFailError = '';
+    let linkBrFailStatus = 0;
+    let linkBrFailMessage = '';
     if (
       data.user_hash &&
       this.isBrowserPlaceholderUserHash(this.meta.user_hash) &&
@@ -3070,7 +3150,12 @@ export class TelePortClientKeyring {
       const linkRes = await this.linkBrowserAccountToTelegram({
         initData,
         sessionToken: token || undefined,
-      }).catch(() => null);
+      }).catch((err) => ({
+        ok: false as const,
+        status: 0,
+        error: 'LINK_TELEGRAM_FAILED',
+        message: err instanceof Error ? err.message : translateDeviceErrorToGerman('LINK_TELEGRAM_FAILED'),
+      }));
       if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
         return { ok: false, mode: 'tma' };
       }
@@ -3084,8 +3169,10 @@ export class TelePortClientKeyring {
           data.device_has_reg_mac = true;
         }
         data.needs_bootstrap = false;
-      } else if (linkRes?.error) {
-        linkBrFailError = String(linkRes.error).trim();
+      } else if (linkRes) {
+        linkBrFailError = String(linkRes.error || 'LINK_TELEGRAM_FAILED').trim();
+        linkBrFailStatus = Number(linkRes.status || 0);
+        linkBrFailMessage = String(linkRes.message || '').trim() || translateDeviceErrorToGerman(linkBrFailError);
       }
     }
 
@@ -3110,7 +3197,22 @@ export class TelePortClientKeyring {
       if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
         if (this.isBrowserPlaceholderUserHash(this.meta.user_hash) && !this.isBrowserPlaceholderUserHash(data.user_hash)) {
           // Do NOT silently wipe working br_ keys when automatic link-telegram failed (e.g. 409 split-brain / shared card or 403 quota)
-          return { ok: false, mode: 'tma', bootstrap_error_code: linkBrFailError || 'LINK_TELEGRAM_FAILED' };
+          const failCode = linkBrFailError || 'LINK_TELEGRAM_FAILED';
+          const failMsg = linkBrFailMessage || translateDeviceErrorToGerman(failCode);
+          this.lastBootstrapError = { ok: false, errorCode: failCode, httpStatus: linkBrFailStatus, message: failMsg };
+          emitKeyringWindowEvent('tp:account-link-failed', {
+            errorCode: failCode,
+            httpStatus: linkBrFailStatus,
+            message: failMsg,
+            previous_user_hash: this.meta.user_hash,
+          });
+          return {
+            ok: false,
+            mode: 'tma',
+            bootstrap_error_code: failCode,
+            bootstrap_http_status: linkBrFailStatus,
+            bootstrap_message: failMsg,
+          };
         }
         await this.resetKeysForAccountSwitch(data.user_hash);
       } else {
@@ -3306,7 +3408,12 @@ export class TelePortClientKeyring {
       if (this.isBrowserPlaceholderUserHash(this.meta.user_hash) && cleanTok) {
         const linkRes = await this.linkBrowserAccountToTelegram({
           webSessionToken: cleanTok,
-        }).catch(() => null);
+        }).catch((err) => ({
+          ok: false as const,
+          status: 0,
+          error: 'LINK_TELEGRAM_FAILED',
+          message: err instanceof Error ? err.message : translateDeviceErrorToGerman('LINK_TELEGRAM_FAILED'),
+        }));
         if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
           return { ok: false, mode: 'tma' };
         }
@@ -3326,6 +3433,23 @@ export class TelePortClientKeyring {
             bootstrap_error_code: null,
           };
         }
+        const failCode = String(linkRes?.error || 'LINK_TELEGRAM_FAILED').trim();
+        const failStatus = Number(linkRes?.status || 0);
+        const failMsg = String(linkRes?.message || '').trim() || translateDeviceErrorToGerman(failCode);
+        this.lastBootstrapError = { ok: false, errorCode: failCode, httpStatus: failStatus, message: failMsg };
+        emitKeyringWindowEvent('tp:account-link-failed', {
+          errorCode: failCode,
+          httpStatus: failStatus,
+          message: failMsg,
+          previous_user_hash: this.meta.user_hash,
+        });
+        return {
+          ok: false,
+          mode: 'tma',
+          bootstrap_error_code: failCode,
+          bootstrap_http_status: failStatus,
+          bootstrap_message: failMsg,
+        };
       }
       return { ok: false, mode: 'tma' };
     }
@@ -3334,6 +3458,8 @@ export class TelePortClientKeyring {
     const token = data.session_token || data.sessionToken || '';
     let linkedFromBr = false;
     let linkBrFailError = '';
+    let linkBrFailStatus = 0;
+    let linkBrFailMessage = '';
     if (
       data.user_hash &&
       this.isBrowserPlaceholderUserHash(this.meta.user_hash) &&
@@ -3342,7 +3468,12 @@ export class TelePortClientKeyring {
       const linkRes = await this.linkBrowserAccountToTelegram({
         webSessionToken: cleanTok,
         sessionToken: token || undefined,
-      }).catch(() => null);
+      }).catch((err) => ({
+        ok: false as const,
+        status: 0,
+        error: 'LINK_TELEGRAM_FAILED',
+        message: err instanceof Error ? err.message : translateDeviceErrorToGerman('LINK_TELEGRAM_FAILED'),
+      }));
       if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
         return { ok: false, mode: 'tma' };
       }
@@ -3356,8 +3487,10 @@ export class TelePortClientKeyring {
           data.device_has_reg_mac = true;
         }
         data.needs_bootstrap = false;
-      } else if (linkRes?.error) {
-        linkBrFailError = String(linkRes.error).trim();
+      } else if (linkRes) {
+        linkBrFailError = String(linkRes.error || 'LINK_TELEGRAM_FAILED').trim();
+        linkBrFailStatus = Number(linkRes.status || 0);
+        linkBrFailMessage = String(linkRes.message || '').trim() || translateDeviceErrorToGerman(linkBrFailError);
       }
     }
 
@@ -3382,7 +3515,22 @@ export class TelePortClientKeyring {
       if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
         if (this.isBrowserPlaceholderUserHash(this.meta.user_hash) && !this.isBrowserPlaceholderUserHash(data.user_hash)) {
           // Do NOT silently wipe working br_ keys when automatic link-telegram failed (e.g. 409 split-brain / shared card or 403 quota)
-          return { ok: false, mode: 'tma', bootstrap_error_code: linkBrFailError || 'LINK_TELEGRAM_FAILED' };
+          const failCode = linkBrFailError || 'LINK_TELEGRAM_FAILED';
+          const failMsg = linkBrFailMessage || translateDeviceErrorToGerman(failCode);
+          this.lastBootstrapError = { ok: false, errorCode: failCode, httpStatus: linkBrFailStatus, message: failMsg };
+          emitKeyringWindowEvent('tp:account-link-failed', {
+            errorCode: failCode,
+            httpStatus: linkBrFailStatus,
+            message: failMsg,
+            previous_user_hash: this.meta.user_hash,
+          });
+          return {
+            ok: false,
+            mode: 'tma',
+            bootstrap_error_code: failCode,
+            bootstrap_http_status: linkBrFailStatus,
+            bootstrap_message: failMsg,
+          };
         }
         await this.resetKeysForAccountSwitch(data.user_hash);
       } else {
@@ -8045,6 +8193,13 @@ export class TelePortClientKeyring {
         message: 'Kein aktiver Einladungslink gefunden.',
       };
     }
+    if (pending.kind === 'referral') {
+      return this.claimReferralInvite({
+        inviteId: pending.id,
+        secretB64u: pending.secretOrCode,
+        allowTofuReplace: opts?.allowTofuReplace,
+      });
+    }
     if (pending.kind === 'guest_pass') {
       return this.redeemGuestPass(pending.secretOrCode);
     }
@@ -8173,6 +8328,18 @@ export class TelePortClientKeyring {
         highestKeyVersion: imported.highestKeyVersion,
         message: `Film-Schlüssel (v${imported.keyVersion}) lokal gespeichert — Bibliothek wird geladen!`,
       };
+    }
+
+    // 3b. Referral / Bürgschafts-Einladung (`#ref=ref_<hex>.<secretB64u>`)
+    if (classified.kind === 'referral_link') {
+      const dotPos = classified.normalizedValue.indexOf('.');
+      const inviteId = dotPos > 0 ? classified.normalizedValue.slice(0, dotPos) : '';
+      const secretB64u = dotPos > 0 ? classified.normalizedValue.slice(dotPos + 1) : '';
+      return this.claimReferralInvite({
+        inviteId,
+        secretB64u,
+        allowTofuReplace: opts?.allowTofuReplace,
+      });
     }
 
     // 3. `TPKEY1:` bundle / `#tp_invite=TPKEY1:...`
@@ -8332,7 +8499,25 @@ export class TelePortClientKeyring {
       return 'Diese Mehrfach-Clubkarte kann nicht automatisch an ein Telegram-Konto gebunden werden. Bitte bitte den Gastgeber um eine persönliche Einladung oder eine fest gebundene Karte.';
     }
     if (c === 'TELEGRAM_AUTH_REQUIRED') {
-      return 'Für diese Clubkarte ist zuerst eine Anmeldung über Telegram erforderlich. Öffne sie bitte direkt über die Telegram Mini-App.';
+      return 'Für diese Einladung ist zuerst eine Anmeldung über Telegram erforderlich. Öffne sie bitte direkt über die Telegram Mini-App oder melde dich mit Telegram an.';
+    }
+    if (c === 'SPONSOR_REVOKED_OR_FROZEN') {
+      return 'Die Person, die dich eingeladen hat, ist derzeit gesperrt oder ihr Einladerecht ist pausiert.';
+    }
+    if (c === 'CANNOT_CLAIM_OWN_REFERRAL') {
+      return 'Du kannst deine eigene Freundes-Einladung nicht selbst einlösen.';
+    }
+    if (c === 'REFERRAL_EXPIRED') {
+      return 'Diese Freundes-Einladung ist abgelaufen. Bitte frage nach einem neuen Link.';
+    }
+    if (c === 'REFERRAL_REVOKED') {
+      return 'Diese Freundes-Einladung wurde widerrufen oder nach zu vielen Fehlversuchen gesperrt.';
+    }
+    if (c === 'REFERRAL_NOT_AVAILABLE') {
+      return 'Diese Freundes-Einladung wurde bereits eingelöst oder ist nicht mehr verfügbar.';
+    }
+    if (c === 'TARGET_ACCOUNT_ALREADY_INITIALIZED') {
+      return 'Dieses Telegram-Konto ist bereits eingerichtet. Bitte kopple dieses Gerät stattdessen von deinem Hauptgerät aus.';
     }
     if (c === 'INVITE_STRICT_TARGET_MISMATCH') {
       return 'Diese Einladung ist fest für ein anderes Konto reserviert und kann hier nicht eingelöst werden.';
@@ -8361,6 +8546,400 @@ export class TelePortClientKeyring {
       return 'Zu viele Versuche in kurzer Zeit. Bitte warte kurz und probiere es gleich noch einmal.';
     }
     return 'Aktivierung momentan nicht möglich. Bitte prüfe deine Internetverbindung und versuche es erneut.';
+  }
+
+  // --- Zero-Knowledge Referral & Bürgschafts-System ---
+
+  public async listMyReferrals(): Promise<{
+    ok: boolean;
+    error?: string;
+    can_invite?: boolean;
+    block_reason?: string;
+    trust_depth?: number;
+    max_trust_depth?: number;
+    vouch_quota?: number;
+    used_count?: number;
+    remaining_quota?: number;
+    vouch_frozen?: boolean;
+    invited_by_user_hash?: string;
+    invites?: Array<{
+      invite_id: string;
+      key_version: number;
+      label_hint: string;
+      claimed_by_user_hash: string;
+      status: string;
+      expires_at_ms: number;
+      created_at_ms: number;
+    }>;
+  }> {
+    await this.init();
+    const hdrs: Record<string, string> = {};
+    if (this.sessionToken) {
+      hdrs.Authorization = `Bearer ${this.sessionToken}`;
+      hdrs['X-Teleport-Session'] = this.sessionToken;
+    }
+    if (this.deviceKeys?.device_id) {
+      hdrs['X-Device-Id'] = this.deviceKeys.device_id;
+    }
+    const devAuth = this.buildPureBrowserDeviceAuthHeaders('GET', '/api/v1/referrals', '');
+    if (devAuth) Object.assign(hdrs, devAuth);
+    const res = await fetch('/api/v1/referrals', { method: 'GET', headers: hdrs });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || !data.ok) {
+      return { ok: false, error: String(data?.error || `HTTP_${res.status}`) };
+    }
+    return data;
+  }
+
+  public async createReferralInvite(opts?: {
+    labelHint?: string;
+    expiresInDays?: number;
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    invite_id?: string;
+    url?: string;
+    expires_at_ms?: number;
+    remaining_quota?: number;
+    key_version?: number;
+    label_hint?: string;
+  }> {
+    await this.init();
+    const highestKv = Math.max(
+      this.meta.highest_seen_key_version || 0,
+      ...Array.from(this.liveAppKeys.keys())
+    );
+    const appKey = highestKv >= 1 ? this.liveAppKeys.get(highestKv) : undefined;
+    if (!appKey || appKey.byteLength !== 32 || isAllZeroBytes(appKey)) {
+      return { ok: false, error: 'NO_LIVE_APP_KEY' };
+    }
+    const idBytes = randomBytes(8);
+    let inviteId = 'ref_';
+    for (let i = 0; i < idBytes.length; i++) {
+      inviteId += idBytes[i].toString(16).padStart(2, '0');
+    }
+    const secret32 = randomBytes(32);
+    const secretB64u = bytesToBase64Url(secret32);
+    let claimTokenBytes: Uint8Array | null = null;
+    let claimTokenHashBytes: Uint8Array | null = null;
+    let envKey: Uint8Array | null = null;
+    try {
+      claimTokenBytes = await sha256Bytes(utf8ToBytes(`TP_REF_CLAIM_TOKEN_V1:${inviteId}:${secretB64u}`));
+      claimTokenHashBytes = await sha256Bytes(claimTokenBytes);
+      const claimHashB64u = bytesToBase64Url(claimTokenHashBytes);
+      envKey = await hkdfSha256(
+        secret32,
+        new Uint8Array(32),
+        utf8ToBytes(`TP_REF_ENV_V1:${inviteId}`),
+        32
+      );
+      const envelopePayload = {
+        schema: 1,
+        key_version: highestKv,
+        app_key_b64u: bytesToBase64Url(appKey),
+        admin_ed25519_pubkey: String(this.meta.pinned_admin_ed25519_pubkey || ''),
+      };
+      const envelopeB64u = await encryptGcmJson(
+        envKey,
+        envelopePayload,
+        `TP_REF_AAD_V1:${inviteId}`
+      );
+      const bodyStr = JSON.stringify({
+        invite_id: inviteId,
+        claim_token_hash_b64u: claimHashB64u,
+        envelope_b64u: envelopeB64u,
+        key_version: highestKv,
+        label_hint: String(opts?.labelHint || '').trim().slice(0, 40),
+        expires_in_days: Math.min(14, Math.max(1, Math.floor(Number(opts?.expiresInDays || 7)))),
+      });
+      const hdrs: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (this.sessionToken) {
+        hdrs.Authorization = `Bearer ${this.sessionToken}`;
+        hdrs['X-Teleport-Session'] = this.sessionToken;
+      }
+      if (this.deviceKeys?.device_id) {
+        hdrs['X-Device-Id'] = this.deviceKeys.device_id;
+      }
+      const devAuth = this.buildPureBrowserDeviceAuthHeaders(
+        'POST',
+        '/api/v1/referrals/create',
+        bodyStr
+      );
+      if (devAuth) Object.assign(hdrs, devAuth);
+      const res = await fetch('/api/v1/referrals/create', {
+        method: 'POST',
+        headers: hdrs,
+        body: bodyStr,
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || !data.ok) {
+        return { ok: false, error: String(data?.error || `HTTP_${res.status}`) };
+      }
+      const origin =
+        typeof window !== 'undefined' && window.location?.origin
+          ? window.location.origin.replace(/\/+$/, '')
+          : '';
+      return {
+        ok: true,
+        invite_id: String(data.invite_id || inviteId),
+        url: `${origin}/#ref=${inviteId}.${secretB64u}`,
+        expires_at_ms: Number(data.expires_at_ms || 0),
+        remaining_quota: Number(data.remaining_quota ?? 0),
+        key_version: highestKv,
+        label_hint: String(data.label_hint || ''),
+      };
+    } finally {
+      idBytes.fill(0);
+      secret32.fill(0);
+      claimTokenBytes?.fill(0);
+      claimTokenHashBytes?.fill(0);
+      envKey?.fill(0);
+    }
+  }
+
+  public async revokeReferralInvite(inviteId: string): Promise<{ ok: boolean; error?: string }> {
+    await this.init();
+    const cleanId = String(inviteId || '').trim();
+    if (!/^ref_[0-9a-f]{12,24}$/.test(cleanId)) {
+      return { ok: false, error: 'INVALID_INVITE_ID' };
+    }
+    const bodyStr = JSON.stringify({ invite_id: cleanId });
+    const hdrs: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.sessionToken) {
+      hdrs.Authorization = `Bearer ${this.sessionToken}`;
+      hdrs['X-Teleport-Session'] = this.sessionToken;
+    }
+    if (this.deviceKeys?.device_id) {
+      hdrs['X-Device-Id'] = this.deviceKeys.device_id;
+    }
+    const devAuth = this.buildPureBrowserDeviceAuthHeaders(
+      'POST',
+      '/api/v1/referrals/revoke',
+      bodyStr
+    );
+    if (devAuth) Object.assign(hdrs, devAuth);
+    const res = await fetch('/api/v1/referrals/revoke', {
+      method: 'POST',
+      headers: hdrs,
+      body: bodyStr,
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || !data.ok) {
+      return { ok: false, error: String(data?.error || `HTTP_${res.status}`) };
+    }
+    return { ok: true };
+  }
+
+  public async claimReferralInvite(params: {
+    inviteId: string;
+    secretB64u: string;
+    allowTofuReplace?: boolean;
+  }): Promise<K3VipUnlockResult> {
+    await this.init();
+    const inviteId = String(params.inviteId || '').trim();
+    const secretB64u = String(params.secretB64u || '').trim();
+    if (!/^ref_[0-9a-f]{12,24}$/.test(inviteId) || !/^[A-Za-z0-9_-]{43}$/.test(secretB64u)) {
+      return {
+        ok: false,
+        source: 'referral',
+        errorCode: 'INVALID_REFERRAL_PARAMS',
+        message: 'Dieser Einladungslink ist unvollständig oder ungültig.',
+      };
+    }
+    const secret32 = base64UrlToBytes(secretB64u);
+    if (secret32.byteLength !== 32 || isAllZeroBytes(secret32)) {
+      secret32.fill(0);
+      return {
+        ok: false,
+        source: 'referral',
+        errorCode: 'INVALID_REFERRAL_PARAMS',
+        message: 'Dieser Einladungslink ist ungültig.',
+      };
+    }
+    let claimTokenBytes: Uint8Array | null = null;
+    let envKey: Uint8Array | null = null;
+    let appKeyBytes: Uint8Array | null = null;
+    try {
+      const dev = await this.ensureDeviceKeypair();
+      claimTokenBytes = await sha256Bytes(
+        utf8ToBytes(`TP_REF_CLAIM_TOKEN_V1:${inviteId}:${secretB64u}`)
+      );
+      const claimTokenB64u = bytesToBase64Url(claimTokenBytes);
+      const headers = await this.buildOptionalAccountBindingHeaders(dev.device_id);
+      const res = await fetch('/api/v1/referrals/claim', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          invite_id: inviteId,
+          claim_token_b64u: claimTokenB64u,
+          device_id: dev.device_id,
+          device_pubkey_b64u: dev.ed25519_pub_b64u,
+          enc_pub_key: dev.x25519_pub_b64u,
+          enc_key_sig_b64u: dev.enc_key_sig_b64u,
+          platform: dev.platform,
+          device_name: dev.device_name,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+        attempts_remaining?: number;
+        user_hash?: string;
+        key_version?: number;
+        envelope_b64u?: string;
+        session_token?: string;
+      } | null;
+      if (!res.ok || !data || !data.ok || !data.envelope_b64u) {
+        const code = String(data?.error || `HTTP_${res.status}`);
+        return {
+          ok: false,
+          source: 'referral',
+          errorCode: code,
+          message: this.translateK3OnboardingError(code, data?.attempts_remaining),
+        };
+      }
+
+      envKey = await hkdfSha256(
+        secret32,
+        new Uint8Array(32),
+        utf8ToBytes(`TP_REF_ENV_V1:${inviteId}`),
+        32
+      );
+      const payload = await decryptGcmJson<{
+        schema?: number;
+        key_version?: number;
+        app_key_b64u?: string;
+        admin_ed25519_pubkey?: string;
+      }>(envKey, data.envelope_b64u, `TP_REF_AAD_V1:${inviteId}`);
+
+      const kv = Number(payload?.key_version || data.key_version || 1);
+      const appKeyB64u = String(payload?.app_key_b64u || '').trim();
+      if (!payload || payload.schema !== 1 || !Number.isSafeInteger(kv) || kv < 1 || !appKeyB64u) {
+        throw new Error('Einladungspaket konnte nicht geprüft werden.');
+      }
+      appKeyBytes = base64UrlToBytes(appKeyB64u);
+      if (appKeyBytes.byteLength !== 32 || isAllZeroBytes(appKeyBytes)) {
+        throw new Error('Ungültige Schlüssellänge in der Einladung.');
+      }
+
+      const incomingAdminPub = payload.admin_ed25519_pubkey
+        ? this.normalizeEd25519PubKeyB64u(payload.admin_ed25519_pubkey)
+        : '';
+      if (incomingAdminPub) {
+        const currentPinned = this.meta.pinned_admin_ed25519_pubkey
+          ? this.normalizeEd25519PubKeyB64u(this.meta.pinned_admin_ed25519_pubkey)
+          : '';
+        if (currentPinned && currentPinned !== incomingAdminPub) {
+          if (params.allowTofuReplace) {
+            this.meta.pinned_admin_ed25519_pubkey = incomingAdminPub;
+            this.lastTofuMismatch = null;
+          } else {
+            const [pinnedSas3, incomingSas3] = await Promise.all([
+              deriveVisualSas3(base64UrlToBytes(currentPinned)),
+              deriveVisualSas3(base64UrlToBytes(incomingAdminPub)),
+            ]);
+            const pinnedFp = formatAdminPubKeyShortFingerprint(currentPinned);
+            const incomingFp = formatAdminPubKeyShortFingerprint(incomingAdminPub);
+            throw new TofuViolationError(
+              'Der Sicherheits-Schlüssel dieses Servers hat sich geändert. Bitte vergleiche die 3 Symbole und bestätige die Erneuerung.',
+              'TOFU_ADMIN_KEY_MISMATCH',
+              {
+                reason: 'TOFU_ADMIN_KEY_MISMATCH',
+                pinnedFingerprint: pinnedFp,
+                incomingFingerprint: incomingFp,
+                pinnedAdminPubKeyB64u: currentPinned,
+                incomingAdminPubKeyB64u: incomingAdminPub,
+                pinnedSas3,
+                incomingSas3,
+                source: 'invite',
+              }
+            );
+          }
+        } else if (!currentPinned) {
+          this.meta.pinned_admin_ed25519_pubkey = incomingAdminPub;
+          this.lastTofuMismatch = null;
+        }
+      }
+
+      const targetUh = String(data.user_hash || '').trim();
+      const prevSuppress = this.suppressLiveAppKeyEmit;
+      this.suppressLiveAppKeyEmit = true;
+      let committed = false;
+      try {
+        if (targetUh && this.meta.user_hash && this.meta.user_hash !== targetUh) {
+          await this.resetKeysForAccountSwitch(targetUh);
+        } else if (targetUh) {
+          this.meta.user_hash = targetUh;
+        }
+        this.meta.role = 'member';
+        this.meta.is_vip = true;
+        this.meta.device_tier = 'leaf';
+        if (this.userPsk) {
+          this.userPsk.fill(0);
+          this.userPsk = null;
+        }
+        if (this.devicePsk) {
+          this.devicePsk.fill(0);
+          this.devicePsk = null;
+        }
+        await Promise.all([
+          secureStorageRemove(KEYRING_SECURE_KEYS.USER_PSK),
+          secureStorageRemove(KEYRING_SECURE_KEYS.DEVICE_PSK),
+        ]).catch(() => {});
+        const prevKey = this.liveAppKeys.get(kv);
+        if (prevKey && prevKey !== appKeyBytes) prevKey.fill(0);
+        this.liveAppKeys.set(kv, appKeyBytes);
+        if (kv > this.meta.highest_seen_key_version) {
+          this.meta.highest_seen_key_version = kv;
+        }
+        this.liveAppKeyMutationEpoch++;
+        if (data.session_token) {
+          this.setSessionToken(String(data.session_token));
+        }
+        this.deviceRegisteredOnServer = true;
+        this.deviceRevoked = false;
+        this.listDevicesCache = null;
+        this.clearExplicitLogoutState();
+        this.clearPendingInviteBootstrap();
+        this.clearPendingInviteToken();
+        await this.persistToHardwareStorage();
+        committed = true;
+      } finally {
+        this.suppressLiveAppKeyEmit = prevSuppress;
+        if (!committed && appKeyBytes) {
+          appKeyBytes.fill(0);
+        }
+      }
+      const readbackOk = await this.verifyKeyringPersistedReadback(kv);
+      this.broadcastKeyringSyncMessage('keyring_updated');
+      this.emitLiveAppKeyAvailable('referral');
+      emitKeyringWindowEvent('tp:v1-vip-unlocked', {
+        source: 'referral',
+        user_hash: this.meta.user_hash,
+        is_vip: true,
+        device_tier: 'leaf',
+        r2_snapshot_public_url: this.getR2SnapshotPublicUrl(),
+        highestKeyVersion: this.meta.highest_seen_key_version,
+        readbackOk,
+        timestamp: Date.now(),
+      });
+      this.clearPendingMagicLink();
+      return {
+        ok: true,
+        source: 'referral',
+        user_hash: this.meta.user_hash,
+        device_id: dev.device_id,
+        is_vip: true,
+        device_tier: 'leaf',
+        hasLiveAppKey: true,
+        highestKeyVersion: this.meta.highest_seen_key_version,
+        message: 'Willkommen! Dein eigener Zugang wurde über die Freundes-Einladung aktiviert.',
+      };
+    } finally {
+      secret32.fill(0);
+      claimTokenBytes?.fill(0);
+      envKey?.fill(0);
+    }
   }
 
   // --- Weg B: Live Pairing (6 Ziffern + 3 Symbole + sanftes Auto-Polling) ---

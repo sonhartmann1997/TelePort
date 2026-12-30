@@ -1336,6 +1336,55 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
     );
   }
 
+  // POST /api/v1/admin/referrals/policy — Admin sets vouch_quota (0..10) and/or vouch_frozen (0|1) for a user
+  if (method === "POST" && pathname === "/api/v1/admin/referrals/policy") {
+    if (typeof tpV14EnsureAdditiveSchema === "function") {
+      await tpV14EnsureAdditiveSchema(rawDb);
+    }
+    const targetUh = String(body?.user_hash || "").trim();
+    if (!targetUh || !tpV1IsValidSafeId(targetUh)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_USER_HASH" }, 400);
+    }
+    const hasQuota = body?.vouch_quota !== undefined && body?.vouch_quota !== null;
+    const hasFrozen = body?.vouch_frozen !== undefined && body?.vouch_frozen !== null;
+    if (!hasQuota && !hasFrozen) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "EMPTY_POLICY_UPDATE" }, 400);
+    }
+    let nextQuota = null;
+    if (hasQuota) {
+      const q = Math.floor(Number(body.vouch_quota));
+      if (!Number.isFinite(q) || q < 0 || q > 10) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_VOUCH_QUOTA" }, 400);
+      }
+      nextQuota = q;
+    }
+    const nextFrozen = hasFrozen ? (body.vouch_frozen === true || Number(body.vouch_frozen) === 1 ? 1 : 0) : null;
+    const now = Date.now();
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const res = await rawDb
+      .prepare(
+        "UPDATE allowed_users SET vouch_quota = COALESCE(?2, vouch_quota), vouch_frozen = COALESCE(?3, vouch_frozen), updated_at = ?4 WHERE user_hash = ?1"
+      )
+      .bind(targetUh, nextQuota, nextFrozen, now)
+      .run();
+    if (Number(res?.meta?.changes ?? 0) === 0) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "USER_NOT_FOUND" }, 404);
+    }
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const updated = await rawDb
+      .prepare("SELECT user_hash, vouch_quota, vouch_frozen, trust_depth, invited_by_user_hash FROM allowed_users WHERE user_hash = ?1 LIMIT 1")
+      .bind(targetUh)
+      .first();
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      user_hash: targetUh,
+      vouch_quota: Number(updated?.vouch_quota ?? 0),
+      vouch_frozen: Number(updated?.vouch_frozen || 0) === 1,
+      trust_depth: Number(updated?.trust_depth || 0),
+      invited_by_user_hash: String(updated?.invited_by_user_hash || ""),
+    });
+  }
+
   return null;
 }
 
@@ -3289,6 +3338,362 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       200,
       { "Cache-Control": "private, no-store" }
     );
+  }
+
+  // 7. Zero-Knowledge Referral & Bürgschafts-System (sponsor vouches for invited friend)
+  const TP_REF_MAX_TRUST_DEPTH = 2;
+  const TP_REF_DEFAULT_TTL_DAYS = 7;
+
+  if (method === "GET" && pathname === "/api/v1/referrals") {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    if (typeof tpV14EnsureAdditiveSchema === "function") await tpV14EnsureAdditiveSchema(rawDb);
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, null);
+    if (!caller) return tpV1AuthRejectedResponse(request, url, env);
+    if (caller.is_guest || caller.shadow_quarantine) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "FORBIDDEN" }, 403);
+    }
+    const now = Date.now();
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const uRow = await rawDb
+      .prepare("SELECT role, status, COALESCE(invited_by_user_hash, '') AS invited_by_user_hash, COALESCE(trust_depth, 0) AS trust_depth, COALESCE(vouch_quota, 2) AS vouch_quota, COALESCE(vouch_frozen, 0) AS vouch_frozen FROM allowed_users WHERE user_hash = ?1 LIMIT 1")
+      .bind(caller.user_hash)
+      .first();
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const invRes = await rawDb
+      .prepare("SELECT invite_id, key_version, label_hint, claimed_by_user_hash, status, expires_at_ms, created_at_ms FROM referral_invites WHERE sponsor_user_hash = ?1 ORDER BY created_at_ms DESC LIMIT 50")
+      .bind(caller.user_hash)
+      .all();
+    const invites = (invRes?.results || []).map((r) => ({
+      invite_id: String(r.invite_id || ""),
+      key_version: Number(r.key_version || 1),
+      label_hint: String(r.label_hint || ""),
+      claimed_by_user_hash: String(r.claimed_by_user_hash || ""),
+      status: String(r.status || "") === "pending" && Number(r.expires_at_ms || 0) <= now ? "expired" : String(r.status || "pending"),
+      expires_at_ms: Number(r.expires_at_ms || 0),
+      created_at_ms: Number(r.created_at_ms || 0),
+    }));
+    const isAdmin = String(uRow?.role || caller.role || "") === "admin";
+    const invitedByUh = String(uRow?.invited_by_user_hash || "");
+    const rawDepth = Number(uRow?.trust_depth || 0);
+    const trustDepth = isAdmin ? 0 : (invitedByUh === "" ? Math.max(1, rawDepth) : Math.max(2, rawDepth));
+    const vouchQuota = isAdmin ? 99 : Math.max(0, Number(uRow?.vouch_quota ?? (trustDepth <= 1 ? 2 : 0)));
+    const vouchFrozen = Number(uRow?.vouch_frozen || 0) === 1;
+    let devRow = null;
+    if (caller.device_id) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      devRow = await rawDb
+        .prepare("SELECT device_tier, platform FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL LIMIT 1")
+        .bind(caller.user_hash, caller.device_id)
+        .first();
+    }
+    const isTrustedDev =
+      Boolean(devRow) &&
+      String(devRow.device_tier || "leaf").toLowerCase() === "trusted" &&
+      String(devRow.platform || "") !== "android_tv";
+    const usedCount = invites.filter((i) => i.status === "pending" || i.status === "completed").length;
+    const remainingQuota = Math.max(0, vouchQuota - usedCount);
+    let blockReason = "";
+    if (String(uRow?.status || "") !== "active") blockReason = "ACCOUNT_NOT_ACTIVE";
+    else if (vouchFrozen) blockReason = "VOUCH_FROZEN";
+    else if (!isAdmin && trustDepth >= TP_REF_MAX_TRUST_DEPTH && vouchQuota <= 0) blockReason = "MAX_TRUST_DEPTH_REACHED";
+    else if (!isTrustedDev) blockReason = "TRUSTED_DEVICE_REQUIRED";
+    else if (!isAdmin && remainingQuota <= 0) blockReason = "VOUCH_QUOTA_EXHAUSTED";
+
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      can_invite: !blockReason,
+      block_reason: blockReason,
+      trust_depth: trustDepth,
+      max_trust_depth: TP_REF_MAX_TRUST_DEPTH,
+      vouch_quota: vouchQuota,
+      used_count: usedCount,
+      remaining_quota: remainingQuota,
+      vouch_frozen: vouchFrozen,
+      invited_by_user_hash: invitedByUh,
+      invites,
+    }, 200, { "Cache-Control": "private, no-store" });
+  }
+
+  if (method === "POST" && pathname === "/api/v1/referrals/create") {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    const rl = tpV1CheckIpRateLimit(request, "k2_referral_create", 10, 60000);
+    if (!rl.ok) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "RATE_LIMITED", retry_after_ms: rl.retryAfterSec * 1000 }, 429, { "Retry-After": String(rl.retryAfterSec) });
+    }
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: parsedBody.error }, parsedBody.status);
+    }
+    const body = parsedBody.body;
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    if (typeof tpV14EnsureAdditiveSchema === "function") await tpV14EnsureAdditiveSchema(rawDb);
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
+    if (!caller) return tpV1AuthRejectedResponse(request, url, env);
+    if (caller.is_guest || caller.shadow_quarantine) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "FORBIDDEN" }, 403);
+    }
+    let devRow = null;
+    if (caller.device_id) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      devRow = await rawDb
+        .prepare("SELECT device_tier, platform FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL LIMIT 1")
+        .bind(caller.user_hash, caller.device_id)
+        .first();
+    }
+    const isTrustedDev =
+      Boolean(devRow) &&
+      String(devRow.device_tier || "leaf").toLowerCase() === "trusted" &&
+      String(devRow.platform || "") !== "android_tv";
+    if (!isTrustedDev) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "TRUSTED_DEVICE_REQUIRED" }, 403);
+    }
+    const inviteId = String(body?.invite_id || "").trim();
+    const claimHash = String(body?.claim_token_hash_b64u || "").trim();
+    const envelopeB64u = String(body?.envelope_b64u || "").trim();
+    const rawKv = Number(body?.key_version || 1);
+    const keyVersion = Number.isSafeInteger(rawKv) && rawKv >= 1 && rawKv <= 10000 ? rawKv : 1;
+    const labelHint = String(body?.label_hint || "").replace(/[\r\n\t<>]/g, " ").trim().slice(0, 40);
+    const ttlDays = Math.min(14, Math.max(1, Math.floor(Number(body?.expires_in_days || TP_REF_DEFAULT_TTL_DAYS))));
+    if (!/^ref_[0-9a-f]{12,24}$/.test(inviteId)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_INVITE_ID" }, 400);
+    }
+    if (!TP_K2_SHA256_B64U_RE.test(claimHash)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_CLAIM_HASH" }, 400);
+    }
+    if (!envelopeB64u || envelopeB64u.length < 40 || envelopeB64u.length > 4096 || !/^[A-Za-z0-9_-]+$/.test(envelopeB64u)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_REFERRAL_ENVELOPE" }, 400);
+    }
+    const now = Date.now();
+    const expiresAtMs = now + ttlDays * 86400 * 1000;
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const uRow = await rawDb
+      .prepare("SELECT role, status, COALESCE(invited_by_user_hash, '') AS invited_by_user_hash, COALESCE(trust_depth, 0) AS trust_depth, COALESCE(vouch_quota, 2) AS vouch_quota, COALESCE(vouch_frozen, 0) AS vouch_frozen, (SELECT COUNT(1) FROM referral_invites ri WHERE ri.sponsor_user_hash = allowed_users.user_hash AND (ri.status = 'completed' OR (ri.status = 'pending' AND ri.expires_at_ms > ?2))) AS active_used FROM allowed_users WHERE user_hash = ?1 LIMIT 1")
+      .bind(caller.user_hash, now)
+      .first();
+    if (!uRow || String(uRow.status || "") !== "active") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "USER_REVOKED" }, 403);
+    }
+    if (Number(uRow.vouch_frozen || 0) === 1) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "VOUCH_FROZEN" }, 403);
+    }
+    const isAdmin = String(uRow.role || "") === "admin";
+    const invitedByUh = String(uRow.invited_by_user_hash || "");
+    const rawDepth = Number(uRow.trust_depth || 0);
+    const trustDepth = isAdmin ? 0 : (invitedByUh === "" ? Math.max(1, rawDepth) : Math.max(2, rawDepth));
+    const vouchQuota = isAdmin ? 99 : Math.max(0, Number(uRow.vouch_quota ?? (trustDepth <= 1 ? 2 : 0)));
+    const activeUsed = Number(uRow.active_used || 0);
+    if (!isAdmin && trustDepth >= TP_REF_MAX_TRUST_DEPTH && vouchQuota <= 0) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "MAX_TRUST_DEPTH_REACHED" }, 403);
+    }
+    if (!isAdmin && activeUsed >= vouchQuota) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "VOUCH_QUOTA_EXHAUSTED", vouch_quota: vouchQuota, used_count: activeUsed }, 403);
+    }
+    // Atomic insert guarded by active status, unfrozen sponsor & quota
+    const insRes = await tpV1RunD1BatchWithRetry(rawDb, [
+      rawDb
+        .prepare(
+          "INSERT INTO referral_invites (invite_id, sponsor_user_hash, claim_token_hash_b64u, envelope_b64u, key_version, label_hint, claimed_by_user_hash, status, failed_attempts, expires_at_ms, created_at_ms) SELECT ?1, ?2, ?3, ?4, ?5, ?6, '', 'pending', 0, ?7, ?8 WHERE EXISTS (SELECT 1 FROM allowed_users u WHERE u.user_hash = ?2 AND u.status = 'active' AND COALESCE(u.vouch_frozen, 0) = 0 AND (u.role = 'admin' OR (SELECT COUNT(1) FROM referral_invites ri WHERE ri.sponsor_user_hash = ?2 AND (ri.status = 'completed' OR (ri.status = 'pending' AND ri.expires_at_ms > ?8))) < COALESCE(u.vouch_quota, 2)))"
+        )
+        .bind(inviteId, caller.user_hash, claimHash, envelopeB64u, keyVersion, labelHint, expiresAtMs, now),
+    ]);
+    if (Number(insRes?.[0]?.meta?.changes ?? 0) === 0) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "VOUCH_QUOTA_EXHAUSTED" }, 409);
+    }
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      invite_id: inviteId,
+      key_version: keyVersion,
+      label_hint: labelHint,
+      expires_at_ms: expiresAtMs,
+      remaining_quota: Math.max(0, vouchQuota - (activeUsed + 1)),
+    }, 200, { "Cache-Control": "private, no-store" });
+  }
+
+  if (method === "POST" && pathname === "/api/v1/referrals/revoke") {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: parsedBody.error }, parsedBody.status);
+    }
+    const body = parsedBody.body;
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    if (typeof tpV14EnsureAdditiveSchema === "function") await tpV14EnsureAdditiveSchema(rawDb);
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
+    if (!caller) return tpV1AuthRejectedResponse(request, url, env);
+    const inviteId = String(body?.invite_id || "").trim();
+    if (!/^ref_[0-9a-f]{12,24}$/.test(inviteId)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_INVITE_ID" }, 400);
+    }
+    const upd = await tpV1RunD1BatchWithRetry(rawDb, [
+      rawDb
+        .prepare("UPDATE referral_invites SET status = 'revoked', envelope_b64u = '' WHERE invite_id = ?1 AND sponsor_user_hash = ?2 AND status = 'pending'")
+        .bind(inviteId, caller.user_hash),
+    ]);
+    if (Number(upd?.[0]?.meta?.changes ?? 0) === 0) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "REFERRAL_NOT_FOUND_OR_USED" }, 404);
+    }
+    return tpV1JsonResponse(request, url, env, { ok: true, invite_id: inviteId, status: "revoked" });
+  }
+
+  if (method === "POST" && pathname === "/api/v1/referrals/claim") {
+    const rl = tpV1CheckIpRateLimit(request, "k2_referral_claim", 20, 60000);
+    if (!rl.ok) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "RATE_LIMITED", retry_after_ms: rl.retryAfterSec * 1000 }, 429, { "Retry-After": String(rl.retryAfterSec) });
+    }
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: parsedBody.error }, parsedBody.status);
+    }
+    const body = parsedBody.body;
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    if (typeof tpV14EnsureAdditiveSchema === "function") await tpV14EnsureAdditiveSchema(rawDb);
+    const tgUser = await tpK2ResolveOptionalAuthenticatedUser(request, env, rawDb, body);
+    if (!tgUser || !tgUser.user_hash || tpK2IsBrowserDerivedUserHash(tgUser.user_hash)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "TELEGRAM_AUTH_REQUIRED" }, 401, { "Cache-Control": "private, no-store" });
+    }
+    const inviteId = String(body?.invite_id || "").trim();
+    const claimTokenB64u = String(body?.claim_token_b64u || "").trim();
+    const deviceId = String(body?.device_id || "").trim();
+    const platformRaw = String(body?.platform || "web").trim().toLowerCase();
+    const platform = ["web", "android_tv", "android_mobile"].includes(platformRaw) ? platformRaw : "web";
+    const deviceName = String(body?.device_name || "").replace(/[\r\n\t<>]/g, " ").trim().slice(0, 64);
+    const devPub = String(body?.device_pubkey_b64u || "").trim();
+    const encPub = String(body?.enc_pub_key || "").trim();
+    const encSig = String(body?.enc_key_sig_b64u || "").trim();
+    if (!/^ref_[0-9a-f]{12,24}$/.test(inviteId) || !claimTokenB64u) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_REFERRAL_PARAMS" }, 400);
+    }
+    if (!tpV1IsValidSafeId(deviceId) || !tpV14IsValidRawEd25519PubKeyB64u(devPub) || !tpV14IsValidRawX25519PubKeyB64u(encPub)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_DEVICE_KEYS" }, 400);
+    }
+    const verifyRefEd25519 =
+      typeof tpV14VerifyEd25519StrictB64u === "function"
+        ? tpV14VerifyEd25519StrictB64u
+        : tpV1VerifyEd25519B64u;
+    const bindOk = await verifyRefEd25519(devPub, `TP_ENC_BIND:${deviceId}:${encPub}`, encSig);
+    if (!bindOk) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_ENC_KEY_BIND_SIG" }, 400);
+    }
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const row = await rawDb
+      .prepare("SELECT ri.invite_id, ri.sponsor_user_hash, ri.claim_token_hash_b64u, ri.envelope_b64u, ri.key_version, ri.status, ri.failed_attempts, ri.expires_at_ms, u.role AS sponsor_role, u.status AS sponsor_status, COALESCE(u.vouch_frozen, 0) AS sponsor_frozen, COALESCE(u.trust_depth, 0) AS sponsor_depth FROM referral_invites ri JOIN allowed_users u ON u.user_hash = ri.sponsor_user_hash WHERE ri.invite_id = ?1 LIMIT 1")
+      .bind(inviteId)
+      .first();
+    if (!row || String(row.status || "") !== "pending") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "REFERRAL_NOT_AVAILABLE" }, 404);
+    }
+    const now = Date.now();
+    if (Number(row.expires_at_ms || 0) <= now) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "REFERRAL_EXPIRED" }, 410);
+    }
+    if (Number(row.failed_attempts || 0) >= TP_K2_MAX_FAILED_ATTEMPTS) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "REFERRAL_REVOKED" }, 403);
+    }
+    const computedHash = await tpK2Sha256B64uOfRawB64u(claimTokenB64u);
+    if (!computedHash || !tpV1TimingSafeEqualStr(computedHash, String(row.claim_token_hash_b64u || ""))) {
+      const nextFails = Number(row.failed_attempts || 0) + 1;
+      const shouldBurn = nextFails >= TP_K2_MAX_FAILED_ATTEMPTS;
+      await tpV1RunD1BatchWithRetry(rawDb, [
+        rawDb
+          .prepare("UPDATE referral_invites SET failed_attempts = failed_attempts + 1, status = CASE WHEN failed_attempts + 1 >= ?2 THEN 'burned' ELSE status END, envelope_b64u = CASE WHEN failed_attempts + 1 >= ?2 THEN '' ELSE envelope_b64u END WHERE invite_id = ?1 AND status = 'pending'")
+          .bind(inviteId, TP_K2_MAX_FAILED_ATTEMPTS),
+      ]);
+      return tpV1JsonResponse(request, url, env, { ok: false, error: shouldBurn ? "REFERRAL_REVOKED" : "INVALID_CLAIM_TOKEN", attempts_remaining: Math.max(0, TP_K2_MAX_FAILED_ATTEMPTS - nextFails) }, 403);
+    }
+    const sponsorUh = String(row.sponsor_user_hash || "");
+    if (sponsorUh === tgUser.user_hash) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "CANNOT_CLAIM_OWN_REFERRAL" }, 409);
+    }
+    if (String(row.sponsor_status || "") !== "active" || Number(row.sponsor_frozen || 0) === 1) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "SPONSOR_REVOKED_OR_FROZEN" }, 403);
+    }
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const existingDiag = await rawDb
+      .prepare("SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) AS active_cnt, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) AS same_rev, (SELECT status FROM allowed_users WHERE user_hash = ?1 LIMIT 1) AS u_status, (SELECT COUNT(1) FROM device_revocations WHERE device_id = ?2) AS g_rev, (SELECT COUNT(1) FROM user_devices WHERE device_id = ?2 AND user_hash != ?1) AS other_dev")
+      .bind(tgUser.user_hash, deviceId)
+      .first();
+    if (Number(existingDiag?.g_rev || 0) > 0 || Number(existingDiag?.same_rev || 0) > 0) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_REVOKED" }, 403);
+    }
+    if (Number(existingDiag?.other_dev || 0) > 0) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_ID_CONFLICT" }, 409);
+    }
+    const existingStatus = String(existingDiag?.u_status || "").toLowerCase();
+    if (existingStatus === "revoked" || existingStatus === "shadow_quarantine") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "USER_REVOKED" }, 403);
+    }
+    if (Number(existingDiag?.active_cnt || 0) > 0) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "TARGET_ACCOUNT_ALREADY_INITIALIZED" }, 409);
+    }
+
+    const effectiveSponsorDepth =
+      String(row.sponsor_role || "") === "admin"
+        ? 0
+        : Math.max(1, Number(row.sponsor_depth || 0));
+    const nextDepth = effectiveSponsorDepth + 1;
+    const nextQuota = nextDepth <= 1 ? 2 : 0;
+    const keyVersion = Math.max(1, Number(row.key_version || 1));
+    const tx = await tpV1RunD1BatchWithRetry(rawDb, [
+      rawDb
+        .prepare("UPDATE referral_invites SET status = 'completed', claimed_by_user_hash = ?2, envelope_b64u = '' WHERE invite_id = ?1 AND status = 'pending' AND expires_at_ms > ?3 AND EXISTS (SELECT 1 FROM allowed_users u WHERE u.user_hash = ?4 AND u.status = 'active' AND COALESCE(u.vouch_frozen, 0) = 0)")
+        .bind(inviteId, tgUser.user_hash, now, sponsorUh),
+      rawDb
+        .prepare("INSERT INTO allowed_users (user_hash, role, status, is_vip, invited_by_user_hash, trust_depth, vouch_quota, vouch_frozen, created_at, updated_at) SELECT ?1, 'member', 'active', 1, ?2, ?3, ?4, 0, ?5, ?5 WHERE EXISTS (SELECT 1 FROM referral_invites WHERE invite_id = ?6 AND status = 'completed' AND claimed_by_user_hash = ?1) ON CONFLICT(user_hash) DO UPDATE SET status = 'active', is_vip = 1, invited_by_user_hash = CASE WHEN allowed_users.invited_by_user_hash = '' THEN excluded.invited_by_user_hash ELSE allowed_users.invited_by_user_hash END, trust_depth = CASE WHEN allowed_users.invited_by_user_hash = '' THEN excluded.trust_depth ELSE allowed_users.trust_depth END, updated_at = excluded.updated_at WHERE allowed_users.status = 'active'")
+        .bind(tgUser.user_hash, sponsorUh, nextDepth, nextQuota, now, inviteId),
+      rawDb
+        .prepare("INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, device_tier, onboarded_key_version, revoked_by_admin, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, '', 'leaf', ?8, 0, NULL, ?9, ?9 WHERE EXISTS (SELECT 1 FROM referral_invites WHERE invite_id = ?10 AND status = 'completed' AND claimed_by_user_hash = ?1)")
+        .bind(tgUser.user_hash, deviceId, platform, deviceName, devPub, encPub, encSig, keyVersion, now, inviteId),
+    ]);
+    if (Number(tx?.[0]?.meta?.changes ?? 0) === 0) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "REFERRAL_NOT_AVAILABLE" }, 409);
+    }
+    if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
+      tpV1InvalidateCatalogKeyVipCache(rawDb, tgUser.user_hash);
+    }
+    const sessionExpiresAt = now + TP_V1_SESSION_TTL_MS;
+    const sessionToken = await tpV1SignToken(env, "tp1s", {
+      uh: tgUser.user_hash,
+      role: "member",
+      vip: 1,
+      did: deviceId,
+      tier: "leaf",
+      exp: sessionExpiresAt,
+    });
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      invite_id: inviteId,
+      user_hash: tgUser.user_hash,
+      device_id: deviceId,
+      role: "member",
+      is_vip: true,
+      device_tier: "leaf",
+      invited_by_user_hash: sponsorUh,
+      trust_depth: nextDepth,
+      vouch_quota: nextQuota,
+      key_version: keyVersion,
+      envelope_b64u: String(row.envelope_b64u || ""),
+      session_token: sessionToken,
+      expires_at: sessionExpiresAt,
+    }, 200, { "Cache-Control": "private, no-store" });
   }
 
   return null;

@@ -106,6 +106,10 @@
 
       function renderTeleportKeyReceivedBannerHtmlClient() {
         if (!isKeyReceivedBannerActiveClient()) return "";
+        const localCnt = (window.TelePortCatalog && typeof window.TelePortCatalog.getCatalogCount === "function")
+          ? Number(window.TelePortCatalog.getCatalogCount() || 0)
+          : 0;
+        if (localCnt > 0) return "";
         return '<div class="tp-key-received-banner" id="tpKeyReceivedBanner" role="status" aria-live="polite">' +
           '<span class="ui-inline">' + uiIcoClient("check", "ui-ico-sm") + '<span>VIP-Zugang aktiv — dein Katalog wird geladen…</span></span>' +
         '</div>';
@@ -336,6 +340,403 @@
         '</div>';
       }
 
+      window._tpAccountLinkErrorState = window._tpAccountLinkErrorState || null;
+      window._tpPreLinkBrAuthUser = window._tpPreLinkBrAuthUser || null;
+
+      function describeTelePortAccountLinkErrorClient(errorCode, rawMessage, httpStatus) {
+        const code = String(errorCode || "").trim().toUpperCase();
+        const st = Number(httpStatus || 0);
+        const fallbackMsg = String(rawMessage || "").trim();
+        const map = {
+          TARGET_ACCOUNT_ALREADY_INITIALIZED: {
+            title: "Telegram-Konto bereits auf einem anderen Gerät aktiv",
+            detail: "Dein lokales Browser-Konto konnte nicht automatisch mit diesem Telegram-Konto zusammengeführt werden, weil dein Telegram-Konto bereits eigene Schlüssel auf einem anderen Gerät besitzt.",
+            hint: "Kopple dieses Gerät über dein Hauptgerät (QR-Code / 6-Ziffern-Code) oder behalte vorerst dein lokales Browser-Konto.",
+            tone: "err",
+            actionKind: "pair"
+          },
+          SHARED_PLACEHOLDER_ACCOUNT: {
+            title: "Geteilte Clubkarte nicht mit Telegram verknüpfbar",
+            detail: "Dieses Browser-Konto nutzt eine geteilte Multi-Geräte-Clubkarte und kann nicht auf ein persönliches Telegram-Konto übertragen werden.",
+            hint: "Behalte dein lokales Browser-Konto für die Clubkarte oder melde dich getrennt auf einem persönlichen Konto an.",
+            tone: "err",
+            actionKind: "keep_br"
+          },
+          MAX_ACTIVE_DEVICES_REACHED: {
+            title: "Gerätelimit (4/4) erreicht",
+            detail: "Auf deinem Telegram-Konto sind bereits alle 4 aktiven Geräteplätze belegt. Die Verknüpfung wurde deshalb abgebrochen.",
+            hint: "Entferne zuerst ein nicht mehr genutztes Gerät unter „Meine Geräte“ und versuche die Verknüpfung erneut.",
+            tone: "err",
+            actionKind: "devices"
+          },
+          USER_REVOKED: {
+            title: "Konto wurde widerrufen oder deaktiviert",
+            detail: "Dieses Konto ist aktuell gesperrt oder widerrufen. Die Verknüpfung konnte nicht abgeschlossen werden.",
+            hint: "Wende dich an den Administrator oder prüfe den Status in den Einstellungen.",
+            tone: "err",
+            actionKind: "diag"
+          },
+          USER_REVOKED_OR_INACTIVE: {
+            title: "Konto wurde widerrufen oder deaktiviert",
+            detail: "Dieses Konto ist aktuell gesperrt oder nicht mehr aktiv. Die Verknüpfung konnte nicht abgeschlossen werden.",
+            hint: "Wende dich an den Administrator oder prüfe den Status in den Einstellungen.",
+            tone: "err",
+            actionKind: "diag"
+          },
+          ACCOUNT_RESTRICTED: {
+            title: "Konto ist eingeschränkt",
+            detail: "Dieses Konto ist serverseitig eingeschränkt und kann aktuell nicht verknüpft werden.",
+            hint: "Prüfe den Kontostatus in den Einstellungen oder kontaktiere den Administrator.",
+            tone: "err",
+            actionKind: "diag"
+          },
+          DEVICE_REVOKED: {
+            title: "Dieses Gerät wurde widerrufen",
+            detail: "Der Zugriff dieses Geräts wurde widerrufen. Die automatische Kontoverknüpfung wurde blockiert.",
+            hint: "Kopple dieses Gerät neu oder entferne den alten Eintrag unter „Meine Geräte“.",
+            tone: "err",
+            actionKind: "devices"
+          },
+          DEVICE_OR_USER_REVOKED: {
+            title: "Gerät oder Konto wurde widerrufen",
+            detail: "Dieses Gerät oder das zugehörige Konto ist nicht mehr freigegeben.",
+            hint: "Prüfe deine Geräte oder wende dich an den Administrator.",
+            tone: "err",
+            actionKind: "devices"
+          },
+          DEVICE_ID_CONFLICT: {
+            title: "Geräte-ID-Konflikt erkannt",
+            detail: "Diese Geräte-ID ist bereits einem anderen Konto oder Schlüssel zugeordnet.",
+            hint: "Prüfe deine aktiven Geräte oder kopple das Gerät neu.",
+            tone: "err",
+            actionKind: "devices"
+          },
+          USER_NOT_AUTHORIZED: {
+            title: "Konto nicht freigegeben",
+            detail: "Dieses Telegram-Konto ist für diese TelePort-Instanz nicht freigeschaltet.",
+            hint: "Nutze deinen Einladungslink oder bitte den Administrator um Freischaltung.",
+            tone: "err",
+            actionKind: "diag"
+          },
+          BOOTSTRAP_ALREADY_COMPLETED: {
+            title: "Konto ist bereits auf einem anderen Gerät eingerichtet",
+            detail: "Der Einladungsschlüssel wurde bereits für die Ersteinrichtung genutzt. Zusätzliche Geräte müssen gekoppelt werden.",
+            hint: "Kopple dieses Gerät per QR-Code / 6-Ziffern-Code von deinem Hauptgerät.",
+            tone: "warn",
+            actionKind: "pair"
+          },
+          BOOTSTRAP_INVITE_KEY_REQUIRED: {
+            title: "Einladungsschlüssel (TPKEY1) fehlt",
+            detail: "Für die erste Aktivierung dieses Kontos wird ein gültiger Einladungsschlüssel benötigt.",
+            hint: "Öffne deinen Einladungslink oder importiere deinen TPKEY1-Schlüssel.",
+            tone: "warn",
+            actionKind: "pair"
+          },
+          REVOCATION_CHURN_LIMIT_EXCEEDED: {
+            title: "Zu viele Gerätewechsel in 30 Tagen",
+            detail: "Das Sicherheitslimit für Geräte-Widerrufe innerhalb von 30 Tagen wurde erreicht.",
+            hint: "Warte bis das Limit abläuft oder bitte den Administrator um Unterstützung.",
+            tone: "err",
+            actionKind: "devices"
+          },
+          ACCOUNT_LINK_CONFLICT: {
+            title: "Kontoverknüpfung blockiert (Konflikt)",
+            detail: fallbackMsg || "Die beiden Konten konnten nicht automatisch zusammengeführt werden.",
+            hint: "Behalte vorerst dein lokales Browser-Konto oder prüfe die Diagnose in den Einstellungen.",
+            tone: "err",
+            actionKind: "keep_br"
+          },
+          LINK_TELEGRAM_FAILED: {
+            title: "Zusammenführung mit Telegram fehlgeschlagen",
+            detail: fallbackMsg || "Dein lokales Browser-Konto konnte nicht mit Telegram verknüpft werden.",
+            hint: "Deine lokalen Schlüssel blieben unverändert erhalten. Du kannst es später erneut versuchen oder das Browser-Konto behalten.",
+            tone: "err",
+            actionKind: "keep_br"
+          }
+        };
+        if (map[code]) {
+          const entry = map[code];
+          return {
+            code: code || "ACCOUNT_LINK_ERROR",
+            httpStatus: st,
+            title: entry.title,
+            detail: entry.detail,
+            hint: entry.hint,
+            tone: entry.tone,
+            actionKind: entry.actionKind
+          };
+        }
+        return {
+          code: code || "ACCOUNT_LINK_ERROR",
+          httpStatus: st,
+          title: "Kontoverknüpfung fehlgeschlagen",
+          detail: fallbackMsg || "Die Anmeldung konnte nicht vollständig mit deinem Schlüsselring verknüpft werden.",
+          hint: "Deine lokalen Schlüssel wurden nicht überschrieben. Prüfe die Diagnose oder behalte dein lokales Browser-Konto.",
+          tone: "err",
+          actionKind: "diag"
+        };
+      }
+
+      function refreshAccountLinkErrorMountClient() {
+        const mount = document.getElementById("tpAccountLinkErrorMount");
+        if (mount && typeof tpMountSafeTemplateClient === "function") {
+          tpMountSafeTemplateClient(mount, renderTeleportAccountLinkErrorBannerHtmlClient());
+        }
+      }
+
+      function hasLocalBrowserPlaceholderKeyringClient() {
+        const kr = typeof window !== "undefined" ? window.TelePortKeyring : null;
+        if (!kr || typeof kr.getMeta !== "function") return false;
+        const meta = kr.getMeta();
+        return Boolean(meta && /^br_[0-9a-f]{24,32}$/i.test(String(meta.user_hash || "")));
+      }
+
+      function notifyTelePortAccountLinkFailureClient(v1Res, context) {
+        if (!v1Res) return null;
+        const rawCode = String(v1Res.bootstrap_error_code || v1Res.errorCode || v1Res.error || "").trim().toUpperCase();
+        if (!rawCode) return null;
+        const httpStatus = Number(v1Res.bootstrap_http_status || v1Res.httpStatus || v1Res.status || 0);
+        const rawMsg = String(v1Res.bootstrap_message || v1Res.message || "").trim();
+        const prev = window._tpAccountLinkErrorState;
+        const now = Date.now();
+        const isDuplicateBurst = Boolean(
+          prev &&
+          prev.code === rawCode &&
+          Number(prev.httpStatus || 0) === httpStatus &&
+          (now - Number(prev.at || 0)) < 3000
+        );
+        const hasBrLocal = hasLocalBrowserPlaceholderKeyringClient();
+        const desc = describeTelePortAccountLinkErrorClient(rawCode, rawMsg, httpStatus);
+        if (isDuplicateBurst) {
+          if (context && context !== "keyring_event" && prev.context === "keyring_event") {
+            prev.context = String(context);
+          }
+          prev.hasBrLocal = hasBrLocal;
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            refreshTeleportStatusAmpelBannerClient();
+          }
+          refreshAccountLinkErrorMountClient();
+          return prev;
+        }
+        window._tpAccountLinkErrorState = {
+          code: desc.code,
+          httpStatus: desc.httpStatus,
+          title: desc.title,
+          detail: desc.detail,
+          hint: desc.hint,
+          tone: desc.tone,
+          actionKind: desc.actionKind,
+          rawMessage: rawMsg,
+          hasBrLocal: hasBrLocal,
+          context: String(context || ""),
+          at: now,
+          dismissed: false
+        };
+        window._tpStatusBannerDismissed = false;
+        if (typeof showHudToast === "function") {
+          const toastPrefix = desc.tone === "warn" ? "⚠️ " : "⛔ ";
+          showHudToast(toastPrefix + desc.title + (desc.httpStatus ? (" (HTTP " + desc.httpStatus + ")") : ""));
+        }
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          refreshTeleportStatusAmpelBannerClient();
+        }
+        refreshAccountLinkErrorMountClient();
+        return window._tpAccountLinkErrorState;
+      }
+
+      function clearTelePortAccountLinkErrorClient(opts) {
+        window._tpAccountLinkErrorState = null;
+        if (!opts || !opts.keepPreLinkSnapshot) {
+          window._tpPreLinkBrAuthUser = null;
+        }
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          refreshTeleportStatusAmpelBannerClient();
+        }
+        refreshAccountLinkErrorMountClient();
+      }
+
+      function dismissTelePortAccountLinkErrorBannerClient() {
+        if (window._tpAccountLinkErrorState) {
+          window._tpAccountLinkErrorState.dismissed = true;
+        }
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          refreshTeleportStatusAmpelBannerClient();
+        }
+        refreshAccountLinkErrorMountClient();
+      }
+
+      function openPairingFromAccountLinkErrorClient() {
+        if (typeof closeAccountModalClient === "function") {
+          try { closeAccountModalClient(false); } catch (_ce) {}
+        }
+        if (typeof window.openTeleportV1KeyringModalClient === "function") {
+          window.openTeleportV1KeyringModalClient("pair_tv");
+          return;
+        }
+        openTeleportKeySetupDirectClient();
+      }
+
+      function openDevicesFromAccountLinkErrorClient() {
+        if (typeof closeAccountModalClient === "function") {
+          try { closeAccountModalClient(false); } catch (_ce) {}
+        }
+        if (typeof window.openTeleportV1KeyringModalClient === "function") {
+          window.openTeleportV1KeyringModalClient("devices");
+          return;
+        }
+        openTeleportKeySetupDirectClient();
+      }
+
+      function openDiagnosticsFromAccountLinkErrorClient() {
+        if (typeof closeAccountModalClient === "function") {
+          try { closeAccountModalClient(false); } catch (_ce) {}
+        }
+        if (typeof loadSettingsView === "function") {
+          loadSettingsView();
+        }
+      }
+
+      function keepBrowserAccountAfterLinkConflictClient() {
+        const kr = typeof window !== "undefined" ? window.TelePortKeyring : null;
+        const meta = (kr && typeof kr.getMeta === "function") ? kr.getMeta() : null;
+        const brUh = String((meta && meta.user_hash) || "");
+        if (!/^br_[0-9a-f]{24,32}$/i.test(brUh)) {
+          clearTelePortAccountLinkErrorClient();
+          if (typeof showHudToast === "function") {
+            showHudToast("ℹ️ Kein lokales Browser-Konto zum Beibehalten gefunden.");
+          }
+          return false;
+        }
+        if (typeof bumpClientAuthEpochClient === "function") {
+          try { bumpClientAuthEpochClient(); } catch (_ep) {}
+        }
+        try {
+          localStorage.removeItem("tma_session_token");
+          localStorage.removeItem("tma_auth_user_v1");
+        } catch (_ls) {}
+        sessionToken = "";
+        rawInitData = "";
+        if (window._tpSessionExpiredState) {
+          window._tpSessionExpiredState.expired = false;
+          window._tpSessionExpiredState.dismissed = false;
+          window._tpSessionExpiredState.reauthInFlight = false;
+        }
+        if (kr && typeof kr.clearLastBootstrapError === "function") {
+          try { kr.clearLastBootstrapError(); } catch (_cl) {}
+        }
+        const prevBr = window._tpPreLinkBrAuthUser;
+        state.authUser = (prevBr && prevBr.isV1Session && !prevBr.telegramId)
+          ? Object.assign({}, prevBr, { v1UserHash: prevBr.v1UserHash || brUh })
+          : {
+              telegramId: "",
+              tgUsername: "",
+              firstName: "Browser-Konto",
+              customUsername: "",
+              hasPasswordAccount: false,
+              isV1Session: true,
+              v1UserHash: brUh,
+              isVip: Boolean((meta && meta.is_vip) || (meta && (meta.role === "vip" || meta.role === "admin"))),
+              isAdmin: Boolean(meta && meta.role === "admin")
+            };
+        state.isAuthenticated = true;
+        state.hasInitData = false;
+        chatId = "v1:" + brUh.slice(0, 12);
+        window._tpAccountLinkErrorState = null;
+        window._tpPreLinkBrAuthUser = null;
+        if (typeof clearClientMediaCaches === "function") {
+          try { clearClientMediaCaches(); } catch (_cm) {}
+        }
+        if (typeof updateSyncBadge === "function") {
+          try { updateSyncBadge(); } catch (_ub) {}
+        }
+        if (typeof closeAccountModalClient === "function") {
+          try { closeAccountModalClient(false); } catch (_cm2) {}
+        }
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          refreshTeleportStatusAmpelBannerClient();
+        }
+        refreshAccountLinkErrorMountClient();
+        if (typeof loadDiscover === "function") {
+          try { loadDiscover(state.type, state.genreId, state.mode, state.sort); } catch (_ld) {}
+        }
+        if (typeof showHudToast === "function") {
+          showHudToast("✅ Lokales Browser-Konto bleibt aktiv. Telegram-Sitzung getrennt.");
+        }
+        return true;
+      }
+
+      function renderTeleportAccountLinkErrorBannerHtmlClient() {
+        const st = window._tpAccountLinkErrorState;
+        if (!st || st.dismissed || !st.code) return "";
+        const isWarn = st.tone === "warn";
+        const sevCls = isWarn ? "is-warn" : "is-err";
+        const borderCol = isWarn ? "rgba(245,158,11,0.45)" : "rgba(239,68,68,0.45)";
+        const bgCol = isWarn ? "rgba(245,158,11,0.10)" : "rgba(239,68,68,0.10)";
+        const badgeText = (Number(st.httpStatus || 0) > 0 ? ("HTTP " + Number(st.httpStatus) + " · ") : "") + String(st.code);
+        const hasBrLocal = Boolean(st.hasBrLocal || hasLocalBrowserPlaceholderKeyringClient());
+
+        let actionsHtml = "";
+        if (st.actionKind === "pair") {
+          actionsHtml += '<button type="button" class="btn blue ui-inline" onclick="openPairingFromAccountLinkErrorClient()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Per Code koppeln</span></button>';
+        } else if (st.actionKind === "devices") {
+          actionsHtml += '<button type="button" class="btn amber ui-inline" onclick="openDevicesFromAccountLinkErrorClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Meine Geräte</span></button>';
+        } else {
+          actionsHtml += '<button type="button" class="btn ui-inline" onclick="openDiagnosticsFromAccountLinkErrorClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Diagnose öffnen</span></button>';
+        }
+        if (hasBrLocal) {
+          actionsHtml += '<button type="button" class="btn ui-inline" onclick="keepBrowserAccountAfterLinkConflictClient()">' + uiIcoClient("user", "ui-ico-xs") + '<span>Browser-Konto behalten</span></button>';
+        }
+
+        return '<div class="tp-status-ampel-banner ' + sevCls + '" id="tpAccountLinkErrorBanner" role="alert" aria-live="assertive" style="margin-bottom:8px;border-color:' + borderCol + ';background:' + bgCol + ';align-items:flex-start;flex-wrap:wrap">' +
+          '<div class="tp-status-ampel-banner-items" style="flex:1;min-width:240px;flex-direction:column;align-items:flex-start;gap:4px">' +
+            '<span class="tp-status-ampel-chip ' + sevCls + '" style="flex-wrap:wrap;gap:6px">' +
+              '<span class="tp-status-dot ' + sevCls + '" aria-hidden="true"></span>' +
+              '<span class="tp-status-ampel-chip-label">' + esc(st.title) + '</span>' +
+              '<span style="font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:999px;border:1px solid ' + borderCol + ';color:var(--muted);font-family:monospace">' + esc(badgeText) + '</span>' +
+            '</span>' +
+            '<span style="font-size:12px;color:var(--text);line-height:1.4">' + esc(st.detail) + '</span>' +
+            (st.hint ? ('<span style="font-size:11.5px;color:var(--muted);line-height:1.35">' + esc(st.hint) + '</span>') : '') +
+            (hasBrLocal ? '<span style="font-size:11px;color:#fbbf24;line-height:1.3">Hinweis: Web-Sitzung (Telegram) und lokaler Schlüsselring (Browser-Konto) sind aktuell getrennt. Deine lokalen Schlüssel blieben unverändert.</span>' : '') +
+          '</div>' +
+          '<div class="tp-status-ampel-banner-actions" style="flex-wrap:wrap;align-items:center">' +
+            actionsHtml +
+            '<button type="button" class="btn close-slate tp-close-btn is-compact" onclick="dismissTelePortAccountLinkErrorBannerClient()" title="Hinweis ausblenden" aria-label="Hinweis ausblenden"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>' +
+          '</div>' +
+        '</div>';
+      }
+
+      if (typeof window !== "undefined") {
+        window.describeTelePortAccountLinkErrorClient = describeTelePortAccountLinkErrorClient;
+        window.notifyTelePortAccountLinkFailureClient = notifyTelePortAccountLinkFailureClient;
+        window.clearTelePortAccountLinkErrorClient = clearTelePortAccountLinkErrorClient;
+        window.dismissTelePortAccountLinkErrorBannerClient = dismissTelePortAccountLinkErrorBannerClient;
+        window.openPairingFromAccountLinkErrorClient = openPairingFromAccountLinkErrorClient;
+        window.openDevicesFromAccountLinkErrorClient = openDevicesFromAccountLinkErrorClient;
+        window.openDiagnosticsFromAccountLinkErrorClient = openDiagnosticsFromAccountLinkErrorClient;
+        window.keepBrowserAccountAfterLinkConflictClient = keepBrowserAccountAfterLinkConflictClient;
+        window.renderTeleportAccountLinkErrorBannerHtmlClient = renderTeleportAccountLinkErrorBannerHtmlClient;
+        if (!window._tpAccountLinkFailedListenerAttached) {
+          window._tpAccountLinkFailedListenerAttached = true;
+          window.addEventListener("tp:account-link-failed", function (ev) {
+            const d = (ev && ev.detail && typeof ev.detail === "object") ? ev.detail : null;
+            if (!d || !d.errorCode) return;
+            window.notifyTelePortAccountLinkFailureClient({
+              ok: false,
+              bootstrap_error_code: d.errorCode,
+              bootstrap_http_status: d.httpStatus,
+              bootstrap_message: d.message
+            }, "keyring_event");
+          });
+          // Falls teleport-keyring.ts den Fehler bereits vor dem Listener-Attach gesetzt hat: einmalig nachziehen
+          const krInitErr = (window.TelePortKeyring && typeof window.TelePortKeyring.getLastBootstrapError === "function")
+            ? window.TelePortKeyring.getLastBootstrapError()
+            : null;
+          if (krInitErr && !krInitErr.ok && krInitErr.errorCode && !window._tpAccountLinkErrorState) {
+            window.notifyTelePortAccountLinkFailureClient(krInitErr, "keyring_hydrated");
+          }
+        }
+      }
+
       function renderTeleportSessionExpiredBannerHtmlClient() {
         const st = window._tpSessionExpiredState;
         if (!st || !st.expired || st.dismissed) return "";
@@ -412,6 +813,7 @@
         const kcommitDiagHtml = renderTeleportKcommitMismatchCardHtmlClient({ compact: false });
         const hardeningBannersHtml =
           '<div id="' + (bannerMode ? 'tpLifecycleCardsBannerMount' : 'tpLifecycleCardsSettingsMount') + '"></div>' +
+          renderTeleportAccountLinkErrorBannerHtmlClient() +
           renderTeleportRateLimitBannerHtmlClient() +
           renderTeleportSessionExpiredBannerHtmlClient() +
           renderTeleportStorageQuotaBannerHtmlClient() +
@@ -949,8 +1351,15 @@
       function isDeviceLeafCardClient(device) {
         const d = device || {};
         if (d.platform === "android_tv") return true;
-        if (d.is_current && window.TelePortKeyring && typeof window.TelePortKeyring.isLeafDevice === "function") {
-          try { return Boolean(window.TelePortKeyring.isLeafDevice()); } catch (_e) {}
+        if (String(d.device_tier || "").trim().toLowerCase() === "leaf") return true;
+        if (d.is_current && window.TelePortKeyring) {
+          const kr = window.TelePortKeyring;
+          try {
+            if (typeof kr.isLeafDevice === "function" && kr.isLeafDevice()) return true;
+            if (typeof kr.hasUserPrivateKey === "function" && kr.hasUserPrivateKey() && typeof kr.hasUserPsk === "function" && !kr.hasUserPsk()) {
+              return true;
+            }
+          } catch (_e) {}
         }
         return false;
       }
@@ -965,8 +1374,8 @@
         const lastSeenLabel = formatDeviceLastSeenClient(d.last_seen_at || d.created_at);
 
         const roleBadgeHtml = isLeaf
-          ? '<span class="tp-device-badge is-leaf">TV / Wiedergabegerät</span>'
-          : '<span class="tp-device-badge is-trusted">Vertrauenswürdig</span>';
+          ? ('<span class="tp-device-badge is-leaf">' + (d.platform === "android_tv" ? 'TV / Abspielgerät' : 'Nur Wiedergabe') + '</span>')
+          : '<span class="tp-device-badge is-trusted">Hauptgerät</span>';
 
         return '<div class="tp-v1-device-card' + (isCurrent ? ' is-current' : '') + '">' +
           '<div class="tp-device-card-main">' +
@@ -1131,7 +1540,7 @@
         if (!isAuth) {
           devPart = "Nicht angemeldet";
           devErr = true;
-        } else if (isDeviceRevokedNow || lastBootErr === "DEVICE_OR_USER_REVOKED" || (lastEnvHttp === 403 && devRegistered === false)) {
+        } else if (isDeviceRevokedNow || lastBootErr === "DEVICE_OR_USER_REVOKED" || lastBootErr === "USER_REVOKED" || lastBootErr === "USER_REVOKED_OR_INACTIVE" || lastBootErr === "DEVICE_REVOKED" || (lastEnvHttp === 403 && devRegistered === false)) {
           devPart = "Gerät widerrufen" + countSuffix;
           devErr = true;
         } else if (devRegistered === true || (st.isNativeApk && st.keyReady)) {
@@ -1322,7 +1731,7 @@
             deviceName: String(deviceName || "Browser").replace(/[\\r\\n\\t]+/g, " ").trim().slice(0, 64),
             deviceIdShort,
             platform: (krSnap && krSnap.platform) || (devFallback && devFallback.platform) || "web",
-            deviceTrustRole: isLeaf ? "TV / Wiedergabegerät (Leaf 0x01)" : "Vertrauenswürdig (Vollgerät)",
+            deviceTrustRole: isLeaf ? "TV / Abspielgerät" : "Hauptgerät (Vollzugriff)",
             devicePubKeyShort: (krSnap && krSnap.devicePubKeyShort) || "—",
             pinnedAdminKeyShort: hasPinnedKey ? pinnedKeyShort : "—",
             dbEpochShort: (krSnap && krSnap.dbEpochShort) || "—",

@@ -452,8 +452,8 @@ export async function testItem22AutoPskBindingAndNoPskSelfHeal(): Promise<void> 
     '08c-1 must unblock legacy no-PSK devices from the waiting deadlock and present unified Option 2 VIP invite binding'
   );
   assert.ok(
-    mod08c2.includes('if ((!v1Res || !v1Res.ok) && sessionToken && typeof window.TelePortKeyring.authenticateWebSession === "function")'),
-    '08c-2 loginWithTelegramMiniAppClient must fall back to authenticateWebSession(sessionToken) if initData is replayed/expired'
+    mod08c2.includes('if ((!v1Res || (!v1Res.ok && !v1Res.bootstrap_error_code)) && sessionToken && typeof window.TelePortKeyring.authenticateWebSession === "function")'),
+    '08c-2 loginWithTelegramMiniAppClient must fall back to authenticateWebSession(sessionToken) if initData is replayed/expired without duplicating deterministic bootstrap_error_code failures'
   );
   assert.ok(
     mod08c4.includes('localStorage.removeItem("tp_v1_pending_invite_bootstrap")'),

@@ -53,7 +53,7 @@ const tpV14RevocationInflight = new Map(); // deviceId -> Promise<boolean>
 const tpV14SlabDeliveryInflightMap = new Map();
 const tpV14AdditiveSchemaPromiseByDb = new WeakMap(); // rawDb -> Promise<{ hasSlabDeliveryPk: boolean, ready: true }>
 const TP_V14_ADDITIVE_SCHEMA_VERSION = 14;
-const TP_V14_ADDITIVE_SCHEMA_CHECKSUM = "v14_2026_additive_v4";
+const TP_V14_ADDITIVE_SCHEMA_CHECKSUM = "v14_2026_additive_v5";
 
 function tpV14SeedAdditiveSchemaCache(rawDb, hasSlabDeliveryPk) {
   if (!rawDb || tpV14AdditiveSchemaPromiseByDb.has(rawDb)) return;
@@ -469,6 +469,26 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         "ALTER TABLE allowed_users ADD COLUMN started_bots_mask INTEGER NOT NULL DEFAULT 1",
       ],
       [
+        "allowed_users",
+        "invited_by_user_hash",
+        "ALTER TABLE allowed_users ADD COLUMN invited_by_user_hash TEXT NOT NULL DEFAULT ''",
+      ],
+      [
+        "allowed_users",
+        "trust_depth",
+        "ALTER TABLE allowed_users ADD COLUMN trust_depth INTEGER NOT NULL DEFAULT 0",
+      ],
+      [
+        "allowed_users",
+        "vouch_quota",
+        "ALTER TABLE allowed_users ADD COLUMN vouch_quota INTEGER NOT NULL DEFAULT 2",
+      ],
+      [
+        "allowed_users",
+        "vouch_frozen",
+        "ALTER TABLE allowed_users ADD COLUMN vouch_frozen INTEGER NOT NULL DEFAULT 0",
+      ],
+      [
         "pairing_sessions",
         "phone_device_id",
         "ALTER TABLE pairing_sessions ADD COLUMN phone_device_id TEXT NOT NULL DEFAULT ''",
@@ -693,6 +713,27 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
           .run();
       } catch {}
     }
+
+    if (!existingObjects.has("referral_invites")) {
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        await rawDb
+          .prepare(
+            "CREATE TABLE IF NOT EXISTS referral_invites (invite_id TEXT PRIMARY KEY,sponsor_user_hash TEXT NOT NULL,claim_token_hash_b64u TEXT NOT NULL,envelope_b64u TEXT NOT NULL,key_version INTEGER NOT NULL DEFAULT 1,label_hint TEXT NOT NULL DEFAULT '',claimed_by_user_hash TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','completed','revoked','burned')),failed_attempts INTEGER NOT NULL DEFAULT 0,expires_at_ms INTEGER NOT NULL,created_at_ms INTEGER NOT NULL,FOREIGN KEY (sponsor_user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)"
+          )
+          .run();
+      } catch {}
+    }
+    try {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      await rawDb
+        .prepare("CREATE INDEX IF NOT EXISTS idx_referral_invites_sponsor ON referral_invites (sponsor_user_hash, status, created_at_ms DESC)")
+        .run();
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      await rawDb
+        .prepare("CREATE INDEX IF NOT EXISTS idx_allowed_users_invited_by ON allowed_users (invited_by_user_hash)")
+        .run();
+    } catch {}
 
     if (existingObjects.has("schema_migrations")) {
       try {

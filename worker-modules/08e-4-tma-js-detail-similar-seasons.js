@@ -2062,8 +2062,8 @@
             telegram_file_id: "tpv1:" + v1Lookup.mediaId,
             quality: qual,
             codec: "E2E",
-            tags: "Teleport V1 Direct-Stream",
-            versionLabel: "Teleport V1 Direct-Stream",
+            tags: "TelePort V1 Direkt-Stream",
+            versionLabel: "TelePort V1 Direkt-Stream",
             _isTelePortV1Synthetic: true,
             _tpV1MediaId: v1Lookup.mediaId
           }];

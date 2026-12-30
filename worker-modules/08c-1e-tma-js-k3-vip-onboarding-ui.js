@@ -47,6 +47,7 @@
         if (k === "tpkey1") return "Sicherheits-Code (TPKEY1) aktivieren";
         if (k === "club_card") return "VIP-Clubkarte aktivieren";
         if (k === "welcome_link") return "VIP-Einladung aktivieren";
+        if (k === "referral_link") return "Freundes-Einladung annehmen";
         if (k === "access_code_16") return "Zugangscode aktivieren";
         if (k === "pairing_link") return "Unter „TV freigeben“ öffnen";
         return "Schlüssel aktivieren";
@@ -182,6 +183,9 @@
         }
         if (/#inv=/i.test(clean)) {
           return { kind: "welcome_link", label: "VIP-Einladungslink erkannt (schon ein Telegram-Konto? In Telegram öffnen oder 6-Ziffern-Pairing nutzen)", requiresPassphrase: false };
+        }
+        if (/#ref=/i.test(clean)) {
+          return { kind: "referral_link", label: "Freundes-Einladung (Bürgschaft) erkannt", requiresPassphrase: false };
         }
         if (/#gp=|\\btpgp_[A-Za-z0-9_-]{16,128}\\b/i.test(clean)) {
           return { kind: "guest_pass", label: "Gast-Pass (tpgp_…) erkannt", requiresPassphrase: false };
@@ -342,7 +346,12 @@
           code === "CARD_EXPIRED" ||
           code === "CARD_REVOKED" ||
           code === "CARD_BURNED" ||
-          code === "CARD_NOT_FOUND"
+          code === "CARD_NOT_FOUND" ||
+          code === "REFERRAL_EXPIRED" ||
+          code === "REFERRAL_REVOKED" ||
+          code === "REFERRAL_NOT_AVAILABLE" ||
+          code === "SPONSOR_REVOKED_OR_FROZEN" ||
+          code === "CANNOT_CLAIM_OWN_REFERRAL"
         ) {
           if (isMagicContext) {
             addBtn("tpK3ErrCodeBtn", "Neuen Code eingeben", "tp-k3-primary-btn is-full", () => openCodeSheet("code", true));
@@ -1182,6 +1191,7 @@
           const target =
             pick("tpK3TofuConfirmBtn") ||
             pick("tpK3MagicKeepCurrentBtn") ||
+            pick("tpK3RefTgLoginBtn") ||
             pick("tpK3MagicStartBtn") ||
             pick("tpK3RefreshTicketBtn") ||
             (isTv
@@ -1237,6 +1247,7 @@
             ? kr.detectInAppBrowser()
             : { isDisposableInApp: false, appName: "", guideText: "" };
 
+          const isReferralMagic = pendingMagic.kind === "referral";
           const magicHeader = tpElClient("div", { "class": "tp-k3-header-bar" }, [
             tpElClient("div", { "class": "tp-k3-brand-lockup" }, [
               tpElClient("div", { "class": "tp-k3-crest is-vip", "aria-hidden": "true" }, [
@@ -1244,10 +1255,10 @@
               ]),
               tpElClient("div", { "class": "tp-k3-title-block" }, [
                 tpElClient("div", { "class": "tp-k3-kicker-line" }, [
-                  tpElClient("span", { "class": "tp-k3-welcome-badge" }, ["★ VIP"]),
-                  tpElClient("span", { "class": "tp-k3-kicker-accent is-vip" }, ["Persönliche Einladung"])
+                  tpElClient("span", { "class": "tp-k3-welcome-badge" }, [isReferralMagic ? "Bürgschaft" : "★ VIP"]),
+                  tpElClient("span", { "class": "tp-k3-kicker-accent is-vip" }, [isReferralMagic ? "Freundes-Einladung" : "Persönliche Einladung"])
                 ]),
-                tpElClient("h2", { "class": "tp-k3-title" }, ["Du wurdest als ★ VIP zu TelePort eingeladen"])
+                tpElClient("h2", { "class": "tp-k3-title" }, [isReferralMagic ? "Ein Freund lädt dich zu TelePort ein" : "Du wurdest als ★ VIP zu TelePort eingeladen"])
               ])
             ])
           ]);
@@ -1281,16 +1292,29 @@
                 refreshTeleportStatusAmpelBannerClient();
               }
             };
+            const hasTgAuthForReferral = Boolean(
+              (typeof state === "object" && state && state.authUser && state.authUser.telegramId) ||
+              (typeof extractClientTelegramInitData === "function" && extractClientTelegramInitData()) ||
+              (typeof kr.hasValidNonBrSessionToken === "function" && kr.hasValidNonBrSessionToken())
+            );
             if (hasPermanentKeyReady) {
               cardChildren.push(
                 tpElClient("p", { "class": "tp-k3-subtitle" }, [
-                  "Auf diesem Gerät ist bereits ein aktiver Film-Schlüssel eingerichtet. Möchtest du dein aktuelles Konto behalten oder es durch diese neue VIP-Einladung ersetzen?"
+                  "Auf diesem Gerät ist bereits ein aktiver Film-Schlüssel eingerichtet. Möchtest du dein aktuelles Konto behalten oder es durch diese neue Einladung ersetzen?"
                 ])
               );
-            } else if (isAlreadyAuth) {
+            } else if (isReferralMagic && !hasTgAuthForReferral) {
               cardChildren.push(
                 tpElClient("p", { "class": "tp-k3-subtitle" }, [
-                  "Du bist bereits angemeldet. Aktiviere diesen VIP-Zugang jetzt direkt für dein angemeldetes Konto."
+                  "Für diese Freundes-Einladung (mit Bürgschaft) ist zuerst deine Anmeldung mit Telegram erforderlich. Nach der Anmeldung kehrst du hierher zurück."
+                ])
+              );
+            } else if (isAlreadyAuth || (isReferralMagic && hasTgAuthForReferral)) {
+              cardChildren.push(
+                tpElClient("p", { "class": "tp-k3-subtitle" }, [
+                  isReferralMagic
+                    ? "Du bist mit Telegram angemeldet. Nimm diese Freundes-Einladung an, um dein eigenes Konto auf diesem Gerät freizuschalten."
+                    : "Du bist bereits angemeldet. Aktiviere diesen VIP-Zugang jetzt direkt für dein angemeldetes Konto."
                 ])
               );
             } else {
@@ -1316,7 +1340,7 @@
                 "type": "button",
                 "id": "tpK3MagicStartBtn",
                 "class": "tp-k3-secondary-btn is-full"
-              }, [_tpK3OnboardingState.busy ? "Aktiviere neuen VIP-Zugang…" : "Trotzdem einlösen & Konto ersetzen"]);
+              }, [_tpK3OnboardingState.busy ? "Aktiviere neuen Zugang…" : "Trotzdem einlösen & Konto ersetzen"]);
               replaceBtn.disabled = Boolean(_tpK3OnboardingState.busy);
               replaceBtn.addEventListener("click", () => {
                 void runK3MagicLinkStartClient(false);
@@ -1327,10 +1351,35 @@
                   replaceBtn
                 ])
               );
+            } else if (isReferralMagic && !hasTgAuthForReferral) {
+              const tgBtn = tpElClient("button", {
+                "type": "button",
+                "id": "tpK3RefTgLoginBtn",
+                "class": "tp-k3-primary-btn is-full"
+              }, ["Jetzt mit Telegram anmelden"]);
+              tgBtn.addEventListener("click", () => {
+                _tpK3OnboardingState.magicDeferred = true;
+                if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+                if (typeof state === "object" && state) state.loginModalTab = "telegram";
+                if (typeof openAccountModal === "function") openAccountModal();
+              });
+              const dismissBtn = tpElClient("button", {
+                "type": "button",
+                "id": "tpK3MagicCancelBtn",
+                "class": "tp-k3-footer-link"
+              }, ["Einladung verwerfen"]);
+              dismissBtn.addEventListener("click", clearMagicAndCloseClient);
+              cardChildren.push(tgBtn);
+              cardChildren.push(
+                tpElClient("div", {
+                  "class": "tp-k3-sheet-footer",
+                  "style": "margin-top:8px;justify-content:center;gap:16px;flex-wrap:wrap"
+                }, [dismissBtn])
+              );
             } else {
               const primaryLabel = _tpK3OnboardingState.busy
-                ? "Aktiviere dein VIP-Kino…"
-                : (isAlreadyAuth ? "✨ VIP-Zugang für mein Konto aktivieren" : "Ohne Telegram weiter · VIP starten");
+                ? (isReferralMagic ? "Aktiviere dein Konto…" : "Aktiviere dein VIP-Kino…")
+                : (isReferralMagic ? "Freundes-Einladung annehmen" : (isAlreadyAuth ? "✨ VIP-Zugang für mein Konto aktivieren" : "Ohne Telegram weiter · VIP starten"));
               const startBtn = tpElClient("button", {
                 "type": "button",
                 "id": "tpK3MagicStartBtn",

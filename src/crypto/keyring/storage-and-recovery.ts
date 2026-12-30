@@ -745,6 +745,21 @@ export function translateDeviceErrorToGerman(errorCodeOrMessage: string): string
   if (upper.includes('DEVICE_ID_ALREADY_REVOKED')) {
     return 'Diese Geräte-ID wurde bereits widerrufen. Bitte setze das Gerät zurück oder kopple ein neues Gerät.';
   }
+  if (upper.includes('TARGET_ACCOUNT_ALREADY_INITIALIZED')) {
+    return 'Dieses Telegram-Konto ist bereits auf einem anderen Gerät eingerichtet. Damit kein Schlüssel-Konflikt entsteht, wurden die Konten nicht zusammengeführt — bitte kopple dieses Gerät stattdessen per QR- oder 6-Ziffern-Code von deinem Hauptgerät.';
+  }
+  if (upper.includes('SHARED_PLACEHOLDER_ACCOUNT')) {
+    return 'Dieses lokale Browser-Konto gehört zu einer geteilten Multi-Geräte-Clubkarte und kann nicht auf ein persönliches Telegram-Konto übertragen werden.';
+  }
+  if (upper.includes('ACCOUNT_RESTRICTED')) {
+    return 'Dieses Telegram-Konto ist derzeit eingeschränkt (Quarantäne) und kann nicht mit dem lokalen Browser-Konto verknüpft werden.';
+  }
+  if (upper.includes('ACCOUNT_LINK_CONFLICT') || upper.includes('LINK_TELEGRAM_FAILED')) {
+    return 'Das lokale Browser-Konto konnte nicht mit deinem Telegram-Konto zusammengeführt werden. Dein lokales Konto und deine Film-Schlüssel bleiben unverändert erhalten.';
+  }
+  if (upper.includes('USER_REVOKED_OR_INACTIVE') || upper === 'USER_REVOKED') {
+    return 'Dieses Konto wurde vom Administrator gesperrt oder deaktiviert. Bitte melde dich beim Gastgeber.';
+  }
   if (upper.includes('REVOCATION_LIMIT') || upper.includes('CHURN_LIMIT') || upper.includes('MAX_REVOCATIONS')) {
     return 'Gerätewechsel-Limit erreicht (maximal 2 Geräte-Entfernungen innerhalb von 30 Tagen).';
   }

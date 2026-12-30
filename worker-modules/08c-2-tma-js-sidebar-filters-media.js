@@ -1181,17 +1181,17 @@
         },
         cyberpunk: {
           name: "⚡ Cyberpunk Neon",
-          headerColor: "#0B1021",
-          backgroundColor: "#070B19",
-          bottomBarColor: "#090D1C",
+          headerColor: "#080316",
+          backgroundColor: "#04010C",
+          bottomBarColor: "#080316",
           accentCyan: "#00F0FF",
-          accentViolet: "#8B5CF6"
+          accentViolet: "#FF1E8E"
         },
         dark: {
           name: "🌙 Classic Dark Cinema",
-          headerColor: "#0E0E16",
-          backgroundColor: "#08080C",
-          bottomBarColor: "#0C0C12",
+          headerColor: "#020204",
+          backgroundColor: "#020203",
+          bottomBarColor: "#040406",
           accentCyan: "#38BDF8",
           accentViolet: "#E50914"
         },
@@ -1277,7 +1277,9 @@
       window.setTvOverscanLevel = setTvOverscanLevel;
 
       function applyThemeAndAccessibilityToDom() {
-        document.body.setAttribute("data-theme", appTheme || "dark");
+        const activeTheme = appTheme || "dark";
+        if (document.documentElement) document.documentElement.setAttribute("data-theme", activeTheme);
+        document.body.setAttribute("data-theme", activeTheme);
         document.body.setAttribute("data-colorblind", colorblindMode ? "1" : "0");
         document.body.setAttribute("data-hover-nav", mouseHoverNavEnabled ? "1" : "0");
         applyTvOverscanToDom();
@@ -2247,13 +2249,13 @@
           '</div>';
         };
 
-        const themeBadge = appTheme === "light" ? "Light" : appTheme === "cyberpunk" ? "Cyber" : "Dark";
+        const themeBadge = appTheme === "light" ? "Hell" : appTheme === "cyberpunk" ? "Cyber" : "Dunkel";
         const scaleBadge = Number(uiScale.all || 100) + "%";
         const isAuth = Boolean(state && state.isAuthenticated && state.authUser);
         const u = (state && state.authUser) || {};
         const isVipEff = Boolean(u.isVip || (typeof isCurrentUserVip === "function" && isCurrentUserVip()));
         const accNameText = isAuth
-          ? ((u.customUsername || (u.tgUsername ? "@" + u.tgUsername : ("ID " + u.telegramId))) + (isVipEff ? " · VIP" : "") + (u.isAdmin ? " · Admin" : ""))
+          ? ((u.customUsername || (u.tgUsername ? "@" + u.tgUsername : (u.telegramId ? ("ID " + u.telegramId) : (u.firstName || "Browser-Konto")))) + (isVipEff ? " · VIP" : "") + (u.isAdmin ? " · Admin" : ""))
           : "Gast · Login";
         const accLeadingHtml = isAuth
           ? '<span style="display:inline-block;width:7px;height:7px;border-radius:999px;background:#34d399;flex-shrink:0"></span>'
@@ -2605,8 +2607,8 @@
               subContentHtml =
                 '<div id="sidebarDesignBody" style="display:flex;flex-direction:column;gap:7px">' +
                   '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(95px,1fr));gap:6px">' +
-                    '<button id="sidebarThemeBtn_dark" class="btn ' + (appTheme === 'dark' ? 'blue' : '') + '" onclick="setAppTheme(\\'dark\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>Dark</button>' +
-                    '<button id="sidebarThemeBtn_light" class="btn ' + (appTheme === 'light' ? 'blue' : '') + '" onclick="setAppTheme(\\'light\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>Light</button>' +
+                    '<button id="sidebarThemeBtn_dark" class="btn ' + (appTheme === 'dark' ? 'blue' : '') + '" onclick="setAppTheme(\\'dark\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>Dunkel</button>' +
+                    '<button id="sidebarThemeBtn_light" class="btn ' + (appTheme === 'light' ? 'blue' : '') + '" onclick="setAppTheme(\\'light\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>Hell</button>' +
                     '<button id="sidebarThemeBtn_cyberpunk" class="btn ' + (appTheme === 'cyberpunk' ? 'blue' : '') + '" onclick="setAppTheme(\\'cyberpunk\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>Cyber</button>' +
                   '</div>' +
                   '<button id="sidebarColorblindBtn" class="btn ' + (colorblindMode ? 'blue' : '') + '" style="width:100%;justify-content:space-between" onclick="toggleColorblindMode()">' +
@@ -2784,6 +2786,11 @@
           }
           if (typeof clearTelePortSessionExpiredClient === "function") clearTelePortSessionExpiredClient();
           if (typeof window.saveCachedAuthUserSnapshot === "function") window.saveCachedAuthUserSnapshot(sessionToken, r.user, false);
+          if (state && state.authUser && state.authUser.isV1Session && !state.authUser.telegramId) {
+            window._tpPreLinkBrAuthUser = Object.assign({}, state.authUser);
+          } else if (!window._tpAccountLinkErrorState) {
+            window._tpPreLinkBrAuthUser = null;
+          }
           state.isAuthenticated = true;
           state.authUser = r.user;
           chatId = String(r.user.telegramId);
@@ -2796,16 +2803,14 @@
               window._tpStatusBannerDismissed = false;
               if (v1Res && v1Res.ok && v1Res.bootstrapped_tag0) {
                 showHudToast("✅ Einladungs-Schlüssel (TPKEY1) automatisch mit deinem Konto verknüpft!");
-              } else if (v1Res && !v1Res.ok && v1Res.bootstrap_error_code) {
-                const ec = String(v1Res.bootstrap_error_code).toUpperCase();
-                if (ec === "TARGET_ACCOUNT_ALREADY_INITIALIZED") {
-                  showHudToast("⚠️ Dein Telegram-Konto ist bereits auf einem anderen Gerät eingerichtet. Bitte kopple dieses Gerät über dein Hauptgerät (QR / 6-Ziffern-Code).");
-                } else if (ec === "SHARED_PLACEHOLDER_ACCOUNT") {
-                  showHudToast("⚠️ Geteilte Multi-Geräte-Clubkarte kann nicht auf ein persönliches Telegram-Konto übertragen werden.");
-                } else if (ec === "MAX_ACTIVE_DEVICES_REACHED") {
-                  showHudToast("⚠️ Gerätelimit (4/4) auf deinem Telegram-Konto erreicht — lokale Verknüpfung abgebrochen.");
-                } else if (ec === "LINK_TELEGRAM_FAILED") {
-                  showHudToast("⚠️ Lokales Browser-Konto konnte nicht mit Telegram zusammengeführt werden.");
+              }
+              if (v1Res && v1Res.bootstrap_error_code) {
+                if (typeof window.notifyTelePortAccountLinkFailureClient === "function") {
+                  window.notifyTelePortAccountLinkFailureClient(v1Res, "widget_login");
+                }
+              } else if (v1Res && v1Res.ok) {
+                if (typeof window.clearTelePortAccountLinkErrorClient === "function") {
+                  window.clearTelePortAccountLinkErrorClient();
                 }
               }
               if (typeof syncDeviceOnboardingAutoCheckClient === "function") {
@@ -3104,6 +3109,11 @@
             }
             if (typeof clearTelePortSessionExpiredClient === "function") clearTelePortSessionExpiredClient();
             if (typeof window.saveCachedAuthUserSnapshot === "function") window.saveCachedAuthUserSnapshot(sessionToken, r.user, false);
+            if (state && state.authUser && state.authUser.isV1Session && !state.authUser.telegramId) {
+              window._tpPreLinkBrAuthUser = Object.assign({}, state.authUser);
+            } else if (!window._tpAccountLinkErrorState) {
+              window._tpPreLinkBrAuthUser = null;
+            }
             state.isAuthenticated = true;
             state.authUser = r.user;
             chatId = String(r.user.telegramId);
@@ -3116,16 +3126,14 @@
                 window._tpStatusBannerDismissed = false;
                 if (v1Res && v1Res.ok && v1Res.bootstrapped_tag0) {
                   showHudToast("✅ Einladungs-Schlüssel (TPKEY1) automatisch mit deinem Konto verknüpft!");
-                } else if (v1Res && !v1Res.ok && v1Res.bootstrap_error_code) {
-                  const ec = String(v1Res.bootstrap_error_code).toUpperCase();
-                  if (ec === "TARGET_ACCOUNT_ALREADY_INITIALIZED") {
-                    showHudToast("⚠️ Dein Telegram-Konto ist bereits auf einem anderen Gerät eingerichtet. Bitte kopple dieses Gerät über dein Hauptgerät (QR / 6-Ziffern-Code).");
-                  } else if (ec === "SHARED_PLACEHOLDER_ACCOUNT") {
-                    showHudToast("⚠️ Geteilte Multi-Geräte-Clubkarte kann nicht auf ein persönliches Telegram-Konto übertragen werden.");
-                  } else if (ec === "MAX_ACTIVE_DEVICES_REACHED") {
-                    showHudToast("⚠️ Gerätelimit (4/4) auf deinem Telegram-Konto erreicht — lokale Verknüpfung abgebrochen.");
-                  } else if (ec === "LINK_TELEGRAM_FAILED") {
-                    showHudToast("⚠️ Lokales Browser-Konto konnte nicht mit Telegram zusammengeführt werden.");
+                }
+                if (v1Res && v1Res.bootstrap_error_code) {
+                  if (typeof window.notifyTelePortAccountLinkFailureClient === "function") {
+                    window.notifyTelePortAccountLinkFailureClient(v1Res, "bot_code_login");
+                  }
+                } else if (v1Res && v1Res.ok) {
+                  if (typeof window.clearTelePortAccountLinkErrorClient === "function") {
+                    window.clearTelePortAccountLinkErrorClient();
                   }
                 }
                 if (typeof syncDeviceOnboardingAutoCheckClient === "function") {
@@ -3238,6 +3246,11 @@
           }
           if (typeof clearTelePortSessionExpiredClient === "function") clearTelePortSessionExpiredClient();
           if (typeof window.saveCachedAuthUserSnapshot === "function") window.saveCachedAuthUserSnapshot(sessionToken, r.user, true);
+          if (state && state.authUser && state.authUser.isV1Session && !state.authUser.telegramId) {
+            window._tpPreLinkBrAuthUser = Object.assign({}, state.authUser);
+          } else if (!window._tpAccountLinkErrorState) {
+            window._tpPreLinkBrAuthUser = null;
+          }
           state.isAuthenticated = true;
           state.hasInitData = true;
           state.authUser = r.user;
@@ -3252,7 +3265,8 @@
               : Promise.resolve({ ok: false })
             ).then((v1Res) => {
               // Bei Re-Login im selben Telegram-Mini-App-Fenster kann initData bereits verbraucht sein (409 TMA_INIT_DATA_REPLAYED) -> nahtlos auf frisches sessionToken aus /auth/init zurückfallen!
-              if ((!v1Res || !v1Res.ok) && sessionToken && typeof window.TelePortKeyring.authenticateWebSession === "function") {
+              // Deterministische link-telegram-Fehler (bootstrap_error_code) jedoch NICHT doppelt absenden!
+              if ((!v1Res || (!v1Res.ok && !v1Res.bootstrap_error_code)) && sessionToken && typeof window.TelePortKeyring.authenticateWebSession === "function") {
                 return window.TelePortKeyring.authenticateWebSession(sessionToken);
               }
               return v1Res;
@@ -3261,16 +3275,14 @@
               window._tpStatusBannerDismissed = false;
               if (v1Res && v1Res.ok && v1Res.bootstrapped_tag0) {
                 showHudToast("✅ Einladungs-Schlüssel (TPKEY1) automatisch mit deinem Konto verknüpft!");
-              } else if (v1Res && !v1Res.ok && v1Res.bootstrap_error_code) {
-                const ec = String(v1Res.bootstrap_error_code).toUpperCase();
-                if (ec === "TARGET_ACCOUNT_ALREADY_INITIALIZED") {
-                  showHudToast("⚠️ Dein Telegram-Konto ist bereits auf einem anderen Gerät eingerichtet. Bitte kopple dieses Gerät über dein Hauptgerät (QR / 6-Ziffern-Code).");
-                } else if (ec === "SHARED_PLACEHOLDER_ACCOUNT") {
-                  showHudToast("⚠️ Geteilte Multi-Geräte-Clubkarte kann nicht auf ein persönliches Telegram-Konto übertragen werden.");
-                } else if (ec === "MAX_ACTIVE_DEVICES_REACHED") {
-                  showHudToast("⚠️ Gerätelimit (4/4) auf deinem Telegram-Konto erreicht — lokale Verknüpfung abgebrochen.");
-                } else if (ec === "LINK_TELEGRAM_FAILED") {
-                  showHudToast("⚠️ Lokales Browser-Konto konnte nicht mit Telegram zusammengeführt werden.");
+              }
+              if (v1Res && v1Res.bootstrap_error_code) {
+                if (typeof window.notifyTelePortAccountLinkFailureClient === "function") {
+                  window.notifyTelePortAccountLinkFailureClient(v1Res, "tma_relogin");
+                }
+              } else if (v1Res && v1Res.ok) {
+                if (typeof window.clearTelePortAccountLinkErrorClient === "function") {
+                  window.clearTelePortAccountLinkErrorClient();
                 }
               }
               if (typeof syncDeviceOnboardingAutoCheckClient === "function") {
@@ -3325,6 +3337,11 @@
           }
         } else if (key === "sec") {
           state.accountSecurityOpen = isOpen;
+        } else if (key === "ref") {
+          state.accountReferralsOpen = isOpen;
+          if (isOpen && state.isAuthenticated) {
+            void loadAccountReferralsUiClient();
+          }
         } else if (key === "adv") {
           state.accountTgApiOpen = isOpen;
           if (isOpen) {
@@ -3388,9 +3405,14 @@
       let _lastAccountModalTriggerEl = null;
 
       function closeAccountModalClient(restoreFocus = true) {
+        if (window._tpRefConfirmResetTimer) {
+          clearTimeout(window._tpRefConfirmResetTimer);
+          window._tpRefConfirmResetTimer = null;
+        }
         if (typeof stopBotCodePollClient === "function") {
           stopBotCodePollClient();
         }
+        if (document.body) document.body.classList.remove("tp-acc-modal-open");
         const m = document.getElementById("modalRoot");
         if (m) tpClearElClient(m);
         if (typeof window._tpResetK3MagicDeferredClient === "function") {
@@ -3448,9 +3470,290 @@
         }
       }
 
+      function tpRefBlockReasonTextClient(code) {
+        const c = String(code || "").trim().toUpperCase();
+        if (c === "TRUSTED_DEVICE_REQUIRED") return "Einladungslinks können nur auf deinem Hauptgerät erstellt werden. Dieses Gerät ist nur zum Abspielen eingerichtet.";
+        if (c === "VOUCH_FROZEN") return "Dein Einladerecht ist vorübergehend pausiert, weil eine von dir eingeladene Person gesperrt wurde. Deine eigene Wiedergabe läuft normal weiter.";
+        if (c === "MAX_TRUST_DEPTH_REACHED") return "Du wurdest über eine Freundes-Einladung aufgenommen und kannst derzeit keine weiteren Personen einladen.";
+        if (c === "VOUCH_QUOTA_EXHAUSTED") return "Du hast dein Einladungs-Kontingent bereits vollständig genutzt.";
+        if (c === "ACCOUNT_NOT_ACTIVE") return "Dein Konto ist aktuell nicht aktiv.";
+        return "Einladungen sind auf diesem Gerät gerade nicht verfügbar.";
+      }
+
+      function renderAccountReferralsMountClient(data, errText) {
+        const mount = document.getElementById("tpAccRefMount");
+        if (!mount) return;
+        const prevRevTimer = window._tpRefConfirmResetTimer;
+        if (prevRevTimer) { clearTimeout(prevRevTimer); window._tpRefConfirmResetTimer = null; }
+        while (mount.firstChild) mount.removeChild(mount.firstChild);
+        const mk = (tag, cls, txt) => {
+          const el = document.createElement(tag);
+          if (cls) el.className = cls;
+          if (txt !== undefined && txt !== null) el.textContent = String(txt);
+          return el;
+        };
+        const refreshFocusCache = () => {
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            try { invalidateSpatialVisibleFocusablesCache(); } catch (_fe) {}
+          }
+        };
+        if (errText) {
+          mount.appendChild(mk("div", "tp-acc-feedback", errText));
+          refreshFocusCache();
+          return;
+        }
+        if (!data) {
+          mount.appendChild(mk("div", "tp-acc-card-desc", "Lade Einladungs-Status…"));
+          return;
+        }
+        const metaEl = document.getElementById("tpAccRefMeta");
+        if (metaEl) {
+          const q = Number(data.vouch_quota || 0);
+          const u = Number(data.used_count || 0);
+          metaEl.textContent = data.vouch_frozen ? "Pausiert" : (q >= 99 ? "Unbegrenzt" : (u + " / " + q));
+        }
+        const invites = Array.isArray(data.invites) ? data.invites : [];
+        if (data.can_invite || data.vouch_frozen || invites.length > 0) {
+          const info = mk("p", "tp-acc-card-desc", "Du bürgst für eingeladene Freunde: Wenn ein Gast gesperrt wird, wird dein Einladerecht vorübergehend pausiert.");
+          info.style.margin = "0 0 8px 0";
+          info.style.lineHeight = "1.45";
+          mount.appendChild(info);
+        }
+
+        if (window._tpLastCreatedReferralUrl) {
+          const box = mk("div", "tp-acc-card tp-ref-link-box");
+          box.appendChild(mk("div", "tp-acc-card-title", "Einladungslink erstellt (nur einmal sichtbar)"));
+          const inp = document.createElement("input");
+          inp.type = "text";
+          inp.readOnly = true;
+          inp.id = "tpAccRefCreatedUrlInp";
+          inp.className = "tma-input tp-acc-input";
+          inp.value = String(window._tpLastCreatedReferralUrl);
+          inp.style.marginTop = "6px";
+          box.appendChild(inp);
+          const btnRow = mk("div", "tp-ref-btn-row");
+          const copyBtn = mk("button", "btn green ui-inline", "Link kopieren");
+          copyBtn.type = "button";
+          copyBtn.id = "tpAccRefCopyBtn";
+          copyBtn.addEventListener("click", async () => {
+            let copied = false;
+            try {
+              if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+                await navigator.clipboard.writeText(inp.value);
+                copied = true;
+              }
+            } catch (_ce) {}
+            if (!copied) {
+              try {
+                inp.focus();
+                inp.select();
+                copied = Boolean(document.execCommand && document.execCommand("copy"));
+              } catch (_ce2) {}
+            }
+            if (copied) {
+              copyBtn.textContent = "Kopiert ✓";
+              if (typeof showHudToast === "function") showHudToast("Einladungslink kopiert!");
+              setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = "Link kopieren"; }, 2200);
+            } else {
+              inp.select();
+              if (typeof showHudToast === "function") showHudToast("Bitte den markierten Link manuell kopieren.");
+            }
+          });
+          const hideBtn = mk("button", "btn", "Ausblenden");
+          hideBtn.type = "button";
+          hideBtn.addEventListener("click", () => {
+            window._tpLastCreatedReferralUrl = "";
+            renderAccountReferralsMountClient(data, "");
+          });
+          btnRow.appendChild(copyBtn);
+          btnRow.appendChild(hideBtn);
+          box.appendChild(btnRow);
+          mount.appendChild(box);
+        }
+
+        if (data.can_invite) {
+          const form = mk("div", "tp-acc-field-group");
+          form.style.marginBottom = "10px";
+          const lblInp = document.createElement("input");
+          lblInp.type = "text";
+          lblInp.id = "tpAccRefLabelInp";
+          lblInp.className = "tma-input tp-acc-input";
+          lblInp.maxLength = 40;
+          lblInp.placeholder = "Name / Notiz für dich (optional)";
+          const btn = mk("button", "btn green ui-inline tp-acc-primary-cta", "Einladungslink erstellen (7 Tage gültig)");
+          btn.type = "button";
+          btn.id = "tpAccRefCreateBtn";
+          lblInp.addEventListener("keydown", (ev) => {
+            if (ev.isComposing || ev.keyCode === 229 || ev.key !== "Enter") return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+              jumpSpatialFocus(btn, false);
+              try { btn.focus({ preventScroll: true }); } catch (_fe) {}
+            } else {
+              void createAccountReferralUiClient(btn);
+            }
+          });
+          btn.addEventListener("click", () => { void createAccountReferralUiClient(btn); });
+          form.appendChild(lblInp);
+          form.appendChild(btn);
+          mount.appendChild(form);
+        } else {
+          const warn = mk("p", "tp-acc-card-desc tp-ref-warn" + (data.vouch_frozen ? " is-frozen" : ""), tpRefBlockReasonTextClient(data.block_reason));
+          mount.appendChild(warn);
+        }
+
+        if (invites.length === 0) {
+          if (data.can_invite) {
+            mount.appendChild(mk("div", "tp-acc-card-desc", "Noch keine Freundes-Einladungen erstellt."));
+          }
+          refreshFocusCache();
+          return;
+        }
+        const statusDe = { pending: "Offen", completed: "Eingelöst", revoked: "Widerrufen", expired: "Abgelaufen", burned: "Gesperrt" };
+        const statusCls = { pending: "is-open", completed: "is-used", revoked: "is-revoked", expired: "is-expired", burned: "is-revoked" };
+        const listWrap = mk("div", "tp-ref-list");
+        invites.forEach((inv) => {
+          const row = mk("div", "tp-acc-card tp-ref-row");
+          const left = mk("div", "");
+          left.style.minWidth = "0";
+          const labelTxt = inv.label_hint ? String(inv.label_hint) : "Freundes-Einladung";
+          left.appendChild(mk("div", "tp-acc-card-title", labelTxt));
+          const metaRow = mk("div", "tp-ref-row-meta");
+          const stKey = String(inv.status || "");
+          metaRow.appendChild(mk("span", "tp-ref-pill " + (statusCls[stKey] || "is-expired"), statusDe[stKey] || stKey));
+          const expStr = inv.expires_at_ms ? new Date(Number(inv.expires_at_ms)).toLocaleDateString("de-DE") : "";
+          if (expStr && stKey === "pending") {
+            metaRow.appendChild(mk("span", "tp-acc-card-desc", "gültig bis " + expStr));
+          }
+          left.appendChild(metaRow);
+          row.appendChild(left);
+          if (stKey === "pending") {
+            const revBtn = mk("button", "btn danger tp-ref-revoke-btn", "Widerrufen");
+            revBtn.type = "button";
+            revBtn.addEventListener("click", () => {
+              if (revBtn.dataset.confirm !== "1") {
+                revBtn.dataset.confirm = "1";
+                revBtn.textContent = "Sicher?";
+                if (window._tpRefConfirmResetTimer) clearTimeout(window._tpRefConfirmResetTimer);
+                window._tpRefConfirmResetTimer = setTimeout(() => {
+                  if (revBtn.isConnected && !revBtn.disabled) {
+                    revBtn.dataset.confirm = "";
+                    revBtn.textContent = "Widerrufen";
+                  }
+                }, 4000);
+                return;
+              }
+              revBtn.dataset.confirm = "";
+              void revokeAccountReferralUiClient(String(inv.invite_id || ""), revBtn);
+            });
+            row.appendChild(revBtn);
+          }
+          listWrap.appendChild(row);
+        });
+        mount.appendChild(listWrap);
+        refreshFocusCache();
+      }
+
+      async function loadAccountReferralsUiClient() {
+        const reqSeq = (window._tpRefLoadSeq = (window._tpRefLoadSeq || 0) + 1);
+        const kr = window.TelePortKeyring || null;
+        if (!kr || typeof kr.listMyReferrals !== "function") {
+          renderAccountReferralsMountClient(null, "Keyring ist noch nicht bereit.");
+          return;
+        }
+        renderAccountReferralsMountClient(null, "");
+        try {
+          const res = await kr.listMyReferrals();
+          if (reqSeq !== window._tpRefLoadSeq) return;
+          if (!res || !res.ok) {
+            renderAccountReferralsMountClient(null, "Einladungs-Status konnte nicht geladen werden.");
+            return;
+          }
+          renderAccountReferralsMountClient(res, "");
+        } catch (_e) {
+          if (reqSeq !== window._tpRefLoadSeq) return;
+          renderAccountReferralsMountClient(null, "Verbindungsfehler beim Laden der Einladungen.");
+        }
+      }
+      window.loadAccountReferralsUiClient = loadAccountReferralsUiClient;
+
+      async function createAccountReferralUiClient(btnEl) {
+        const kr = window.TelePortKeyring || null;
+        if (!kr || typeof kr.createReferralInvite !== "function") return;
+        const inp = document.getElementById("tpAccRefLabelInp");
+        const labelHint = inp ? String(inp.value || "").trim() : "";
+        const origLabel = btnEl ? btnEl.textContent : "";
+        if (btnEl) {
+          btnEl.disabled = true;
+          btnEl.textContent = "Erstelle Link…";
+        }
+        try {
+          const res = await kr.createReferralInvite({ labelHint: labelHint, expiresInDays: 7 });
+          if (!res || !res.ok || !res.url) {
+            if (typeof showHudToast === "function") showHudToast(tpRefBlockReasonTextClient(res && res.error));
+            return;
+          }
+          window._tpLastCreatedReferralUrl = String(res.url);
+          if (typeof showHudToast === "function") showHudToast("Freundes-Einladung erstellt!");
+          await loadAccountReferralsUiClient();
+          const copyBtn = document.getElementById("tpAccRefCopyBtn");
+          if (copyBtn && typeof copyBtn.focus === "function") {
+            if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+              jumpSpatialFocus(copyBtn, false);
+            }
+            try { copyBtn.focus({ preventScroll: true }); } catch (_fe) {}
+          }
+        } catch (_e) {
+          if (typeof showHudToast === "function") showHudToast("Einladungslink konnte nicht erstellt werden.");
+        } finally {
+          if (btnEl && btnEl.isConnected) {
+            btnEl.disabled = false;
+            btnEl.textContent = origLabel || "Einladungslink erstellen (7 Tage gültig)";
+          }
+        }
+      }
+
+      async function revokeAccountReferralUiClient(inviteId, btnEl) {
+        const kr = window.TelePortKeyring || null;
+        if (!kr || typeof kr.revokeReferralInvite !== "function") return;
+        if (btnEl) {
+          btnEl.disabled = true;
+          btnEl.textContent = "Widerrufe…";
+        }
+        try {
+          const res = await kr.revokeReferralInvite(inviteId);
+          if (res && res.ok) {
+            if (typeof showHudToast === "function") showHudToast("Einladung widerrufen.");
+            await loadAccountReferralsUiClient();
+            // Safe post-revoke focus target (never jump onto next item's destructive Widerrufen button!)
+            const safeFocusEl =
+              document.getElementById("tpAccRefCreateBtn") ||
+              document.getElementById("tpAccRefLabelInp") ||
+              document.querySelector("#tpAccRefDrawer > summary");
+            if (safeFocusEl) {
+              if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+                try { jumpSpatialFocus(safeFocusEl, false); } catch (_jf) {}
+              }
+              try { safeFocusEl.focus({ preventScroll: true }); } catch (_fe) {}
+            }
+          } else if (typeof showHudToast === "function") {
+            showHudToast("Einladung konnte nicht widerrufen werden.");
+          }
+        } catch (_e) {
+          if (typeof showHudToast === "function") showHudToast("Fehler beim Widerrufen.");
+        } finally {
+          if (btnEl && btnEl.isConnected) {
+            btnEl.disabled = false;
+            btnEl.textContent = "Widerrufen";
+          }
+        }
+      }
+
       function openAccountModal() {
         const m = document.getElementById("modalRoot");
         if (!m) return;
+        if (document.body) document.body.classList.add("tp-acc-modal-open");
         if (typeof closeSearchGenreDropdownOverlay === "function") {
           closeSearchGenreDropdownOverlay(false);
         }
@@ -3472,6 +3775,12 @@
         const activeTab = state.loginModalTab || "telegram";
         const passMode = (canCreateOrUpdateAccount && state.accountPasswordMode === "create") ? "create" : "login";
         const isSecOpen = Boolean(state.accountSecurityOpen);
+        const isRefOpen = Boolean(state.accountReferralsOpen);
+        if (isRefOpen) {
+          setTimeout(() => {
+            if (document.getElementById("tpAccRefMount")) void loadAccountReferralsUiClient();
+          }, 0);
+        }
         const isAdvOpen = Boolean(state.accountTgApiOpen);
         const isAltOpen = Boolean(state.accountAltMethodsOpen);
         const isHelpOpen = Boolean(state.accountHelpOpen || state.accountDiagOpen);
@@ -3584,6 +3893,8 @@
             '<button type="button" class="btn danger ui-inline tp-acc-logout-btn" onclick="logoutWebSession()">' + uiIcoClient("logout", "ui-ico-xs") + '<span>Abmelden</span></button>' +
           '</div>';
 
+          bodyHtml += '<div id="tpAccountLinkErrorMount">' + (typeof renderTeleportAccountLinkErrorBannerHtmlClient === "function" ? renderTeleportAccountLinkErrorBannerHtmlClient() : '') + '</div>';
+
           bodyHtml += accountOnboardingHtml;
 
           const kr = typeof window !== "undefined" ? window.TelePortKeyring : null;
@@ -3630,7 +3941,7 @@
               '<div class="tp-acc-field-group">' +
                 '<div class="tp-acc-card-title" style="font-size:13px">' + (u.hasPasswordAccount ? 'Username &amp; Passwort ändern' : 'Passwort-Zugang einrichten') + '</div>' +
                 ((isTelegramFreeBr && isLeafAccDevice) ? (
-                  '<p class="tp-acc-card-desc" style="color:#fde68a;line-height:1.45">Dieses Gerät ist ein Zweitgerät (Abspielgerät/Leaf). Zum Einrichten oder Ändern des Passwort-Zugangs öffne TelePort bitte auf deinem Hauptgerät (Trusted).</p>'
+                  '<p class="tp-acc-card-desc" style="color:#fde68a;line-height:1.45">Dieses Gerät ist nur zum Abspielen eingerichtet. Zum Einrichten oder Ändern des Passwort-Zugangs öffne TelePort bitte auf deinem Hauptgerät.</p>'
                 ) : (
                   '<p class="tp-acc-card-desc">' + (isTelegramFreeBr
                     ? 'Verschlüsselt deine Film-Schlüssel lokal im Browser — Passwort und Schlüssel verlassen dein Gerät nie im Klartext.'
@@ -3672,6 +3983,20 @@
                   '<div id="totpFeedback" class="tp-acc-feedback" style="color:#fbbf24"></div>' +
                 '</div>'
               )) +
+            '</div>' +
+          '</details>';
+
+          // Freunde einladen (Bürgschafts-System, Zero-Knowledge)
+          bodyHtml += '<details id="tpAccRefDrawer" class="tp-acc-drawer" ontoggle="onToggleAccountDrawerClient(\\'ref\\',this)"' + (isRefOpen ? ' open' : '') + '>' +
+            '<summary class="tp-acc-drawer-summary">' +
+              '<span class="ui-inline">' + uiIcoClient("user", "ui-ico-sm") + '<span>Freunde einladen (Bürgschaft)</span></span>' +
+              '<span class="tp-acc-drawer-summary-meta">' +
+                '<span id="tpAccRefMeta">Status</span>' +
+                '<span class="tp-acc-drawer-chevron" aria-hidden="true">▾</span>' +
+              '</span>' +
+            '</summary>' +
+            '<div class="tp-acc-drawer-body">' +
+              '<div id="tpAccRefMount">' + (isRefOpen ? '<div class="tp-acc-card-desc">Lade Einladungs-Status…</div>' : '') + '</div>' +
             '</div>' +
           '</details>';
 
@@ -3810,6 +4135,34 @@
             bodyHtml +
           '</div>' +
         '</div>');
+        const accCardEl = m.querySelector(".tp-acc-modal");
+        if (accCardEl && !accCardEl.dataset.tpArrowBound) {
+          accCardEl.dataset.tpArrowBound = "1";
+          accCardEl.addEventListener("keydown", (ev) => {
+            if (ev.key !== "ArrowDown" && ev.key !== "ArrowUp") return;
+            const focusables = Array.from(
+              accCardEl.querySelectorAll("summary, button:not(:disabled), input:not(:disabled):not([type='hidden'])")
+            ).filter((el) => {
+              if (!el || el.offsetParent === null) return false;
+              const det = el.closest("details");
+              if (det && !det.open && el.tagName !== "SUMMARY") return false;
+              return true;
+            });
+            if (focusables.length === 0) return;
+            const idx = focusables.indexOf(document.activeElement);
+            const nextIdx = idx < 0
+              ? (ev.key === "ArrowDown" ? 0 : focusables.length - 1)
+              : (ev.key === "ArrowDown" ? Math.min(focusables.length - 1, idx + 1) : Math.max(0, idx - 1));
+            if (nextIdx === idx) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            const nextEl = focusables[nextIdx];
+            if (typeof jumpSpatialFocus === "function") {
+              try { jumpSpatialFocus(nextEl, false); } catch (_jf) {}
+            }
+            try { nextEl.focus({ preventScroll: false }); } catch (_f) {}
+          });
+        }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }

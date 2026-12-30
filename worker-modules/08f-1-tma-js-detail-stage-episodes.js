@@ -35,8 +35,8 @@
               telegram_file_id: "tpv1:" + v1CatalogHit.mediaId,
               quality: v1Qual,
               codec: "E2E",
-              tags: "Teleport V1 Direct-Stream",
-              versionLabel: "Teleport V1 Direct-Stream",
+              tags: "TelePort V1 Direkt-Stream",
+              versionLabel: "TelePort V1 Direkt-Stream",
               _isTelePortV1Synthetic: true,
               _tpV1MediaId: v1CatalogHit.mediaId
             }];
@@ -1334,8 +1334,8 @@
             telegram_file_id: "tpv1:" + v1Hit.mediaId,
             quality: v1Qual,
             codec: "E2E",
-            tags: "Teleport V1 Direct-Stream",
-            versionLabel: "Teleport V1 Direct-Stream",
+            tags: "TelePort V1 Direkt-Stream",
+            versionLabel: "TelePort V1 Direkt-Stream",
             _isTelePortV1Synthetic: true,
             _tpV1MediaId: v1Hit.mediaId
           }] : []

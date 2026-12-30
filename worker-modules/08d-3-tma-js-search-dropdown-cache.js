@@ -465,7 +465,9 @@
       }
 
       // Klick auf das TelePort Logo -> Führt direkt zur Hauptseite
-      function goHome() {
+      function goHome(opts) {
+        const keepSearchFocus = Boolean(opts && opts.keepSearchFocus);
+        window._tpSwrLocalBootRendered = false;
         if (typeof cancelPendingLiveSearchClient === "function") cancelPendingLiveSearchClient();
         state.isSearchMode = false;
         state.searchQuery = "";
@@ -479,11 +481,11 @@
         state.currentCompanyName = "";
         state.genreId = "all";
         const inp = document.getElementById("searchInput");
-        if (inp) inp.value = "";
+        if (inp && !keepSearchFocus) inp.value = "";
         updateSearchClearBtnVisibility();
         if (typeof renderQuickFilterPillsBarClient === "function") renderQuickFilterPillsBarClient();
         closeSearchGenreDropdownOverlay();
-        collapseMobileSearchBarClient();
+        if (!keepSearchFocus) collapseMobileSearchBarClient();
         closeLightbox();
         if (typeof closeManualNoTmdbConfirmModalClient === "function") closeManualNoTmdbConfirmModalClient();
         if (typeof closeSubModalOverlayClient === "function") closeSubModalOverlayClient();
@@ -494,6 +496,20 @@
           if (mr) tpClearElClient(mr);
         }
         loadDiscover(state.type || "m", "all", "trend", "default");
+        if (keepSearchFocus && inp) {
+          const keepFn = () => {
+            try {
+              if (document.body.contains(inp) && !document.getElementById("modalRoot")?.firstElementChild) {
+                if (typeof setSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+                  setSpatialFocus(inp, false);
+                }
+                inp.focus({ preventScroll: true });
+              }
+            } catch (_kf) {}
+          };
+          keepFn();
+          setTimeout(keepFn, 0);
+        }
       }
 
       // Klick auf "Neu starten" -> Setzt auch alle aktiven Filter zurück und startet frisch auf der Hauptseite
@@ -662,11 +678,12 @@
 
       function clearSearchInput() {
         cancelPendingLiveSearchClient();
+        window._tpSwrLocalBootRendered = false;
         const inp = document.getElementById("searchInput");
         if (inp) inp.value = "";
         updateSearchClearBtnVisibility();
         updateSearchInstantHitCountClient(0, false);
-        state.searchFocused = false;
+        state.searchFocused = true;
         state.searchMatchedCollections = [];
         state.searchMatchedUniverses = [];
         state.searchMatchedPersons = [];
@@ -675,7 +692,24 @@
         state.searchEntitiesExpanded = false;
         document.body.classList.remove("search-active-dim");
         closeAutocomplete();
-        if (state.isSearchMode) goHome();
+        if (state.isSearchMode) {
+          goHome({ keepSearchFocus: true });
+          return;
+        }
+        if (inp) {
+          const keepEraseFocusFn = () => {
+            try {
+              if (document.body.contains(inp) && !document.getElementById("modalRoot")?.firstElementChild) {
+                if (typeof setSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+                  setSpatialFocus(inp, false);
+                }
+                inp.focus({ preventScroll: true });
+              }
+            } catch (_ef) {}
+          };
+          keepEraseFocusFn();
+          setTimeout(keepEraseFocusFn, 0);
+        }
       }
 
       let lastAutocompleteResponseCache = null;
@@ -2007,6 +2041,7 @@
           state.sort = "default";
         }
         state.isSearchMode = true;
+        window._tpSwrLocalBootRendered = false;
         state.searchQuery = q;
         state.startPage = 1;
         state.page = 1;
@@ -2036,12 +2071,13 @@
         if (!q || q.length < 2) {
           lastLiveAutocompleteAppliedKey = "";
           if (!q) {
+            const wasSearchFocused = Boolean(document.activeElement && document.activeElement.id === "searchInput");
             lastAutocompleteResponseCache = null;
             lastAutocompleteQueryCache = "";
             updateSearchInstantHitCountClient(0, false);
             closeAutocomplete();
             if (state.isSearchMode && typeof goHome === "function") {
-              goHome();
+              goHome({ keepSearchFocus: wasSearchFocused });
             }
             return;
           }

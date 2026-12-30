@@ -1372,11 +1372,12 @@
               }
             }, [tpUiIcoNodeClient("x", "ui-ico tp-close-ico")]);
 
+            const isTvSw = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
             const banner = tpElClient("div", {
               id: "tpSwUpdateBanner",
               role: "status",
               "aria-live": "polite",
-              style: "position:fixed;left:50%;transform:translateX(-50%);bottom:calc(12px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)));z-index:100250;display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center;max-width:calc(100vw - 24px);padding:8px 12px 8px 14px;border-radius:14px;background:rgba(15,23,42,0.96);border:1px solid rgba(56,189,248,0.45);box-shadow:0 12px 32px rgba(0,0,0,0.48);backdrop-filter:blur(12px);color:#f8fafc;font-size:12.5px;font-weight:700"
+              style: "position:fixed;left:50%;transform:translateX(-50%);bottom:calc(12px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)));z-index:100250;display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center;max-width:calc(100vw - 24px);padding:8px 12px 8px 14px;border-radius:14px;background:rgba(15,23,42,0.96);border:1px solid rgba(56,189,248,0.45);box-shadow:" + (isTvSw ? "none" : "0 12px 32px rgba(0,0,0,0.48)") + ";" + (isTvSw ? "" : "backdrop-filter:blur(12px);") + "color:#f8fafc;font-size:12.5px;font-weight:700"
             }, [
               tpElClient("span", {
                 "class": "ui-inline",
@@ -2072,6 +2073,15 @@
               if (window.TelePortKeyring && typeof window.TelePortKeyring.authenticateTmaSession === "function") {
                 const res = await window.TelePortKeyring.authenticateTmaSession(liveInitData);
                 if (isExplicitLogoutActiveClient() || authEpoch !== getClientAuthEpochClient()) return false;
+                if (res && res.bootstrap_error_code) {
+                  if (typeof window.notifyTelePortAccountLinkFailureClient === "function") {
+                    window.notifyTelePortAccountLinkFailureClient(res, "silent_401_reauth");
+                  }
+                } else if (res && res.ok) {
+                  if (typeof window.clearTelePortAccountLinkErrorClient === "function") {
+                    window.clearTelePortAccountLinkErrorClient();
+                  }
+                }
                 ok = Boolean(res && res.ok);
               }
               if (!ok && typeof refreshTmaSessionSingleFlight === "function") {
@@ -2355,7 +2365,8 @@
         overlay.setAttribute("role", "alertdialog");
         overlay.setAttribute("aria-modal", "true");
         overlay.setAttribute("aria-labelledby", "tpDeviceRevokedTitle");
-        overlay.style.cssText = "position:fixed;inset:0;z-index:9998;display:flex;align-items:center;justify-content:center;padding:max(20px,env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) max(20px,env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left));background:rgba(7,10,18,0.88);backdrop-filter:blur(8px)";
+        const isTvRev = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+        overlay.style.cssText = "position:fixed;inset:0;z-index:9998;display:flex;align-items:center;justify-content:center;padding:max(20px,env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) max(20px,env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left));background:rgba(7,10,18," + (isTvRev ? "0.96" : "0.88") + ")" + (isTvRev ? "" : ";backdrop-filter:blur(8px)");
 
         const card = document.createElement("div");
         card.className = "panel-box";

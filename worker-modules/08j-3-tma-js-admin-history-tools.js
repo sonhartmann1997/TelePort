@@ -3105,8 +3105,8 @@
                   '</div>'
                 ) : isLeafWebDevice ? (
                   '<div class="tp-keyring-section" style="border-color:rgba(251,191,36,0.45);background:rgba(251,191,36,0.08);display:flex;flex-direction:column;gap:8px">' +
-                    '<div style="font-size:12.5px;font-weight:800;color:#fbbf24">Leaf-Zweitgerät (0x01) — keine Weiter-Freigabe</div>' +
-                    '<div style="font-size:12px;color:var(--text);line-height:1.45">Dieses Gerät wurde als Zweitgerät gekoppelt und besitzt aus Sicherheitsgründen keinen Master-PSK (<code>user_psk</code>). Gib weitere Geräte über dein Hauptgerät frei — oder erzeuge auf dem neuen Gerät direkt einen <b>6-stelligen Code</b> und gib ihn im <b>Setup Studio</b> frei.</div>' +
+                    '<div style="font-size:12.5px;font-weight:800;color:#fbbf24">Abspielgerät — keine Weiter-Freigabe</div>' +
+                    '<div style="font-size:12px;color:var(--text);line-height:1.45">Dieses Gerät wurde nur zum Abspielen gekoppelt und kann aus Sicherheitsgründen keine weiteren Geräte freigeben. Gib weitere Geräte über dein Hauptgerät frei — oder erzeuge auf dem neuen Gerät direkt einen <b>6-stelligen Code</b> und gib ihn im <b>Setup Studio</b> frei.</div>' +
                   '</div>'
                 ) : (
                   '<div class="tp-keyring-section is-sky">' +
@@ -3704,6 +3704,34 @@
                 await window.TelePortKeyring.tryAutoHealFromTelegramTwoVault();
               } catch (_ahErr) {}
             }
+            if (
+              !(typeof isExplicitLogoutActiveClient === "function" && isExplicitLogoutActiveClient()) &&
+              !(typeof getClientAuthEpochClient === "function" && getClientAuthEpochClient() !== bootAuthEpoch) &&
+              !state.isAuthenticated &&
+              typeof window.TelePortKeyring.getSessionToken === "function" &&
+              String(window.TelePortKeyring.getSessionToken() || "").trim() &&
+              typeof apiFetchJson === "function"
+            ) {
+              try {
+                const meV1 = await apiFetchJson(API_BASE + "/auth/me", { method: "GET" });
+                if (
+                  !(typeof isExplicitLogoutActiveClient === "function" && isExplicitLogoutActiveClient()) &&
+                  !(typeof getClientAuthEpochClient === "function" && getClientAuthEpochClient() !== bootAuthEpoch) &&
+                  !state.isAuthenticated &&
+                  meV1 && meV1.ok && meV1.isAuthenticated && meV1.user
+                ) {
+                  state.isAuthenticated = true;
+                  state.hasInitData = Boolean(meV1.hasInitData);
+                  state.authUser = meV1.user;
+                  if (meV1.chatId) chatId = String(meV1.chatId);
+                  else if (meV1.user.v1UserHash) chatId = "v1:" + String(meV1.user.v1UserHash).slice(0, 12);
+                  if (typeof updateSyncBadge === "function") updateSyncBadge();
+                  if (document.getElementById("accountModalCloseBtn") && typeof openAccountModal === "function") {
+                    openAccountModal();
+                  }
+                }
+              } catch (_meV1Err) {}
+            }
             if (typeof updateHeaderVipBadgeClient === "function") {
               try { updateHeaderVipBadgeClient(); } catch (_vbErr) {}
             }
@@ -3793,6 +3821,11 @@
                   rawInitData = "";
                   rawLaunchToken = "";
                 }
+                if (state && state.authUser && state.authUser.isV1Session && !state.authUser.telegramId) {
+                  window._tpPreLinkBrAuthUser = Object.assign({}, state.authUser);
+                } else if (!window._tpAccountLinkErrorState) {
+                  window._tpPreLinkBrAuthUser = null;
+                }
                 state.isAuthenticated = true;
                 state.hasInitData = true;
                 state.authUser = r.user;
@@ -3808,6 +3841,15 @@
                   Promise.resolve(inviteFragTask).then(() => window.TelePortKeyring.authenticateWebSession(sessionToken)).then((_wsBoot) => {
                     if (_wsBoot && _wsBoot.ok && _wsBoot.bootstrapped_tag0) {
                       showHudToast("✅ Einladungs-Schlüssel (TPKEY1) automatisch mit deinem Konto verknüpft!");
+                    }
+                    if (_wsBoot && _wsBoot.bootstrap_error_code) {
+                      if (typeof window.notifyTelePortAccountLinkFailureClient === "function") {
+                        window.notifyTelePortAccountLinkFailureClient(_wsBoot, "boot_session");
+                      }
+                    } else if (_wsBoot && _wsBoot.ok) {
+                      if (typeof window.clearTelePortAccountLinkErrorClient === "function") {
+                        window.clearTelePortAccountLinkErrorClient();
+                      }
                     }
                     if (typeof syncDeviceOnboardingAutoCheckClient === "function") {
                       try { syncDeviceOnboardingAutoCheckClient(); } catch (_se2) {}
