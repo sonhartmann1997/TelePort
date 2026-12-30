@@ -1,10 +1,13 @@
 """TelePort Setup Studio — Diagnostics helpers: CSS, status pills, filters, German CLI error translator, live checks & STEPS."""
 
 import base64
+from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import os
 import re
+import stat
 import time
 import urllib.error
 import urllib.request
@@ -13,9 +16,16 @@ from typing import Dict, List, Optional, Tuple
 
 from studio_modules.helpers_core import (
     compute_user_hash_local,
+    extract_json_array_from_output,
     extract_json_object_from_output,
+    is_valid_github_repo,
     load_vault_secrets_0600,
+    normalize_github_repo,
+    redact_sensitive_log_text,
 )
+
+STUDIO_VERSION = "1.5.0"
+MAX_LOG_BUFFER_LINES = 2500
 
 STUDIO_CSS = """
 .tp-pill {
@@ -96,7 +106,85 @@ STUDIO_CSS = """
   font-size: 1.55em;
   font-weight: 800;
 }
+.tp-cloud-chip {
+  border-radius: 999px;
+  padding: 3px 9px;
+  min-height: 24px;
+  font-size: 0.8em;
+  font-weight: 700;
+  border: 1px solid color-mix(in srgb, var(--window-fg-color) 14%, transparent);
+  background-color: color-mix(in srgb, var(--window-fg-color) 6%, transparent);
+}
+.tp-cloud-chip-ok {
+  border-color: color-mix(in srgb, var(--success-color) 42%, transparent);
+  background-color: color-mix(in srgb, var(--success-color) 14%, transparent);
+  color: color-mix(in srgb, var(--success-color) 75%, var(--window-fg-color));
+}
+.tp-cloud-chip-warn {
+  border-color: color-mix(in srgb, var(--warning-color) 45%, transparent);
+  background-color: color-mix(in srgb, var(--warning-color) 16%, transparent);
+  color: color-mix(in srgb, var(--warning-color) 70%, var(--window-fg-color));
+}
+.tp-cloud-chip-muted {
+  opacity: 0.82;
+}
+.tp-drop-active {
+  outline: 2px dashed var(--accent-color);
+  outline-offset: -4px;
+}
+.tp-log-view {
+  font-size: 0.9em;
+  padding: 6px 8px;
+}
 """
+
+
+def normalize_color_scheme(value: object) -> str:
+    raw = str(value or "system").strip().lower()
+    if raw in ("light", "dark", "system"):
+        return raw
+    return "system"
+
+
+def classify_dropped_file_path(file_path: str) -> str:
+    """Classifies a file/directory dropped onto Setup Studio into vault_backup, catalog, repo_dir, or unknown."""
+    raw = str(file_path or "").strip()
+    if not raw:
+        return "unknown"
+    p = Path(raw)
+    name_l = p.name.lower()
+    if name_l.endswith(".tpvault.enc"):
+        return "vault_backup"
+    if p.suffix.lower() in (".ndjson", ".jsonl", ".json", ".csv", ".db", ".sqlite", ".sqlite3"):
+        return "catalog"
+    try:
+        if p.is_dir() and (p / "package.json").is_file() and (p / "worker-modules").is_dir():
+            return "repo_dir"
+    except OSError:
+        pass
+    return "unknown"
+
+
+def build_redacted_diagnostic_report(meta: dict, log_text: str, max_log_lines: int = 300) -> str:
+    """Builds a secret-redacted plain-text diagnostic snapshot for support or troubleshooting."""
+    m = meta if isinstance(meta, dict) else {}
+    lines: List[str] = [
+        f"=== TelePort Setup Studio v{STUDIO_VERSION} — Diagnosebericht ===",
+        f"Zeitpunkt: {time.strftime('%Y-%m-%d %H:%M:%S %Z')}",
+        f"Umgebung: {'Flatpak-Sandbox' if m.get('in_flatpak') else 'Lokal (Host)'}",
+        f"Worker-Ziel: {str(m.get('worker_host') or 'nicht gesetzt')}",
+        f"Datenbank: {str(m.get('db_name') or 'nicht gesetzt')}",
+        f"Cloudflare-Login: {str(m.get('cf_status') or 'unbekannt')}",
+        f"GitHub-Login: {str(m.get('gh_status') or 'unbekannt')}",
+        f"GitHub-Repo: {str(m.get('gh_repo') or 'nicht gesetzt')}",
+        f"System-Status: {str(m.get('ampel_summary') or 'ungeprüft')}",
+        "",
+        "--- Protokoll-Auszug (bereinigt) ---",
+    ]
+    raw_lines = [ln for ln in str(log_text or "").splitlines()]
+    tail = raw_lines[-max(1, int(max_log_lines)) :]
+    lines.extend(tail if tail else ["(Protokoll leer)"])
+    return redact_sensitive_log_text("\n".join(lines) + "\n")
 
 
 def normalize_admin_pubkey_b64u(raw: str) -> str:
@@ -620,10 +708,29 @@ def translate_teleport_cli_error(raw_output: str, fallback: str = "Aktion fehlge
             "ETIMEDOUT",
             "Zeitüberschreitung bei der Server-Antwort — bitte Internetverbindung prüfen und erneut versuchen.",
         ),
+        (
+            "BOT_TOKEN_" + "MISSING",
+            "Telegram-Bot-Token fehlt auf dem Server — bitte Schritt C (Zugangsdaten senden) prüfen.",
+        ),
+        (
+            "CODE: 10007",
+            "Der Cloudflare-Worker wurde noch nicht erstmals gestartet — er wird jetzt automatisch zuerst veröffentlicht.",
+        ),
+        (
+            "WRANGLER_SECRET_" + "PUT_FAILED",
+            "Cloudflare konnte mindestens einen geheimen Schlüssel nicht speichern — bitte Anmeldung & Worker-Name prüfen.",
+        ),
+        (
+            "D1_DATABASE_" + "NOT_FOUND",
+            "Die D1-Datenbank wurde im Cloudflare-Konto nicht gefunden — bitte Datenbanknamen prüfen.",
+        ),
     )
     for token, msg in rules:
         if token in upper:
             return msg
+
+    if "UNAUTHORIZED" in upper and ("TELEGRAM" in upper or "SETWEBHOOK" in upper or "BOT" in upper):
+        return "Telegram hat den Bot-Token abgelehnt (401 Unauthorized) — bitte Bot-Token von @BotFather prüfen."
 
     try:
         parsed = extract_json_object_from_output(txt)
@@ -641,6 +748,444 @@ def translate_teleport_cli_error(raw_output: str, fallback: str = "Aktion fehlge
     if first_err:
         return f"{fallback} ({first_err[:140]})"
     return fallback
+
+
+_RE_ANSI_CSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _strip_ansi(raw_text: str) -> str:
+    return _RE_ANSI_CSI.sub("", str(raw_text or ""))
+
+
+def is_d1_daily_write_quota_output(raw_text: str) -> bool:
+    """Returns True if CLI/Worker output indicates Cloudflare D1 free-tier daily row write quota exhaustion."""
+    txt = _strip_ansi(raw_text).lower()
+    if not txt:
+        return False
+    return bool(
+        "d1_daily_write_limit_exceeded" in txt
+        or "daily row write limit" in txt
+        or "free tier daily row write limit" in txt
+        or "exceeded d1's free tier" in txt
+        or re.search(r"\bcode:\s*7500\b", txt)
+    )
+
+
+def is_worker_not_deployed_yet_error(raw_text: str) -> bool:
+    """Returns True if `wrangler secret put` failed because the Worker script has not been deployed yet."""
+    txt = _strip_ansi(raw_text).lower()
+    if not txt:
+        return False
+    return bool(
+        re.search(r"\bcode:\s*10007\b", txt)
+        or "script not found" in txt
+        or "workers.api.error.script_not_found" in txt
+        or ("worker" in txt and ("does not exist" in txt or "not found" in txt) and "secret" in txt)
+    )
+
+
+REQUIRED_GITHUB_APK_SECRETS: Tuple[str, ...] = (
+    "ANDROID_KEYSTORE_BASE64",
+    "ANDROID_KEYSTORE_PASSWORD",
+    "ANDROID_KEY_ALIAS",
+    "ANDROID_KEY_PASSWORD",
+)
+
+_RE_EMAIL = re.compile(r"\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+_RE_CF_ACCOUNT_ROW = re.compile(r"[│|]\s*([^│|\n]+?)\s*[│|]\s*([0-9a-fA-F]{32})\s*[│|]")
+
+
+def _read_small_owned_text_nofollow(file_path: Path, max_bytes: int = 65536) -> Optional[str]:
+    """Reads a small regular file owned by current user without following symlinks (metadata hints only)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(file_path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return None
+        if st.st_size > max_bytes:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return fh.read(max_bytes).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def detect_local_auth_hints(
+    home_dir: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Dict[str, dict]:
+    """Fast (<1ms) non-secret local metadata hint for Cloudflare Wrangler & GitHub CLI sessions.
+
+    Never captures or returns any OAuth token or API token secret value.
+    """
+    home = Path(home_dir) if home_dir is not None else Path.home()
+    env_map = env if env is not None else os.environ
+
+    # --- Cloudflare Wrangler local hint ---
+    cf_hint: Dict[str, object] = {"hint": "none", "auth_mode": ""}
+    if str(env_map.get("CLOUDFLARE_API_TOKEN") or "").strip():
+        cf_hint = {"hint": "likely_logged_in", "auth_mode": "api_token"}
+    else:
+        xdg_cfg = Path(str(env_map.get("XDG_CONFIG_HOME") or "").strip() or (home / ".config"))
+        wrangler_candidates = (
+            xdg_cfg / ".wrangler" / "config" / "default.toml",
+            home / ".config" / ".wrangler" / "config" / "default.toml",
+            home / ".wrangler" / "config" / "default.toml",
+        )
+        for cand in wrangler_candidates:
+            txt = _read_small_owned_text_nofollow(cand)
+            if not txt:
+                continue
+            has_oauth_key = bool(re.search(r"^\s*oauth_token\s*=\s*\"[^\"]+\"", txt, re.MULTILINE))
+            if not has_oauth_key:
+                continue
+            exp_m = re.search(r"^\s*expiration_time\s*=\s*\"([^\"]+)\"", txt, re.MULTILINE)
+            expired = False
+            if exp_m:
+                try:
+                    raw_ts = exp_m.group(1).strip().replace("Z", "+00:00")
+                    exp_dt = datetime.fromisoformat(raw_ts)
+                    if exp_dt.tzinfo is None:
+                        exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                    # Note: Wrangler auto-refreshes via refresh_token if present; only mark likely_expired without refresh_token
+                    has_refresh = bool(re.search(r"^\s*refresh_token\s*=\s*\"[^\"]+\"", txt, re.MULTILINE))
+                    if exp_dt <= datetime.now(timezone.utc) and not has_refresh:
+                        expired = True
+                except Exception:
+                    pass
+            cf_hint = {
+                "hint": "likely_expired" if expired else "likely_logged_in",
+                "auth_mode": "oauth",
+            }
+            break
+
+    # --- GitHub CLI (gh) local hint ---
+    gh_hint: Dict[str, object] = {"hint": "none", "account": ""}
+    if str(env_map.get("GH_TOKEN") or env_map.get("GITHUB_TOKEN") or "").strip():
+        gh_hint = {"hint": "likely_logged_in", "account": ""}
+    else:
+        xdg_cfg = Path(str(env_map.get("XDG_CONFIG_HOME") or "").strip() or (home / ".config"))
+        gh_candidates = (
+            home / ".config" / "gh" / "hosts.yml",
+            xdg_cfg / "gh" / "hosts.yml",
+        )
+        seen_gh: set = set()
+        for gh_hosts in gh_candidates:
+            key_p = str(gh_hosts)
+            if key_p in seen_gh:
+                continue
+            seen_gh.add(key_p)
+            txt = _read_small_owned_text_nofollow(gh_hosts)
+            if txt and re.search(r"^\s*github\.com\s*:", txt, re.MULTILINE):
+                # Extract non-secret user handle inside github.com block (never read oauth_token!)
+                in_gh = False
+                user_handle = ""
+                has_any_entry = False
+                for line in txt.splitlines():
+                    if re.match(r"^\S", line):
+                        in_gh = line.strip().startswith("github.com:")
+                        continue
+                    if not in_gh:
+                        continue
+                    m_u = re.match(r"^\s+user\s*:\s*([A-Za-z0-9_.-]+)\s*$", line)
+                    if m_u:
+                        user_handle = m_u.group(1)
+                        has_any_entry = True
+                    elif re.match(r"^\s+(?:oauth_token|users)\s*:", line):
+                        has_any_entry = True
+                if has_any_entry or user_handle:
+                    gh_hint = {"hint": "likely_logged_in", "account": user_handle}
+                    break
+
+    return {"cloudflare": cf_hint, "github": gh_hint}
+
+
+def parse_wrangler_whoami_output(rc: int, raw_output: str) -> Dict[str, object]:
+    """Parses `npx -y wrangler whoami` output into structured auth/account state."""
+    txt = _strip_ansi(raw_output)
+    low = txt.lower()
+    if rc == -1 or "befehl konnte nicht gestartet werden" in low or ("enoent" in low and "npx" in low):
+        return {
+            "status": "missing_cli",
+            "logged_in": False,
+            "auth_mode": "",
+            "email": "",
+            "accounts": [],
+            "multi_account": False,
+            "detail": "Node.js / Wrangler CLI nicht gefunden",
+        }
+
+    is_not_logged = (
+        "you are not authenticated" in low
+        or "not authenticated" in low
+        or "you are not logged in" in low
+        or "please run `wrangler login`" in low
+        or "run `wrangler login`" in low
+    )
+    is_expired = (
+        "token has expired" in low
+        or "authentication error" in low
+        or "invalid access token" in low
+        or "unable to authenticate request" in low
+    )
+
+    accounts: List[Dict[str, str]] = []
+    seen_ids: set = set()
+    for m in _RE_CF_ACCOUNT_ROW.finditer(txt):
+        acc_name = m.group(1).strip()
+        acc_id = m.group(2).strip().lower()
+        if acc_name.lower() in ("account name", "name") or acc_id in seen_ids:
+            continue
+        seen_ids.add(acc_id)
+        accounts.append({"name": acc_name, "id": acc_id})
+
+    email_m = re.search(
+        r"associated\s+with\s+the\s+email\s+['\"]?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})['\"]?",
+        txt,
+        re.IGNORECASE,
+    )
+    email = email_m.group(1) if email_m else ""
+    if not email and "you are logged in" in low:
+        em2 = _RE_EMAIL.search(txt)
+        if em2:
+            email = em2.group(1)
+
+    auth_mode = ""
+    if "api token" in low:
+        auth_mode = "api_token"
+    elif "oauth token" in low or email:
+        auth_mode = "oauth"
+
+    if rc == 0 and not is_not_logged and not is_expired and ("you are logged in" in low or bool(accounts)):
+        return {
+            "status": "logged_in",
+            "logged_in": True,
+            "auth_mode": auth_mode or "oauth",
+            "email": email,
+            "accounts": accounts,
+            "multi_account": len(accounts) > 1,
+            "detail": "",
+        }
+    if is_expired:
+        return {
+            "status": "expired",
+            "logged_in": False,
+            "auth_mode": auth_mode,
+            "email": email,
+            "accounts": [],
+            "multi_account": False,
+            "detail": "Cloudflare-Sitzung abgelaufen — bitte neu anmelden",
+        }
+    if is_not_logged:
+        return {
+            "status": "logged_out",
+            "logged_in": False,
+            "auth_mode": "",
+            "email": "",
+            "accounts": [],
+            "multi_account": False,
+            "detail": "Nicht bei Cloudflare angemeldet",
+        }
+    first_ln = next((ln.strip() for ln in txt.splitlines() if ln.strip()), "")
+    return {
+        "status": "error",
+        "logged_in": False,
+        "auth_mode": "",
+        "email": "",
+        "accounts": [],
+        "multi_account": False,
+        "detail": first_ln[:140] or "Cloudflare-Status konnte nicht geprüft werden",
+    }
+
+
+def parse_gh_auth_status_output(rc: int, raw_output: str) -> Dict[str, object]:
+    """Parses `gh auth status` output (single or multi-account) including token scopes."""
+    txt = _strip_ansi(raw_output)
+    low = txt.lower()
+    if rc == -1 or "befehl konnte nicht gestartet werden" in low or ("not found" in low and "gh" in low and rc != 0):
+        return {
+            "status": "missing_cli",
+            "logged_in": False,
+            "account": "",
+            "scopes": [],
+            "missing_scopes": [],
+            "detail": "GitHub CLI (gh) nicht gefunden",
+        }
+
+    is_expired = (
+        "token in" in low and "is invalid" in low
+    ) or "re-authenticate" in low or "failed to log in" in low
+    is_logged_out = (
+        "you are not logged into any github hosts" in low
+        or "not logged into any github hosts" in low
+        or ("not logged in" in low and "logged in to github.com" not in low)
+    )
+
+    # Split per-account sections (gh >= 2.40 supports multiple accounts with "Active account: true")
+    blocks: List[str] = []
+    cur: List[str] = []
+    for line in txt.splitlines():
+        if re.search(r"logged in to\s+\S+", line, re.IGNORECASE):
+            if cur:
+                blocks.append("\n".join(cur))
+            cur = [line]
+        elif cur:
+            cur.append(line)
+    if cur:
+        blocks.append("\n".join(cur))
+
+    chosen_block = ""
+    for blk in blocks:
+        if re.search(r"active\s+account\s*:\s*true", blk, re.IGNORECASE):
+            chosen_block = blk
+            break
+    if not chosen_block and blocks:
+        chosen_block = blocks[0]
+
+    acct = ""
+    scopes: List[str] = []
+    if chosen_block:
+        m_acc = re.search(
+            r"logged in to\s+\S+\s+(?:account|as)\s+([A-Za-z0-9_.-]+)",
+            chosen_block,
+            re.IGNORECASE,
+        )
+        if m_acc:
+            acct = m_acc.group(1)
+        m_sc = re.search(r"token\s+scopes\s*:\s*(.+)$", chosen_block, re.IGNORECASE | re.MULTILINE)
+        if m_sc:
+            raw_sc = m_sc.group(1).strip()
+            if raw_sc and raw_sc.lower() != "none":
+                for tok in re.split(r"[\s,]+", raw_sc):
+                    clean_sc = tok.strip().strip("'\"`")
+                    if clean_sc and clean_sc not in scopes:
+                        scopes.append(clean_sc)
+
+    check_low = chosen_block.lower() if chosen_block else low
+    is_block_expired = (
+        ("token in" in check_low and "is invalid" in check_low)
+        or "re-authenticate" in check_low
+        or "failed to log in" in check_low
+    )
+
+    if rc == 0 and chosen_block and not is_block_expired and not is_logged_out:
+        missing_scopes: List[str] = []
+        if scopes:
+            low_scopes = {s.lower() for s in scopes}
+            if "repo" not in low_scopes:
+                missing_scopes.append("repo")
+            if "workflow" not in low_scopes:
+                missing_scopes.append("workflow")
+        if missing_scopes:
+            return {
+                "status": "missing_scopes",
+                "logged_in": True,
+                "account": acct,
+                "scopes": scopes,
+                "missing_scopes": missing_scopes,
+                "detail": f"Fehlende GitHub-Berechtigung(en): {', '.join(missing_scopes)}",
+            }
+        return {
+            "status": "logged_in",
+            "logged_in": True,
+            "account": acct,
+            "scopes": scopes,
+            "missing_scopes": [],
+            "detail": "",
+        }
+
+    if is_expired:
+        return {
+            "status": "expired",
+            "logged_in": False,
+            "account": acct,
+            "scopes": [],
+            "missing_scopes": [],
+            "detail": "GitHub-Anmeldung abgelaufen oder ungültig",
+        }
+    return {
+        "status": "logged_out",
+        "logged_in": False,
+        "account": "",
+        "scopes": [],
+        "missing_scopes": [],
+        "detail": "Nicht bei GitHub angemeldet",
+    }
+
+
+def parse_gh_secret_names_output(rc: int, raw_output: str) -> Optional[List[str]]:
+    """Parses `gh secret list --json name` (or tabular fallback) into a sorted list of secret names."""
+    if rc != 0:
+        return None
+    txt = _strip_ansi(raw_output).strip()
+    if not txt:
+        return []
+    if "[" in txt:
+        try:
+            arr = extract_json_array_from_output(txt)
+            names = sorted(
+                {
+                    str(it.get("name") or "").strip()
+                    for it in arr
+                    if isinstance(it, dict) and str(it.get("name") or "").strip()
+                }
+            )
+            return names
+        except Exception:
+            pass
+    # Fallback: tab/space separated `SECRET_NAME\t2026-...`
+    names_set: set = set()
+    for line in txt.splitlines():
+        parts = line.strip().split()
+        if not parts:
+            continue
+        cand = parts[0].strip()
+        if re.fullmatch(r"[A-Z0-9_]{3,128}", cand) and cand != "NAME":
+            names_set.add(cand)
+    return sorted(names_set)
+
+
+def pick_best_teleport_github_repo(repos_json: object, current_user: str = "") -> str:
+    """Picks the most likely TelePort repository (owner/repo) from `gh repo list --json nameWithOwner,isFork,pushedAt`."""
+    if not isinstance(repos_json, list):
+        return ""
+    cur_u = str(current_user or "").strip().lower()
+    candidates: List[Tuple[int, int, str, str]] = []
+    for item in repos_json:
+        if not isinstance(item, dict):
+            continue
+        slug = normalize_github_repo(str(item.get("nameWithOwner") or ""))
+        if not is_valid_github_repo(slug):
+            continue
+        owner, repo = slug.split("/", 1)
+        repo_l = repo.lower()
+        if "teleport" not in repo_l:
+            continue
+        exact_rank = 0 if repo_l == "teleport" else 1
+        owner_rank = 0 if (cur_u and owner.lower() == cur_u) else 1
+        pushed = str(item.get("pushedAt") or "")
+        candidates.append((owner_rank, exact_rank, pushed, slug))
+    if not candidates:
+        return ""
+    # Prefer own account, exact name "TelePort", and most recently pushed
+    candidates.sort(key=lambda t: (t[0], t[1], "" if not t[2] else "0" + t[2]), reverse=False)
+    # Re-sort with pushed descending within same (owner_rank, exact_rank)
+    best_group = [c for c in candidates if (c[0], c[1]) == (candidates[0][0], candidates[0][1])]
+    best_group.sort(key=lambda t: t[2], reverse=True)
+    return best_group[0][3]
 
 
 def check_worker_health_live(

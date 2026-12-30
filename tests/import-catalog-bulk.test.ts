@@ -13,6 +13,7 @@
  *    chunk SHA-256 verification, checkpoint resume after failure, and post-import count check.
  */
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -32,6 +33,7 @@ import {
   getDefaultIdMapOut,
   getDefaultOutDir,
   parseBulkImportCliArgs,
+  promoteCompletedChunksIntoDeltaState,
   runBulkCatalogImport,
   writeExclusiveFile0600,
 } from '../scripts/import-catalog-bulk';
@@ -1302,6 +1304,422 @@ async function main() {
         delete process.env.XDG_STATE_HOME;
       } else {
         process.env.XDG_STATE_HOME = prevXdgState;
+      }
+    }
+
+    // ========================================================================
+    // 9. Delta Allowlist Skip, Partial Chunk State Promotion, Pack-Mode Guard & Studio Python Helpers
+    // ========================================================================
+    const prevPepper = process.env.USER_ID_PEPPER;
+    try {
+      process.env.USER_ID_PEPPER = 'regression-pepper-allowlist-delta-test-2026';
+
+      // 9a. zk_source_allowlist MUST NOT re-emit unchanged refs on delta updates once zkAllowlistSynced=true
+      const allowStatePath = path.join(tmpBase, 'allow-delta-state.json');
+      const allowIn1 = path.join(tmpBase, 'allow-in-1.ndjson');
+      fs.writeFileSync(
+        allowIn1,
+        [
+          JSON.stringify({
+            media_id: 'm_701',
+            tmdb_id: 701,
+            media_type: 'movie',
+            meta: { title: 'Allow Film 1', year: 2022 },
+            sources: {
+              sources: [{ source_id: 's701', file_id: 'tg_export_-1002222333444_101' }],
+            },
+          }),
+          JSON.stringify({
+            media_id: 'm_702',
+            tmdb_id: 702,
+            media_type: 'movie',
+            meta: { title: 'Allow Film 2', year: 2023 },
+            sources: {
+              sources: [{ source_id: 's702', file_id: 'tg_export_-1002222333444_102' }],
+            },
+          }),
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      const allowRes1 = await runBulkCatalogImport({
+        inputPath: allowIn1,
+        format: 'ndjson',
+        outDir: path.join(tmpBase, 'allow-out-1'),
+        keyVersion: 1,
+        startRevision: 1,
+        dryRun: false,
+        mapInvalidIds: false,
+        maxRowsPerChunk: 500,
+        maxChunkBytes: 9_500_000,
+        stateFilePath: allowStatePath,
+        packSeasons: true,
+        appKeyBytes: appKey,
+        repoRoot: process.cwd(),
+      });
+      assert.equal(allowRes1.manifest.allowlistRows, 2, 'Initial import must seed all 2 zk_source_allowlist refs');
+      const allowOut1Sql = allowRes1.manifest.chunks
+        .map((c) => fs.readFileSync(path.join(tmpBase, 'allow-out-1', c.file), 'utf8'))
+        .join('\n');
+      const firstAllowIdx = allowOut1Sql.indexOf('INSERT OR IGNORE INTO zk_source_allowlist');
+      const firstSourceIdx = allowOut1Sql.indexOf('INSERT INTO media_sources');
+      assert.ok(firstAllowIdx >= 0 && firstSourceIdx >= 0, 'Both zk_source_allowlist and media_sources inserts must exist');
+      assert.ok(
+        firstAllowIdx < firstSourceIdx,
+        'zk_source_allowlist must be emitted BEFORE media_sources so partial uploads are immediately playable'
+      );
+      const savedAllowState = JSON.parse(fs.readFileSync(allowStatePath, 'utf8'));
+      assert.equal(savedAllowState.zkAllowlistSynced, true);
+      assert.equal(savedAllowState.packSeasons, true);
+
+      // Delta update: 2 unchanged + 1 new movie -> ONLY 1 allowlist row emitted!
+      const allowIn2 = path.join(tmpBase, 'allow-in-2.ndjson');
+      fs.writeFileSync(
+        allowIn2,
+        [
+          fs.readFileSync(allowIn1, 'utf8').trim(),
+          JSON.stringify({
+            media_id: 'm_703',
+            tmdb_id: 703,
+            media_type: 'movie',
+            meta: { title: 'Allow Film 3', year: 2026 },
+            sources: {
+              sources: [{ source_id: 's703', file_id: 'tg_export_-1002222333444_103' }],
+            },
+          }),
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      const allowRes2 = await runBulkCatalogImport({
+        inputPath: allowIn2,
+        format: 'ndjson',
+        outDir: path.join(tmpBase, 'allow-out-2'),
+        keyVersion: 1,
+        startRevision: 10,
+        dryRun: false,
+        mapInvalidIds: false,
+        maxRowsPerChunk: 500,
+        maxChunkBytes: 9_500_000,
+        stateFilePath: allowStatePath,
+        packSeasons: true,
+        appKeyBytes: appKey,
+        repoRoot: process.cwd(),
+      });
+      assert.equal(allowRes2.manifest.catalogRows, 1);
+      assert.equal(allowRes2.manifest.sourcesRows, 1);
+      assert.equal(allowRes2.manifest.skippedUnchangedRows, 4, '2 catalog + 2 sources unchanged must be skipped');
+      assert.equal(allowRes2.manifest.allowlistRows, 1, 'Delta run must emit allowlist ONLY for the 1 newly added source');
+
+      // Legacy state file without zkAllowlistSynced MUST perform 1-time full allowlist seed safely
+      const legacyStatePath = path.join(tmpBase, 'legacy-no-allowlist-flag.json');
+      const legacyRaw = JSON.parse(fs.readFileSync(allowStatePath, 'utf8'));
+      delete legacyRaw.zkAllowlistSynced;
+      fs.writeFileSync(legacyStatePath, JSON.stringify(legacyRaw), { mode: 0o600 });
+      const legacyRes = await runBulkCatalogImport({
+        inputPath: allowIn2,
+        format: 'ndjson',
+        outDir: path.join(tmpBase, 'allow-out-legacy'),
+        keyVersion: 1,
+        startRevision: 20,
+        dryRun: true,
+        mapInvalidIds: false,
+        maxRowsPerChunk: 500,
+        maxChunkBytes: 9_500_000,
+        stateFilePath: legacyStatePath,
+        packSeasons: true,
+        appKeyBytes: appKey,
+        repoRoot: process.cwd(),
+      });
+      assert.equal(legacyRes.manifest.catalogRows, 0, 'Unchanged catalog rows stay skipped');
+      assert.equal(legacyRes.manifest.allowlistRows, 3, 'Legacy state without zkAllowlistSynced seeds all 3 allowlist refs once');
+
+      // 9b. Partial chunk state promotion: pausing after chunk 0001.sql persists its entries in stateFile
+      const partialStatePath = path.join(tmpBase, 'partial-state.json');
+      const partialPendingPath = path.join(tmpBase, 'partial-pending.json');
+      const partialOutDir = path.join(tmpBase, 'partial-out');
+      const partialRes1 = await runBulkCatalogImport({
+        inputPath: allowIn2,
+        format: 'ndjson',
+        outDir: partialOutDir,
+        keyVersion: 1,
+        startRevision: 1,
+        dryRun: false,
+        mapInvalidIds: false,
+        maxRowsPerChunk: 2,
+        maxChunkBytes: 9_500_000,
+        stateFilePath: partialStatePath,
+        pendingStateOutPath: partialPendingPath,
+        packSeasons: true,
+        appKeyBytes: appKey,
+        repoRoot: process.cwd(),
+      });
+      assert.ok(partialRes1.manifest.chunkCount >= 3, 'Should split into multiple chunks');
+      assert.equal(fs.existsSync(partialStatePath), false, 'stateFile must not be written before upload confirmation');
+      const promo = promoteCompletedChunksIntoDeltaState(
+        partialStatePath,
+        partialPendingPath,
+        ['0001.sql'],
+        false
+      );
+      assert.equal(promo.promotedEntries, 3, 'Chunk 0001.sql batched all 3 catalog state keys');
+      const afterPartialDry = await runBulkCatalogImport({
+        inputPath: allowIn2,
+        format: 'ndjson',
+        outDir: path.join(tmpBase, 'partial-out-2'),
+        keyVersion: 1,
+        startRevision: 100,
+        dryRun: true,
+        mapInvalidIds: false,
+        maxRowsPerChunk: 2,
+        maxChunkBytes: 9_500_000,
+        stateFilePath: partialStatePath,
+        packSeasons: true,
+        appKeyBytes: appKey,
+        repoRoot: process.cwd(),
+      });
+      assert.equal(afterPartialDry.manifest.skippedUnchangedRows, 3, 'Entries from promoted 0001.sql must be skipped on next run');
+      assert.equal(afterPartialDry.manifest.catalogRows, 0, 'Already-uploaded catalog rows from 0001.sql must not be re-exported');
+      assert.equal(afterPartialDry.manifest.sourcesRows, 3, 'Only unuploaded sources rows must remain');
+
+      // 9c. deltaPackModeMismatch detection when flipping packSeasons true -> false on TV show
+      const tvPackState = path.join(tmpBase, 'tv-pack-state.json');
+      await runBulkCatalogImport({
+        inputPath: packedInput,
+        format: 'ndjson',
+        outDir: path.join(tmpBase, 'tv-pack-1'),
+        keyVersion: 1,
+        startRevision: 1,
+        dryRun: false,
+        mapInvalidIds: false,
+        maxRowsPerChunk: 500,
+        maxChunkBytes: 9_500_000,
+        stateFilePath: tvPackState,
+        packSeasons: true,
+        appKeyBytes: appKey,
+        repoRoot: process.cwd(),
+      });
+      const tvMismatchDry = await runBulkCatalogImport({
+        inputPath: packedInput,
+        format: 'ndjson',
+        outDir: path.join(tmpBase, 'tv-pack-2'),
+        keyVersion: 1,
+        startRevision: 10,
+        dryRun: true,
+        mapInvalidIds: false,
+        maxRowsPerChunk: 500,
+        maxChunkBytes: 9_500_000,
+        stateFilePath: tvPackState,
+        packSeasons: false,
+        appKeyBytes: appKey,
+        repoRoot: process.cwd(),
+      });
+      assert.equal(tvMismatchDry.manifest.deltaPackModeMismatch, true, 'Flipping packSeasons must set deltaPackModeMismatch=true');
+
+      // 9d. Python Setup Studio helpers: delta state inspection, partial promotion, migration column parser, quota/fresh-worker detection
+      const pyTestScript = `
+import json, os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, os.path.abspath("tools/teleport-setup-flatpak/app"))
+from studio_modules.helpers_core import (
+    inspect_local_delta_state,
+    promote_delta_state_from_pending,
+    parse_add_column_statement,
+    extract_table_columns_from_create_sql,
+)
+from studio_modules.helpers_diagnostics import (
+    is_d1_daily_write_quota_output,
+    is_worker_not_deployed_yet_error,
+    translate_teleport_cli_error,
+    detect_local_auth_hints,
+    parse_wrangler_whoami_output,
+    parse_gh_auth_status_output,
+    parse_gh_secret_names_output,
+    pick_best_teleport_github_repo,
+    normalize_color_scheme,
+    classify_dropped_file_path,
+    build_redacted_diagnostic_report,
+)
+
+with tempfile.TemporaryDirectory() as td:
+    st_path = Path(td) / "state.json"
+    pend_path = Path(td) / "pending.json"
+    assert inspect_local_delta_state(str(st_path))["entry_count"] == 0
+    # Legacy state without explicit packSeasons -> inferred from src:tv_1:1:0
+    st_path.write_text(json.dumps({"version": 1, "updatedAtMs": 1, "entries": {"cat:tv_1": "a", "src:tv_1:1:0": "b"}}))
+    info = inspect_local_delta_state(str(st_path))
+    assert info["entry_count"] == 2 and info["pack_seasons"] is True and info["zk_allowlist_synced"] is False
+
+    # Partial promotion + full commit stripping chunkStateKeys
+    pend_path.write_text(json.dumps({
+        "version": 1, "updatedAtMs": 2, "packSeasons": True, "zkAllowlistSynced": True,
+        "entries": {"cat:tv_1": "a", "src:tv_1:1:0": "b", "cat:m_9": "c", "cat:m_10": "d"},
+        "chunkStateKeys": {"0001.sql": ["cat:m_9"], "0002.sql": ["cat:m_10"]},
+    }))
+    p1, r1 = promote_delta_state_from_pending(str(st_path), str(pend_path), ["0001.sql"], full_commit=False)
+    assert p1 == 1 and r1 == 0
+    mid = json.loads(st_path.read_text())
+    assert "cat:m_9" in mid["entries"] and "cat:m_10" not in mid["entries"] and "chunkStateKeys" not in mid
+    p2, _ = promote_delta_state_from_pending(str(st_path), str(pend_path), full_commit=True)
+    assert p2 == 4
+    fin = json.loads(st_path.read_text())
+    assert "cat:m_10" in fin["entries"] and fin["zkAllowlistSynced"] is True and "chunkStateKeys" not in fin
+
+    # Symlink rejection via O_NOFOLLOW in inspect_local_delta_state & promote_delta_state_from_pending
+    sym_state = Path(td) / "sym-state.json"
+    sym_pend = Path(td) / "sym-pending.json"
+    sym_state.symlink_to(st_path)
+    sym_pend.symlink_to(pend_path)
+    assert inspect_local_delta_state(str(sym_state))["entry_count"] == 0
+    psym, rsym = promote_delta_state_from_pending(str(st_path), str(sym_pend), ["0001.sql"], full_commit=False)
+    assert psym == 0 and rsym == 0
+
+    # Local auth hints (Cloudflare Wrangler & GitHub CLI): metadata-only, Flatpak host-home aware, O_NOFOLLOW safe
+    fake_home = Path(td) / "fake_home"
+    (fake_home / ".config" / ".wrangler" / "config").mkdir(parents=True)
+    (fake_home / ".config" / "gh").mkdir(parents=True)
+    w_cfg = fake_home / ".config" / ".wrangler" / "config" / "default.toml"
+    g_cfg = fake_home / ".config" / "gh" / "hosts.yml"
+    w_cfg.write_text('oauth_token = "dummy-local-oauth"\\nrefresh_token = "dummy-local-refresh"\\nexpiration_time = "2020-01-01T00:00:00Z"\\n')
+    g_cfg.write_text("github.com:\\n    git_protocol: https\\n    user: alice-dev\\n    oauth_token: dummy-gh-val\\n")
+    hints = detect_local_auth_hints(home_dir=fake_home, env={"XDG_CONFIG_HOME": str(Path(td) / "flatpak_xdg")})
+    assert hints["cloudflare"]["hint"] == "likely_logged_in" and hints["cloudflare"]["auth_mode"] == "oauth"
+    assert hints["github"]["hint"] == "likely_logged_in" and hints["github"]["account"] == "alice-dev"
+    assert "dummy-local-oauth" not in json.dumps(hints) and "dummy-gh-val" not in json.dumps(hints)
+
+    # Expired wrangler token without refresh_token -> likely_expired
+    w_cfg.write_text('oauth_token = "dummy-local-oauth"\\nexpiration_time = "2020-01-01T00:00:00Z"\\n')
+    hints_exp = detect_local_auth_hints(home_dir=fake_home, env={})
+    assert hints_exp["cloudflare"]["hint"] == "likely_expired"
+
+    # Env vars override missing files
+    hints_env = detect_local_auth_hints(home_dir=Path(td) / "empty_home", env={"CLOUDFLARE_API_TOKEN": "dummy-env", "GH_TOKEN": "dummy-env"})
+    assert hints_env["cloudflare"]["hint"] == "likely_logged_in" and hints_env["cloudflare"]["auth_mode"] == "api_token"
+    assert hints_env["github"]["hint"] == "likely_logged_in"
+
+    # Symlink rejection for auth config files
+    sym_home = Path(td) / "sym_home"
+    (sym_home / ".config" / ".wrangler" / "config").mkdir(parents=True)
+    (sym_home / ".config" / "gh").mkdir(parents=True)
+    (sym_home / ".config" / ".wrangler" / "config" / "default.toml").symlink_to(w_cfg)
+    (sym_home / ".config" / "gh" / "hosts.yml").symlink_to(g_cfg)
+    hints_sym = detect_local_auth_hints(home_dir=sym_home, env={})
+    assert hints_sym["cloudflare"]["hint"] == "none" and hints_sym["github"]["hint"] == "none"
+
+# Migration 0002 ADD COLUMN & CREATE TABLE parser
+assert parse_add_column_statement("ALTER TABLE system_meta ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1;") == ("system_meta", "schema_version")
+cols = extract_table_columns_from_create_sql(
+    "CREATE TABLE system_meta (id INTEGER PRIMARY KEY CHECK (id = 1), schema_version INTEGER NOT NULL DEFAULT 2, pq_epoch INTEGER DEFAULT 0)"
+)
+assert "schema_version" in cols and "pq_epoch" in cols and "primary" not in cols
+
+# Diagnostics helpers
+assert is_d1_daily_write_quota_output("HTTP 503: D1_DAILY_WRITE_LIMIT_EXCEEDED") is True
+assert is_d1_daily_write_quota_output("exceeded D1's free tier daily row write limit [code: 7500]") is True
+assert is_d1_daily_write_quota_output("normal ok output") is False
+assert is_worker_not_deployed_yet_error("workers.api.error.script_not_found [code: 10007]") is True
+assert "Cloudflare-Tageslimit" in translate_teleport_cli_error("HTTP 503 D1_DAILY_WRITE_LIMIT_EXCEEDED", "fallback")
+assert "noch nicht erstmals gestartet" in translate_teleport_cli_error("code: 10007", "fallback")
+
+# Wrangler whoami parser (OAuth single account, API token multi-account, logged_out, expired, missing_cli)
+cf_ok = parse_wrangler_whoami_output(0, (
+    "Getting User settings...\\n"
+    "You are logged in with an OAuth Token, associated with the email max@example.org.\\n"
+    "┌──────────────┬──────────────────────────────────┐\\n"
+    "│ Account Name │ Account ID                       │\\n"
+    "├──────────────┼──────────────────────────────────┤\\n"
+    "│ Privat       │ 0123456789abcdef0123456789abcdef │\\n"
+    "└──────────────┴──────────────────────────────────┘\\n"
+))
+assert cf_ok["status"] == "logged_in" and cf_ok["logged_in"] is True
+assert cf_ok["email"] == "max@example.org" and cf_ok["auth_mode"] == "oauth"
+assert len(cf_ok["accounts"]) == 1 and cf_ok["multi_account"] is False
+
+cf_multi = parse_wrangler_whoami_output(0, (
+    "You are logged in with an API Token.\\n"
+    "| Account Name | Account ID |\\n"
+    "| Work A | 11111111111111111111111111111111 |\\n"
+    "| Work B | 22222222222222222222222222222222 |\\n"
+))
+assert cf_multi["status"] == "logged_in" and cf_multi["auth_mode"] == "api_token" and cf_multi["multi_account"] is True
+assert parse_wrangler_whoami_output(1, "You are not authenticated. Please run \`wrangler login\`.")["status"] == "logged_out"
+assert parse_wrangler_whoami_output(1, "Authentication error: token has expired")["status"] == "expired"
+assert parse_wrangler_whoami_output(-1, "Befehl konnte nicht gestartet werden")["status"] == "missing_cli"
+
+# GitHub CLI auth status parser (multi-account active pick, missing workflow scope, expired, logged_out, missing_cli)
+gh_multi = parse_gh_auth_status_output(0, (
+    "github.com\\n"
+    "  ✓ Logged in to github.com account olduser (keyring)\\n"
+    "  - Active account: false\\n"
+    "  - Token scopes: 'read:org'\\n\\n"
+    "  ✓ Logged in to github.com account alice (keyring)\\n"
+    "  - Active account: true\\n"
+    "  - Token scopes: 'gist', 'read:org', 'repo', 'workflow'\\n"
+))
+assert gh_multi["status"] == "logged_in" and gh_multi["account"] == "alice" and gh_multi["missing_scopes"] == []
+
+gh_scope = parse_gh_auth_status_output(0, (
+    "github.com\\n"
+    "  ✓ Logged in to github.com account bob (keyring)\\n"
+    "  - Active account: true\\n"
+    "  - Token scopes: 'read:org', 'repo'\\n"
+))
+assert gh_scope["status"] == "missing_scopes" and gh_scope["missing_scopes"] == ["workflow"]
+assert parse_gh_auth_status_output(1, "You are not logged into any GitHub hosts.")["status"] == "logged_out"
+assert parse_gh_auth_status_output(1, "The token in default is invalid. Please re-authenticate.")["status"] == "expired"
+assert parse_gh_auth_status_output(-1, "Befehl konnte nicht gestartet werden")["status"] == "missing_cli"
+
+# GitHub secret names parser (JSON & tabular fallback)
+assert parse_gh_secret_names_output(0, '[{"name":"ANDROID_KEY_ALIAS"},{"name":"ANDROID_KEYSTORE_BASE64"}]') == [
+    "ANDROID_KEYSTORE_BASE64", "ANDROID_KEY_ALIAS"
+]
+assert parse_gh_secret_names_output(0, "NAME\\tUPDATED\\nANDROID_KEY_PASSWORD\\t2026-01-01\\nANDROID_KEYSTORE_PASSWORD\\t2026-01-01\\n") == [
+    "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_PASSWORD"
+]
+assert parse_gh_secret_names_output(1, "HTTP 403") is None
+
+# Best TelePort GitHub repo picker
+picked = pick_best_teleport_github_repo([
+    {"nameWithOwner": "other/TelePort", "isFork": False, "pushedAt": "2026-12-28T00:00:00Z"},
+    {"nameWithOwner": "alice/teleport-notes", "isFork": False, "pushedAt": "2026-12-29T00:00:00Z"},
+    {"nameWithOwner": "alice/TelePort", "isFork": True, "pushedAt": "2026-12-27T00:00:00Z"},
+    {"nameWithOwner": "alice/other-app", "isFork": False, "pushedAt": "2026-12-29T10:00:00Z"},
+], current_user="alice")
+assert picked == "alice/TelePort"
+
+# Color scheme normalization
+assert normalize_color_scheme("DARK") == "dark"
+assert normalize_color_scheme("light") == "light"
+assert normalize_color_scheme("unknown") == "system"
+assert normalize_color_scheme(None) == "system"
+
+# Drag & Drop file/directory classifier
+assert classify_dropped_file_path("/tmp/catalog.ndjson") == "catalog"
+assert classify_dropped_file_path("/tmp/movies.sqlite3") == "catalog"
+assert classify_dropped_file_path("/tmp/my-keys.tpvault.enc") == "vault_backup"
+assert classify_dropped_file_path("/tmp/readme.txt") == "unknown"
+assert classify_dropped_file_path(os.getcwd()) == "repo_dir"
+
+# Redacted diagnostic report builder (caps lines and redacts sensitive URL params/tokens)
+diag_txt = build_redacted_diagnostic_report(
+    {"in_flatpak": True, "worker_host": "demo.workers.dev", "db_name": "teleport-db", "cf_status": "logged_in", "gh_status": "logged_in (@alice)"},
+    "line1\\nhttps://example.test/#inv=aaaaaaaaaaaaaaaa\\nline3",
+    max_log_lines=2,
+)
+assert "Diagnosebericht" in diag_txt and "Flatpak-Sandbox" in diag_txt
+assert "line1" not in diag_txt and "line3" in diag_txt
+assert "aaaaaaaaaaaaaaaa" not in diag_txt and "[REDACTED]" in diag_txt
+print("PY_STUDIO_HELPERS_OK")
+`;
+      const pyOut = execFileSync('python3', ['-c', pyTestScript], {
+        cwd: process.cwd(),
+        encoding: 'utf8',
+      });
+      assert.ok(pyOut.includes('PY_STUDIO_HELPERS_OK'), 'Python Studio helper checks must pass');
+      console.log('[PASS] 9. Delta zk_source_allowlist skip, partial chunk promotion, packSeasons guard & Setup Studio Python helpers');
+    } finally {
+      if (prevPepper === undefined) {
+        delete process.env.USER_ID_PEPPER;
+      } else {
+        process.env.USER_ID_PEPPER = prevPepper;
       }
     }
 

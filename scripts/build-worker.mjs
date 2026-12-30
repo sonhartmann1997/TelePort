@@ -937,6 +937,10 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
   if (unminifiedSlimWorkerCode.includes('__TMA_APP_SHELL_SIG__')) {
     unminifiedSlimWorkerCode = unminifiedSlimWorkerCode.replaceAll('__TMA_APP_SHELL_SIG__', appShellBuildSig);
   }
+  const earlyHintsLinkHeader = `</assets/${cssFileName}>; rel=preload; as=style, </assets/${cryptoFileName}>; rel=preload; as=script, </assets/${jsFileName}>; rel=preload; as=script`;
+  if (unminifiedSlimWorkerCode.includes('__TMA_EARLY_HINTS_LINK__')) {
+    unminifiedSlimWorkerCode = unminifiedSlimWorkerCode.replaceAll('__TMA_EARLY_HINTS_LINK__', earlyHintsLinkHeader);
+  }
 
   let slimWorkerCode = unminifiedSlimWorkerCode;
   if (minifyWorker) {

@@ -17,7 +17,10 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gdk, Gio, Gtk  # noqa: E402
 
+from urllib.parse import urlparse
+
 from studio_modules.helpers_core import (
+    APP_ID,
     APP_NAME,
     IN_FLATPAK,
     MAX_AUTO_DETECTED_CHANNELS,
@@ -36,13 +39,19 @@ from studio_modules.helpers_core import (
 )
 
 from studio_modules.helpers_diagnostics import (
+    MAX_LOG_BUFFER_LINES,
     SECONDARY_STEP_IDS,
     STUDIO_CSS,
+    STUDIO_VERSION,
+    build_redacted_diagnostic_report,
     check_telegram_webhook_live,
     check_vault_pubkey_against_worker,
     check_worker_health_live,
     classify_cli_http_warning,
+    classify_dropped_file_path,
+    detect_local_auth_hints,
     normalize_admin_pubkey_b64u,
+    normalize_color_scheme,
     summarize_live_ampel,
 )
 
@@ -211,10 +220,12 @@ class ShellAmpelMixin:
             else:
                 self.ampel_checked_at_lbl.set_visible(False)
 
-        # Update collapsed 1-line System-Status summary on Start page automatically!
+        # Update collapsed 1-line System-Status summary + header pill on Start page automatically!
         if hasattr(self, "ampel_expander"):
             if getattr(self, "_live_check_in_flight", False):
                 self.ampel_expander.set_subtitle(GLib.markup_escape_text("Prüfung läuft…"))
+                if hasattr(self, "ampel_summary_pill"):
+                    self._update_status_pill(self.ampel_summary_pill, "Prüft…", "tp-pill-neutral")
             else:
                 states = [
                     summary.get("worker_state"),
@@ -223,18 +234,50 @@ class ShellAmpelMixin:
                     summary.get("devices_state"),
                     summary.get("pool_state"),
                 ]
-                issues = sum(1 for st in states if st in ("warn", "error"))
+                ok_cnt = sum(1 for st in states if st == "ok")
+                warn_cnt = sum(1 for st in states if st == "warn")
+                err_cnt = sum(1 for st in states if st == "error")
+                issues = warn_cnt + err_cnt
                 d1_s = self._last_d1_stats if isinstance(self._last_d1_stats, dict) else {}
                 cat_cnt = int(d1_s.get("catalog_cnt") or 0) if d1_s.get("status") == "ok" else 0
                 cat_part = f" · {cat_cnt:,} Titel".replace(",", ".") if cat_cnt > 0 else ""
-                if issues == 0 and any(st == "ok" for st in states):
+                if issues == 0 and ok_cnt > 0:
+                    self._ampel_summary_text = f"{ok_cnt}/5 bereit{cat_part}"
                     self.ampel_expander.set_subtitle(
                         GLib.markup_escape_text(f"✅ Alles bereit{cat_part} · Aufklappen für Details")
                     )
-                elif issues > 0:
+                    if hasattr(self, "ampel_summary_pill"):
+                        self._update_status_pill(
+                            self.ampel_summary_pill,
+                            "5/5 bereit" if ok_cnt == 5 else f"{ok_cnt}/5 bereit",
+                            "tp-pill-active",
+                        )
+                elif err_cnt > 0:
+                    self._ampel_summary_text = f"{ok_cnt}/5 ok, {err_cnt} Fehler, {warn_cnt} Hinweis(e)"
                     self.ampel_expander.set_subtitle(
                         GLib.markup_escape_text(f"⚠️ {issues} Hinweis(e){cat_part} — aufklappen für 1-Klick-Lösung")
                     )
+                    if hasattr(self, "ampel_summary_pill"):
+                        self._update_status_pill(
+                            self.ampel_summary_pill,
+                            f"{err_cnt} Fehler",
+                            "tp-pill-revoked",
+                        )
+                elif warn_cnt > 0:
+                    self._ampel_summary_text = f"{ok_cnt}/5 ok, {warn_cnt} Hinweis(e)"
+                    self.ampel_expander.set_subtitle(
+                        GLib.markup_escape_text(f"⚠️ {issues} Hinweis(e){cat_part} — aufklappen für 1-Klick-Lösung")
+                    )
+                    if hasattr(self, "ampel_summary_pill"):
+                        self._update_status_pill(
+                            self.ampel_summary_pill,
+                            f"{warn_cnt} Hinweis" if warn_cnt == 1 else f"{warn_cnt} Hinweise",
+                            "tp-pill-waiting",
+                        )
+                else:
+                    self._ampel_summary_text = "ungeprüft"
+                    if hasattr(self, "ampel_summary_pill"):
+                        self._update_status_pill(self.ampel_summary_pill, "Ungeprüft", "tp-pill-neutral")
 
         if hasattr(self, "_update_cloudflare_sidebar_badge"):
             self._update_cloudflare_sidebar_badge()
@@ -257,14 +300,16 @@ class ShellAmpelMixin:
         if hasattr(self, "ampel_expander"):
             if running:
                 self.ampel_expander.set_subtitle(GLib.markup_escape_text("Prüfung läuft…"))
+                if hasattr(self, "ampel_summary_pill"):
+                    self._update_status_pill(self.ampel_summary_pill, "Prüft…", "tp-pill-neutral")
             else:
                 self._refresh_start_live_ampel()
         return False
 
-    def _on_header_all_green_clicked(self, _btn: Gtk.Button) -> None:
-        if hasattr(self, "stack") and self.stack.get_visible_child_name() != "start":
-            self._go_to_step("start")
-        self._on_run_all_green_live_check(notify_toast=True)
+    def _on_header_all_green_clicked(self, _btn: Optional[Gtk.Button] = None) -> None:
+        self._on_run_all_green_live_check(notify_toast=True, force=True)
+        if hasattr(self, "_refresh_all_cloud_auth_statuses"):
+            self._refresh_all_cloud_auth_statuses(force=True)
 
     def _handle_ampel_fix_action(self, row_key: str) -> None:
         target = self._ampel_fix_targets.get(row_key)
@@ -987,10 +1032,15 @@ class ShellAmpelMixin:
         t, s = titles.get(step_id, (APP_NAME, ""))
         self.content_title.set_title(t)
         self.content_title.set_subtitle(s)
+        if hasattr(self, "split_view") and self.split_view.get_collapsed():
+            self.split_view.set_show_content(True)
         if step_id == "admin":
             self._maybe_trigger_admin_autoload()
         elif step_id == "start":
             self._refresh_start_live_ampel()
+        elif step_id == "cloudflare":
+            if hasattr(self, "_refresh_cloudflare_auth_status"):
+                self._refresh_cloudflare_auth_status()
         elif step_id == "github":
             if hasattr(self, "_refresh_github_step_status"):
                 self._refresh_github_step_status()
@@ -1098,7 +1148,7 @@ class ShellAmpelMixin:
         container.set_margin_start(12)
         container.set_margin_end(12)
 
-        top_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        top_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.progress_bar = Gtk.ProgressBar()
         self.progress_bar.set_show_text(True)
         self.progress_bar.set_text("Bereit")
@@ -1107,8 +1157,17 @@ class ShellAmpelMixin:
         self.progress_bar.set_valign(Gtk.Align.CENTER)
         top_bar.append(self.progress_bar)
 
+        self.cancel_task_btn = Gtk.Button(label="Abbrechen")
+        self.cancel_task_btn.add_css_class("destructive-action")
+        self.cancel_task_btn.set_valign(Gtk.Align.CENTER)
+        self.cancel_task_btn.set_tooltip_text("Laufende Hintergrund-Aktion sauber abbrechen")
+        self.cancel_task_btn.set_visible(False)
+        self.cancel_task_btn.connect("clicked", self._on_cancel_task_clicked)
+        top_bar.append(self.cancel_task_btn)
+
         self.log_toggle_btn = Gtk.ToggleButton(label="Details anzeigen")
         self.log_toggle_btn.add_css_class("flat")
+        self.log_toggle_btn.set_tooltip_text("Technisches Protokoll ein- oder ausblenden (Strg+L)")
         self.log_toggle_btn.connect("toggled", self._on_toggle_log)
         top_bar.append(self.log_toggle_btn)
         container.append(top_bar)
@@ -1119,10 +1178,23 @@ class ShellAmpelMixin:
 
         log_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         log_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        lbl = Gtk.Label(label="Technisches Protokoll", xalign=0.0)
+        lbl = Gtk.Label(label="Technisches Protokoll (automatisch bereinigt)", xalign=0.0)
         lbl.add_css_class("dim-label")
         lbl.set_hexpand(True)
         log_bar.append(lbl)
+
+        btn_copy = Gtk.Button(icon_name="edit-copy-symbolic")
+        btn_copy.add_css_class("flat")
+        btn_copy.set_tooltip_text("Bereinigtes Protokoll in die Zwischenablage kopieren (Strg+Umschalt+C)")
+        btn_copy.connect("clicked", self._on_copy_log_clicked)
+        log_bar.append(btn_copy)
+
+        btn_diag = Gtk.Button(icon_name="document-save-symbolic")
+        btn_diag.add_css_class("flat")
+        btn_diag.set_tooltip_text("Diagnosebericht (ohne Geheimnisse) als Textdatei speichern")
+        btn_diag.connect("clicked", self._on_export_diagnostic_report)
+        log_bar.append(btn_diag)
+
         btn_clr = Gtk.Button(label="Leeren")
         btn_clr.add_css_class("flat")
         btn_clr.connect("clicked", lambda _b: self.log_buffer.set_text(""))
@@ -1131,18 +1203,28 @@ class ShellAmpelMixin:
 
         scrolled = Gtk.ScrolledWindow()
         scrolled.set_min_content_height(145)
-        scrolled.set_max_content_height(210)
+        scrolled.set_max_content_height(220)
         self.log_view = Gtk.TextView()
         self.log_view.set_editable(False)
         self.log_view.set_monospace(True)
         self.log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.log_view.add_css_class("tp-log-view")
         self.log_buffer = self.log_view.get_buffer()
+        self._init_log_buffer_tags()
         scrolled.set_child(self.log_view)
         log_box.append(scrolled)
 
         self.log_revealer.set_child(log_box)
         container.append(self.log_revealer)
         return container
+
+    def _init_log_buffer_tags(self) -> None:
+        buf = self.log_buffer
+        buf.create_tag("ts", foreground="#8b949e")
+        buf.create_tag("head", weight=700, foreground="#3584e4")
+        buf.create_tag("ok", foreground="#2ec27e")
+        buf.create_tag("warn", foreground="#e5a50a")
+        buf.create_tag("err", weight=600, foreground="#e01b24")
 
     def _on_toggle_log(self, btn: Gtk.ToggleButton) -> None:
         show = btn.get_active()
@@ -1152,10 +1234,75 @@ class ShellAmpelMixin:
     def _reveal_log_on_error(self) -> None:
         GLib.idle_add(lambda: (self.log_toggle_btn.set_active(True), False)[1])
 
+    def _get_log_buffer_text(self) -> str:
+        start_it = self.log_buffer.get_start_iter()
+        end_it = self.log_buffer.get_end_iter()
+        return self.log_buffer.get_text(start_it, end_it, False)
+
+    def _on_copy_log_clicked(self, *_args) -> None:
+        text = redact_sensitive_log_text(self._get_log_buffer_text())
+        if not text.strip():
+            self.show_toast("Protokoll ist aktuell leer.")
+            return
+        display = Gdk.Display.get_default()
+        if display is not None:
+            display.get_clipboard().set(text)
+            self.show_toast("Bereinigtes Protokoll in die Zwischenablage kopiert.")
+
+    def _collect_diagnostic_meta(self) -> dict:
+        w_url = ""
+        if hasattr(self, "worker_url_row"):
+            w_url = self.worker_url_row.get_text().strip()
+        w_host = urlparse(w_url).netloc if w_url.startswith("https://") else "nicht gesetzt"
+        cf_info = getattr(self, "_last_cf_auth_info", None) or {}
+        gh_info = getattr(self, "_last_gh_auth_info", None) or {}
+        cf_st = str(cf_info.get("status") or "ungeprüft")
+        if cf_info.get("logged_in"):
+            cf_st = f"logged_in ({cf_info.get('auth_mode') or 'oauth'}, {len(cf_info.get('accounts') or [])} Konto/Konten)"
+        gh_st = str(gh_info.get("status") or "ungeprüft")
+        if gh_info.get("logged_in"):
+            gh_acc = str(gh_info.get("account") or "")
+            gh_st = f"{gh_st} (@{gh_acc})" if gh_acc else gh_st
+        return {
+            "in_flatpak": IN_FLATPAK,
+            "worker_host": w_host or "nicht gesetzt",
+            "db_name": self.db_name_row.get_text().strip() if hasattr(self, "db_name_row") else "",
+            "cf_status": cf_st,
+            "gh_status": gh_st,
+            "gh_repo": self.github_repo_row.get_text().strip() if hasattr(self, "github_repo_row") else "",
+            "ampel_summary": getattr(self, "_ampel_summary_text", "ungeprüft"),
+        }
+
+    def _on_export_diagnostic_report(self, *_args) -> None:
+        report = build_redacted_diagnostic_report(
+            self._collect_diagnostic_meta(),
+            self._get_log_buffer_text(),
+        )
+        dlg = Gtk.FileDialog(title="Diagnosebericht speichern")
+        dlg.set_initial_name(f"teleport-diagnose-{time.strftime('%Y%m%d-%H%M%S')}.txt")
+
+        def _on_saved(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                gfile = d.save_finish(res)
+                if not gfile or not gfile.get_path():
+                    return
+                out_p = Path(gfile.get_path())
+                fd = os.open(str(out_p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    os.fchmod(fh.fileno(), 0o600)
+                    fh.write(report)
+                self.show_toast(f"Diagnosebericht gespeichert: {out_p.name}")
+            except Exception:
+                pass
+
+        dlg.save(self, None, _on_saved)
+
     def append_log(self, text: str) -> None:
         ts = time.strftime("%H:%M:%S")
         safe_text = redact_sensitive_log_text(text)
-        line = f"[{ts}] {safe_text}\n"
+        ts_prefix = f"[{ts}] "
+        body_line = f"{safe_text}\n"
+        line = ts_prefix + body_line
         try:
             with _STUDIO_LOG_LOCK:
                 STUDIO_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -1176,11 +1323,34 @@ class ShellAmpelMixin:
         except Exception:
             pass
 
+        low = safe_text.lower()
+        body_tag: Optional[str] = None
+        if safe_text.startswith("=== "):
+            body_tag = "head"
+        elif "fehler" in low or "❌" in safe_text or "error:" in low or "abgebrochen:" in low:
+            body_tag = "err"
+        elif "⚠️" in safe_text or "warnung" in low or "hinweis:" in low:
+            body_tag = "warn"
+        elif "✅" in safe_text or safe_text.startswith("fertig:") or "[pass]" in low:
+            body_tag = "ok"
+
         def _do() -> bool:
-            end_iter = self.log_buffer.get_end_iter()
-            self.log_buffer.insert(end_iter, line)
-            mark = self.log_buffer.create_mark(None, self.log_buffer.get_end_iter(), False)
+            buf = self.log_buffer
+            if buf.get_line_count() > MAX_LOG_BUFFER_LINES:
+                trim_start = buf.get_start_iter()
+                ok_iter, trim_end = buf.get_iter_at_line(300)
+                if ok_iter:
+                    buf.delete(trim_start, trim_end)
+            end_iter = buf.get_end_iter()
+            buf.insert_with_tags_by_name(end_iter, ts_prefix, "ts")
+            end_iter = buf.get_end_iter()
+            if body_tag:
+                buf.insert_with_tags_by_name(end_iter, body_line, body_tag)
+            else:
+                buf.insert(end_iter, body_line)
+            mark = buf.create_mark(None, buf.get_end_iter(), False)
             self.log_view.scroll_to_mark(mark, 0.0, False, 0.0, 1.0)
+            buf.delete_mark(mark)
             return False
 
         GLib.idle_add(_do)
@@ -1205,6 +1375,9 @@ class ShellAmpelMixin:
         def _do() -> bool:
             self.running_task = busy
             self.spinner.set_visible(busy)
+            if hasattr(self, "cancel_task_btn"):
+                self.cancel_task_btn.set_visible(busy)
+                self.cancel_task_btn.set_sensitive(busy)
             if busy:
                 self._has_exact_progress = False
                 self.spinner.start()
@@ -1219,6 +1392,51 @@ class ShellAmpelMixin:
 
         GLib.idle_add(_do)
 
+    def _terminate_active_proc(self) -> None:
+        """Cleanly terminates any running background host subprocess."""
+        self._task_cancel_event.set()
+        with self._active_proc_lock:
+            proc = self._active_proc
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                def _force_kill_later(p: subprocess.Popen) -> None:
+                    try:
+                        p.wait(timeout=2.0)
+                    except Exception:
+                        try:
+                            if p.poll() is None:
+                                p.kill()
+                        except Exception:
+                            pass
+                threading.Thread(target=_force_kill_later, args=(proc,), daemon=True).start()
+        except Exception:
+            pass
+
+    def _on_cancel_task_clicked(self, _btn: Gtk.Button) -> None:
+        if not self.running_task:
+            return
+        self.cancel_task_btn.set_sensitive(False)
+        self._set_status("Breche laufende Aktion ab…")
+        self.append_log("⚠️ Abbruch durch Benutzer angefordert…")
+        self._terminate_active_proc()
+
+    def _send_background_desktop_notification(self, title: str, body: str) -> None:
+        """Sends a subtle GNOME desktop notification when a longer task finishes while unfocused."""
+        try:
+            if self.is_active():
+                return
+            app = self.get_application()
+            if app is None:
+                return
+            notif = Gio.Notification.new(str(title))
+            notif.set_body(str(body))
+            app.send_notification("teleport-studio-task", notif)
+        except Exception:
+            pass
+
     def _exec_sync_host(
         self,
         argv: List[str],
@@ -1229,6 +1447,8 @@ class ShellAmpelMixin:
         timeout_sec: Optional[float] = None,
     ) -> Tuple[int, str]:
         """Runs a host command synchronously inside a background worker thread, streaming live output."""
+        if self._task_cancel_event.is_set():
+            return -2, "Aktion vom Benutzer abgebrochen."
         with host_command_context(argv, cwd, extra_env) as cmd:
             env = os.environ.copy()
             if not IN_FLATPAK and extra_env:
@@ -1249,6 +1469,8 @@ class ShellAmpelMixin:
                 if log_output:
                     self.append_log(err_msg)
                 return -1, err_msg
+            with self._active_proc_lock:
+                self._active_proc = proc
             timed_out = threading.Event()
             watchdog: Optional[threading.Timer] = None
             if timeout_sec is not None and timeout_sec > 0:
@@ -1295,8 +1517,13 @@ class ShellAmpelMixin:
                         self.append_log(line)
                 rc = proc.wait()
             finally:
+                with self._active_proc_lock:
+                    if self._active_proc is proc:
+                        self._active_proc = None
                 if watchdog is not None:
                     watchdog.cancel()
+            if self._task_cancel_event.is_set():
+                return -2, "Aktion vom Benutzer abgebrochen."
             if timed_out.is_set():
                 return -1, f"Zeitüberschreitung nach {int(timeout_sec or 0)}s."
             return rc, "\n".join(collected)
@@ -1313,7 +1540,9 @@ class ShellAmpelMixin:
         if self.running_task:
             self.show_toast("Es läuft bereits eine Aktion — bitte kurz warten.")
             return
+        self._task_cancel_event.clear()
         self.running_task = True
+        started_mono = time.monotonic()
         self._set_busy(True, f"{title}…")
         self.append_log(f"=== {title} ===")
 
@@ -1327,7 +1556,12 @@ class ShellAmpelMixin:
                 ok = False
                 msg = str(exc)
             finally:
-                if ok:
+                was_cancelled = self._task_cancel_event.is_set()
+                elapsed_sec = time.monotonic() - started_mono
+                if was_cancelled and not ok:
+                    msg = "Aktion abgebrochen."
+                    self.append_log(f"=== Abgebrochen durch Benutzer: {title} ===")
+                elif ok:
                     self.append_log(f"=== Fertig: {msg or title} ===")
                 else:
                     self.append_log(f"=== Abgebrochen: {msg or title} ===")
@@ -1336,8 +1570,11 @@ class ShellAmpelMixin:
                 def _finish_on_main() -> bool:
                     # Release busy lock strictly BEFORE firing follow-up callbacks (prevents Busy-Deadlocks)
                     self.running_task = False
+                    self._task_cancel_event.clear()
                     self.spinner.stop()
                     self.spinner.set_visible(False)
+                    if hasattr(self, "cancel_task_btn"):
+                        self.cancel_task_btn.set_visible(False)
                     if ok:
                         self.progress_bar.set_text(f"Fertig: {msg or title}")
                         self.progress_bar.set_fraction(1.0)
@@ -1350,6 +1587,12 @@ class ShellAmpelMixin:
                             )
                         else:
                             self.show_toast(msg or f"{title} erfolgreich!")
+                        if elapsed_sec >= 4.0:
+                            self._send_background_desktop_notification(f"{title} fertig", msg or "Erfolgreich abgeschlossen.")
+                    elif was_cancelled:
+                        self.progress_bar.set_text(f"Abgebrochen: {title}")
+                        self.progress_bar.set_fraction(0.0)
+                        self.show_toast(f"{title} wurde abgebrochen.")
                     else:
                         self.progress_bar.set_text(f"Hinweis/Fehler: {title}")
                         self.progress_bar.set_fraction(0.0)
@@ -1362,6 +1605,11 @@ class ShellAmpelMixin:
                             )
                         else:
                             self.show_toast(msg or f"{title} fehlgeschlagen — siehe Details.")
+                        if elapsed_sec >= 4.0:
+                            self._send_background_desktop_notification(
+                                f"{title} — Hinweis",
+                                msg or "Aktion konnte nicht abgeschlossen werden.",
+                            )
                     self._refresh_autofill_status()
                     if on_complete is not None:
                         try:
@@ -1398,3 +1646,232 @@ class ShellAmpelMixin:
         row.add_suffix(btn)
         grp.add(row)
         return row
+
+    def _apply_color_scheme(self, scheme: str, *, persist: bool = True) -> None:
+        clean = normalize_color_scheme(scheme)
+        try:
+            sm = Adw.StyleManager.get_default()
+            scheme_map = {
+                "system": Adw.ColorScheme.DEFAULT,
+                "light": Adw.ColorScheme.FORCE_LIGHT,
+                "dark": Adw.ColorScheme.FORCE_DARK,
+            }
+            sm.set_color_scheme(scheme_map.get(clean, Adw.ColorScheme.DEFAULT))
+        except Exception:
+            pass
+        if persist:
+            self.cfg["color_scheme"] = clean
+            save_config(self.cfg)
+        act = self.lookup_action("color-scheme")
+        if act is not None:
+            try:
+                cur_state = act.get_state()
+                if cur_state is None or cur_state.get_string() != clean:
+                    act.set_state(GLib.Variant.new_string(clean))
+            except Exception:
+                pass
+
+    def _install_window_actions(self) -> None:
+        init_scheme = normalize_color_scheme(self.cfg.get("color_scheme", "system"))
+        act_scheme = Gio.SimpleAction.new_stateful(
+            "color-scheme",
+            GLib.VariantType.new("s"),
+            GLib.Variant.new_string(init_scheme),
+        )
+        act_scheme.connect(
+            "activate",
+            lambda _a, param: self._apply_color_scheme(param.get_string() if param else "system", persist=True),
+        )
+        self.add_action(act_scheme)
+
+        def _reg(name: str, cb: Callable[[], None]) -> None:
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", lambda _a, _p, fn=cb: fn())
+            self.add_action(a)
+
+        _reg("refresh-all", lambda: self._on_header_all_green_clicked(None))
+        _reg("toggle-log", lambda: self.log_toggle_btn.set_active(not self.log_toggle_btn.get_active()))
+        _reg("toggle-expert", lambda: self.expert_mode_btn.set_active(not self.expert_mode_btn.get_active()))
+        _reg("copy-log", self._on_copy_log_clicked)
+        _reg("export-diag", self._on_export_diagnostic_report)
+        _reg("show-shortcuts", self._on_show_shortcuts_dialog)
+        _reg("show-about", self._on_show_about_dialog)
+        _reg("go-start", lambda: self._go_to_step("start"))
+        _reg("go-import", lambda: self._go_to_step("import"))
+        _reg("go-admin", lambda: self._go_to_step("admin"))
+        _reg("quit", lambda: self.close())
+
+    def _build_primary_menu(self) -> Gio.Menu:
+        menu = Gio.Menu()
+
+        sec_theme = Gio.Menu()
+        sec_theme.append("System (Automatisch)", "win.color-scheme::system")
+        sec_theme.append("Hell", "win.color-scheme::light")
+        sec_theme.append("Dunkel", "win.color-scheme::dark")
+        menu.append_section("Erscheinungsbild", sec_theme)
+
+        sec_actions = Gio.Menu()
+        sec_actions.append("Status & Cloud-Konten prüfen", "win.refresh-all")
+        sec_actions.append("Protokoll ein-/ausblenden", "win.toggle-log")
+        sec_actions.append("Protokoll kopieren", "win.copy-log")
+        sec_actions.append("Diagnosebericht speichern…", "win.export-diag")
+        menu.append_section("Werkzeuge", sec_actions)
+
+        sec_app = Gio.Menu()
+        sec_app.append("Tastenkürzel", "win.show-shortcuts")
+        sec_app.append("Über TelePort Setup Studio", "win.show-about")
+        menu.append_section(None, sec_app)
+        return menu
+
+    def _on_show_shortcuts_dialog(self, *_args) -> None:
+        shortcuts = [
+            ("Strg + R  /  F5", "System-Status & Cloud-Konten neu prüfen"),
+            ("Strg + L", "Technisches Protokoll ein- oder ausblenden"),
+            ("Strg + Umschalt + C", "Bereinigtes Protokoll kopieren"),
+            ("Strg + E", "Erweiterte Ansicht umschalten"),
+            ("Strg + 1 / 2 / 3", "Direkt zu Übersicht / Filme & Serien / Freunde & Geräte"),
+            ("Strg + ?", "Diese Tastenkürzel-Übersicht öffnen"),
+            ("Strg + Q", "Setup Studio beenden"),
+        ]
+        if hasattr(Adw, "Dialog"):
+            dlg = Adw.Dialog(title="Tastenkürzel")
+            dlg.set_content_width(480)
+            tb = Adw.ToolbarView()
+            tb.add_top_bar(Adw.HeaderBar())
+            page = Adw.PreferencesPage()
+            grp = Adw.PreferencesGroup(
+                title=GLib.markup_escape_text("Schnellzugriff per Tastatur"),
+                description=GLib.markup_escape_text("Tipp: Du kannst auch Katalog-Dateien oder Tresor-Backups einfach ins Fenster ziehen."),
+            )
+            for keys, desc in shortcuts:
+                row = Adw.ActionRow(title=GLib.markup_escape_text(desc))
+                pill = self._make_status_pill(keys, "tp-pill-neutral")
+                row.add_suffix(pill)
+                grp.add(row)
+            page.add(grp)
+            tb.set_content(page)
+            dlg.set_child(tb)
+            dlg.present(self)
+        else:
+            lines = [f"{k}  —  {d}" for k, d in shortcuts]
+            alert = Adw.AlertDialog(heading="Tastenkürzel", body="\n".join(lines))
+            alert.add_response("close", "Schließen")
+            alert.set_default_response("close")
+            alert.present(self)
+
+    def _on_show_about_dialog(self, *_args) -> None:
+        env_label = "Flatpak-Sandbox" if IN_FLATPAK else "Lokale Desktop-Installation"
+        if hasattr(Adw, "AboutDialog"):
+            about = Adw.AboutDialog(
+                application_name=APP_NAME,
+                application_icon=APP_ID,
+                version=STUDIO_VERSION,
+                developer_name="TelePort Contributors",
+                comments=(
+                    f"Lokales Zero-Knowledge Setup, 0x02-Delta-Import & Geräte-Cockpit ({env_label}). "
+                    "Alle Geheimnisse bleiben lokal im 0600-Tresor."
+                ),
+                license_type=Gtk.License.MIT_X11,
+            )
+            about.set_debug_info(
+                build_redacted_diagnostic_report(self._collect_diagnostic_meta(), self._get_log_buffer_text(), max_log_lines=80)
+            )
+            about.set_debug_info_filename("teleport-diagnose.txt")
+            about.present(self)
+        else:
+            about_win = Adw.AboutWindow(
+                transient_for=self,
+                application_name=APP_NAME,
+                application_icon=APP_ID,
+                version=STUDIO_VERSION,
+                developer_name="TelePort Contributors",
+                comments=f"Lokales Zero-Knowledge Setup & Geräte-Cockpit ({env_label}).",
+                license_type=Gtk.License.MIT_X11,
+            )
+            about_win.present()
+
+    def _install_file_drop_target(self) -> None:
+        """Enables Drag & Drop of catalog files, .tpvault.enc backups, or TelePort repo folders onto the window."""
+        target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+
+        def _on_enter(_t: Gtk.DropTarget, _x: float, _y: float) -> Gdk.DragAction:
+            if hasattr(self, "_root_box"):
+                self._root_box.add_css_class("tp-drop-active")
+            return Gdk.DragAction.COPY
+
+        def _on_leave(_t: Gtk.DropTarget) -> None:
+            if hasattr(self, "_root_box"):
+                self._root_box.remove_css_class("tp-drop-active")
+
+        def _on_drop(_t: Gtk.DropTarget, value: object, _x: float, _y: float) -> bool:
+            if hasattr(self, "_root_box"):
+                self._root_box.remove_css_class("tp-drop-active")
+            try:
+                files = value.get_files() if hasattr(value, "get_files") else []
+            except Exception:
+                files = []
+            if not files:
+                return False
+            first_path = files[0].get_path() if hasattr(files[0], "get_path") else ""
+            if not first_path:
+                return False
+            return self._handle_dropped_path(first_path)
+
+        target.connect("enter", _on_enter)
+        target.connect("leave", _on_leave)
+        target.connect("drop", _on_drop)
+        self.add_controller(target)
+
+    def _handle_dropped_path(self, file_path: str) -> bool:
+        kind = classify_dropped_file_path(file_path)
+        fname = Path(file_path).name
+        if kind == "vault_backup":
+            if hasattr(self, "restore_file_row"):
+                self.restore_file_row.set_text(file_path)
+            self._go_to_step("recovery")
+            self.show_toast(f"Tresor-Backup geladen: {fname} — Passwort eingeben & wiederherstellen.")
+            return True
+        if kind == "catalog":
+            if hasattr(self, "import_input_row"):
+                self.import_input_row.set_text(file_path)
+            self._go_to_step("import")
+            self.show_toast(
+                f"Katalog-Datei übernommen: {fname}",
+                timeout=6,
+                button_label="Assistent starten",
+                on_button_clicked=self._open_catalog_wizard_dialog,
+            )
+            return True
+        if kind == "repo_dir":
+            if hasattr(self, "repo_dir_row"):
+                self.repo_dir_row.set_text(file_path)
+            self.show_toast(f"TelePort Projekt-Ordner übernommen: {fname}")
+            return True
+        self.show_toast("Nicht unterstützt — ziehe eine Katalog-Datei (.ndjson/.json/.csv/.db) oder ein Backup (.tpvault.enc) hinein.")
+        return False
+
+    def _on_window_active_changed(self, _win: Adw.ApplicationWindow, _pspec: object) -> None:
+        """Auto-verifies Cloudflare/GitHub login when user returns from browser/terminal OAuth."""
+        if not self.is_active():
+            return
+        now_m = time.monotonic()
+        if (now_m - getattr(self, "_last_focus_hint_check_ts", 0.0)) < 2.5:
+            return
+        self._last_focus_hint_check_ts = now_m
+
+        cf_info = getattr(self, "_last_cf_auth_info", None)
+        gh_info = getattr(self, "_last_gh_auth_info", None)
+        cf_needs = isinstance(cf_info, dict) and not bool(cf_info.get("logged_in")) and str(cf_info.get("status") or "") in ("logged_out", "expired")
+        gh_needs = isinstance(gh_info, dict) and (not bool(gh_info.get("logged_in")) or str(gh_info.get("status") or "") == "missing_scopes")
+        if not cf_needs and not gh_needs:
+            return
+        try:
+            hints = detect_local_auth_hints()
+        except Exception:
+            return
+        if cf_needs and str((hints.get("cloudflare") or {}).get("hint") or "") == "likely_logged_in":
+            if hasattr(self, "_refresh_cloudflare_auth_status"):
+                self._refresh_cloudflare_auth_status(force=True)
+        if gh_needs and str((hints.get("github") or {}).get("hint") or "") == "likely_logged_in":
+            if hasattr(self, "_refresh_github_step_status"):
+                self._refresh_github_step_status(force=True)

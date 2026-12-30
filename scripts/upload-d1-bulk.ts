@@ -115,10 +115,16 @@ export function computeNextUtcResetMs(nowMs: number = Date.now(), bufferMinutes:
   return nextMidnightUtc;
 }
 
-function estimateChunkD1Writes(entry: { catalogRows?: number; sourcesRows?: number; includesSystemMetaUpdate?: boolean }): number {
+function estimateChunkD1Writes(entry: {
+  catalogRows?: number;
+  sourcesRows?: number;
+  allowlistRows?: number;
+  includesSystemMetaUpdate?: boolean;
+}): number {
   const cat = Number(entry.catalogRows ?? 0);
   const src = Number(entry.sourcesRows ?? 0);
-  return cat * 4 + src * 3 + (entry.includesSystemMetaUpdate ? 2 : 1);
+  const allow = Number(entry.allowlistRows ?? 0);
+  return cat * 4 + src * 3 + allow * 2 + (entry.includesSystemMetaUpdate ? 2 : 1);
 }
 
 function defaultExecCommand(cmd: string, args: string[], cwd: string): CommandExecResult {

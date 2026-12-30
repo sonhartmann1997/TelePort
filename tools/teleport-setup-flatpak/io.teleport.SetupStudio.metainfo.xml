@@ -4,16 +4,51 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <name>TelePort Setup Studio</name>
-  <summary>Lokales Zero-Knowledge Setup, Key-Generator, 0x02-Bulk-Import &amp; D1-Backup für TelePort V1.4</summary>
+  <summary>Lokales Zero-Knowledge Setup, 0x02-Katalog-Import &amp; Admin-Cockpit für TelePort</summary>
+  <developer id="io.teleport">
+    <name>TelePort Contributors</name>
+  </developer>
   <description>
     <p>
-      TelePort Setup Studio ist die lokale Fedora-Desktop-Oberfläche für das Initial-Setup,
-      die Zero-Knowledge-Schlüsselgenerierung (0600-Tresor), die lokale 0x02-GCM-Verschlüsselung
-      großer Datenbanken sowie den geschützten Cloudflare-D1-Bulk-Upload mit Pflicht-Backup-Gate.
+      TelePort Setup Studio ist die native Fedora- &amp; GNOME-Desktop-Oberfläche (GTK4 / Libadwaita)
+      für die komplette Einrichtung und Verwaltung deines privaten TelePort-Systems.
     </p>
+    <ul>
+      <li>Geführte 1-Klick-Einrichtung für Cloudflare Workers, D1, KV, Telegram-Bot &amp; GitHub APK-Build</li>
+      <li>Automatische Cloudflare- &amp; GitHub-Login-Erkennung mit Live-Statusampel</li>
+      <li>Lokale 0x02-AES-256-GCM-Verschlüsselung &amp; inkrementeller Delta-Import großer Kataloge</li>
+      <li>Freunde &amp; Geräte verwalten: QR-Einladungen, 6-Ziffern-Live-Kopplung, Gastpässe &amp; Offline-LAN-Beam</li>
+    </ul>
   </description>
   <launchable type="desktop-id">io.teleport.SetupStudio.desktop</launchable>
+  <branding>
+    <color type="primary" scheme_preference="light">#dbeafe</color>
+    <color type="primary" scheme_preference="dark">#172554</color>
+  </branding>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <recommends>
+    <display_length compare="ge">720</display_length>
+  </recommends>
+  <content_rating type="oars-1.1" />
   <releases>
-    <release version="1.4.0" date="2026-12-16"/>
+    <release version="1.5.0" date="2026-12-29">
+      <description>
+        <p>Großes Desktop- &amp; Automatisierungs-Upgrade:</p>
+        <ul>
+          <li>Automatische Cloudflare- &amp; GitHub-Anmeldeerkennung mit 1-Klick-Auto-Login</li>
+          <li>Laufende Aufgaben sauber abbrechbar, farbiges Protokoll, Kopieren &amp; Diagnose-Export</li>
+          <li>Drag &amp; Drop für Katalog- &amp; Tresor-Backup-Dateien, Hell/Dunkel-Umschalter &amp; Tastenkürzel</li>
+          <li>Desktop-Benachrichtigungen bei Abschluss langer Aufgaben &amp; responsive Seitenleiste</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.4.0" date="2026-12-16">
+      <description>
+        <p>Initiale Veröffentlichung für TelePort V1.4-Final.</p>
+      </description>
+    </release>
   </releases>
 </component>

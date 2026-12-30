@@ -152,6 +152,8 @@ class PagesSetupMixin:
             subtitle=GLib.markup_escape_text("Aufklappen für Details oder rechts auf „Prüfen“ klicken"),
         )
         ampel_hdr_sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        self.ampel_summary_pill = self._make_status_pill("Prüft…", "tp-pill-neutral")
+        ampel_hdr_sfx.append(self.ampel_summary_pill)
         self.ampel_checked_at_lbl = Gtk.Label()
         self.ampel_checked_at_lbl.add_css_class("dim-label")
         self.ampel_checked_at_lbl.add_css_class("tp-timestamp-lbl")
@@ -252,6 +254,17 @@ class PagesSetupMixin:
         self.overview_delta_row = _add_exp_overview_row("5. Filme &amp; Serien", "import")
         self.overview_antiban_row = _add_exp_overview_row("6. Spam-Schutz", "offline")
         self.overview_offline_row = _add_exp_overview_row("7. Offline-Speicher", "offline")
+
+        self.overview_accounts_row = Adw.ActionRow(
+            title=GLib.markup_escape_text("Cloud-Konten (Cloudflare & GitHub)"),
+            subtitle=GLib.markup_escape_text("Prüfe Anmeldung…"),
+        )
+        btn_acc_refresh = Gtk.Button(icon_name="view-refresh-symbolic", valign=Gtk.Align.CENTER)
+        btn_acc_refresh.add_css_class("flat")
+        btn_acc_refresh.set_tooltip_text("Cloudflare- & GitHub-Anmeldestatus jetzt neu prüfen")
+        btn_acc_refresh.connect("clicked", lambda _b: self._refresh_all_cloud_auth_statuses(force=True))
+        self.overview_accounts_row.add_suffix(btn_acc_refresh)
+        exp_check.add_row(self.overview_accounts_row)
 
         self.repo_dir_row = self._add_path_row(
             exp_check, "Projekt-Ordner", self.cfg["repo_dir"], True, self._on_repo_dir_changed
@@ -726,28 +739,40 @@ class PagesSetupMixin:
         body.append(grp_in)
 
         grp_act = Adw.PreferencesGroup(
-            title="2. Cloudflare einrichten (1-Klick nach Anmeldung)",
-            description="Nach der Anmeldung (A) richtet „Alles automatisch einrichten (B–F)“ Datenbank, Speicher, Zugangsdaten, Server &amp; Bot komplett am Stück ein. Einzelschritte bleiben darunter für gezielte Updates verfügbar.",
+            title="2. Cloudflare einrichten (1-Klick-Assistent)",
+            description="Erkennt automatisch, ob du bei Cloudflare angemeldet bist. „Alles automatisch einrichten“ erledigt bei Bedarf auch den Browser-Login und richtet Datenbank, Speicher, Zugangsdaten, Server &amp; Bot komplett am Stück ein.",
         )
 
-        r1 = Adw.ActionRow(title="A. Bei Cloudflare anmelden", subtitle="Einmalig: Öffnet den Browser — dort einfach auf „Allow“ klicken")
-        b1 = Gtk.Button(label="Anmelden", valign=Gtk.Align.CENTER)
-        b1.connect("clicked", self._on_wrangler_login)
-        r1.add_suffix(b1)
-        grp_act.add(r1)
+        self.cf_auth_row = Adw.ActionRow(
+            title=GLib.markup_escape_text("A. Cloudflare-Konto"),
+            subtitle=GLib.markup_escape_text("Prüfe Anmeldung…"),
+        )
+        cf_auth_sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        self.cf_auth_pill = self._make_status_pill("Prüft…", "tp-pill-neutral")
+        self.cf_auth_refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", valign=Gtk.Align.CENTER)
+        self.cf_auth_refresh_btn.add_css_class("flat")
+        self.cf_auth_refresh_btn.set_tooltip_text("Cloudflare-Anmeldung jetzt neu prüfen")
+        self.cf_auth_refresh_btn.connect("clicked", lambda _b: self._refresh_cloudflare_auth_status(force=True))
+        self.cf_auth_login_btn = Gtk.Button(label="Anmelden", valign=Gtk.Align.CENTER)
+        self.cf_auth_login_btn.connect("clicked", self._on_wrangler_login)
+        cf_auth_sfx.append(self.cf_auth_pill)
+        cf_auth_sfx.append(self.cf_auth_refresh_btn)
+        cf_auth_sfx.append(self.cf_auth_login_btn)
+        self.cf_auth_row.add_suffix(cf_auth_sfx)
+        grp_act.add(self.cf_auth_row)
 
-        r_auto = Adw.ActionRow(
-            title=GLib.markup_escape_text("Empfohlen: Alles automatisch einrichten (B–F)"),
+        self.cf_auto_setup_row = Adw.ActionRow(
+            title=GLib.markup_escape_text("Empfohlen: Alles automatisch einrichten (A–F)"),
             subtitle=GLib.markup_escape_text(
-                "Prüft Datenbank & Speicher, sendet Zugangsdaten, startet den Server, verbindet den Bot & testet live"
+                "Prüft Anmeldung (meldet dich bei Bedarf an), Datenbank & Speicher, sendet Zugangsdaten, startet Server & Bot"
             ),
         )
-        r_auto.add_prefix(Gtk.Image.new_from_icon_name("emblem-default-symbolic"))
+        self.cf_auto_setup_row.add_prefix(Gtk.Image.new_from_icon_name("emblem-default-symbolic"))
         self.btn_cf_setup_all = Gtk.Button(label="Alles automatisch einrichten (B–F)", valign=Gtk.Align.CENTER)
         self.btn_cf_setup_all.add_css_class("suggested-action")
         self.btn_cf_setup_all.connect("clicked", self._on_setup_cloudflare_all_in_one)
-        r_auto.add_suffix(self.btn_cf_setup_all)
-        grp_act.add(r_auto)
+        self.cf_auto_setup_row.add_suffix(self.btn_cf_setup_all)
+        grp_act.add(self.cf_auto_setup_row)
 
         r2 = Adw.ActionRow(title="B. Datenbank &amp; Speicher prüfen", subtitle="Prüft deine Cloudflare-Datenbank, deinen Speicher &amp; aktive Zugänge")
         b2_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
@@ -842,31 +867,45 @@ class PagesSetupMixin:
         self.gh_secrets_status_row.add_suffix(self.gh_secrets_status_pill)
         grp_gh.add(self.gh_secrets_status_row)
 
-        r1 = Adw.ActionRow(title="1. Mit GitHub verbinden", subtitle="Einmaliger Login im Browser")
-        b1 = Gtk.Button(label="Anmelden", valign=Gtk.Align.CENTER)
-        b1.connect("clicked", self._on_gh_auth_login)
-        r1.add_suffix(b1)
-        grp_gh.add(r1)
+        self.gh_login_row = Adw.ActionRow(
+            title=GLib.markup_escape_text("1. Mit GitHub verbinden"),
+            subtitle=GLib.markup_escape_text("Einmaliger Login im Browser (erkennt aktive Anmeldung automatisch)"),
+        )
+        self.gh_login_btn = Gtk.Button(label="Anmelden", valign=Gtk.Align.CENTER)
+        self.gh_login_btn.connect("clicked", self._on_gh_auth_login)
+        self.gh_login_row.add_suffix(self.gh_login_btn)
+        grp_gh.add(self.gh_login_row)
 
-        r2 = Adw.ActionRow(title="2. App-Signatur zu GitHub übertragen", subtitle="Speichert die 4 Signier-Daten sicher in deinem GitHub-Projekt")
-        b2 = Gtk.Button(label="Übertragen", valign=Gtk.Align.CENTER)
-        b2.add_css_class("suggested-action")
-        b2.connect("clicked", self._on_push_github_apk_secrets)
-        r2.add_suffix(b2)
-        grp_gh.add(r2)
+        self.gh_push_secrets_row = Adw.ActionRow(
+            title=GLib.markup_escape_text("2. App-Signatur zu GitHub übertragen"),
+            subtitle=GLib.markup_escape_text("Speichert die 4 Signier-Daten sicher in deinem GitHub-Projekt"),
+        )
+        gh_push_sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        self.gh_push_secrets_pill = self._make_status_pill("", "tp-pill-neutral")
+        self.gh_push_secrets_pill.set_visible(False)
+        self.gh_push_secrets_btn = Gtk.Button(label="Übertragen", valign=Gtk.Align.CENTER)
+        self.gh_push_secrets_btn.add_css_class("suggested-action")
+        self.gh_push_secrets_btn.connect("clicked", self._on_push_github_apk_secrets)
+        gh_push_sfx.append(self.gh_push_secrets_pill)
+        gh_push_sfx.append(self.gh_push_secrets_btn)
+        self.gh_push_secrets_row.add_suffix(gh_push_sfx)
+        grp_gh.add(self.gh_push_secrets_row)
 
-        r3 = Adw.ActionRow(title="3. Android-App jetzt bauen", subtitle="Startet den Bau — nach ca. 3 Minuten unter GitHub → Actions herunterladbar")
+        self.gh_build_row = Adw.ActionRow(
+            title=GLib.markup_escape_text("3. Android-App jetzt bauen"),
+            subtitle=GLib.markup_escape_text("Startet den Bau (inkl. automatischem Login & Signatur-Prüfung) — ca. 3 Min."),
+        )
         gh_build_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
-        b3 = Gtk.Button(label="App bauen", valign=Gtk.Align.CENTER)
-        b3.connect("clicked", self._on_trigger_github_apk_workflow)
+        self.gh_build_btn = Gtk.Button(label="App bauen", valign=Gtk.Align.CENTER)
+        self.gh_build_btn.connect("clicked", self._on_trigger_github_apk_workflow)
         self.gh_actions_btn = Gtk.Button(label="Build-Fortschritt öffnen", valign=Gtk.Align.CENTER)
         self.gh_actions_btn.set_tooltip_text("Öffnet die GitHub Actions Seite für dein Projekt im Browser")
         self.gh_actions_btn.set_visible(False)
         self.gh_actions_btn.connect("clicked", self._on_open_github_actions)
-        gh_build_box.append(b3)
+        gh_build_box.append(self.gh_build_btn)
         gh_build_box.append(self.gh_actions_btn)
-        r3.add_suffix(gh_build_box)
-        grp_gh.add(r3)
+        self.gh_build_row.add_suffix(gh_build_box)
+        grp_gh.add(self.gh_build_row)
         body.append(grp_gh)
 
     def _build_step_import(self) -> None:
@@ -1046,7 +1085,10 @@ class PagesSetupMixin:
             title="Staffeln zusammenfassen (spart Schreib-Limit)",
             subtitle="Speichert alle Folgen einer Staffel gebündelt statt einzeln.",
         )
+        self._pack_seasons_user_modified = False
+        self._programmatic_pack_seasons_update = False
         self.pack_seasons_switch.set_active(True)
+        self.pack_seasons_switch.connect("notify::active", self._on_pack_seasons_manual_changed)
         exp_adv.add_row(self.pack_seasons_switch)
 
         self.d1_quota_guard_switch = Adw.SwitchRow(

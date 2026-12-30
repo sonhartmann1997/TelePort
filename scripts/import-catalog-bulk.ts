@@ -74,6 +74,7 @@ export interface ChunkManifestEntry {
   statements: number;
   catalogRows: number;
   sourcesRows: number;
+  allowlistRows?: number;
   includesSystemMetaUpdate: boolean;
 }
 
@@ -91,8 +92,11 @@ export interface BulkImportManifest {
   uniqueSourcesRows: number;
   tombstoneCatalogRows: number;
   tombstoneSourcesRows: number;
+  allowlistRows?: number;
   estimatedD1Writes: number;
   skippedUnchangedRows: number;
+  previousDeltaEntriesCount?: number;
+  deltaPackModeMismatch?: boolean;
   mappedIdsCount: number;
   chunkCount: number;
   createdAtMs: number;
@@ -602,12 +606,14 @@ export function estimateD1RowWrites(
   catalogRows: number,
   sourcesRows: number,
   tombstoneCatalogRows = 0,
-  tombstoneSourcesRows = 0
+  tombstoneSourcesRows = 0,
+  allowlistRows = 0
 ): number {
   const totalCatalog = Math.max(0, catalogRows) + Math.max(0, tombstoneCatalogRows);
   const totalSources = Math.max(0, sourcesRows) + Math.max(0, tombstoneSourcesRows);
-  if (totalCatalog === 0 && totalSources === 0) return 0;
-  return totalCatalog * 4 + totalSources * 3 + 2;
+  const totalAllowlist = Math.max(0, allowlistRows);
+  if (totalCatalog === 0 && totalSources === 0 && totalAllowlist === 0) return 0;
+  return totalCatalog * 4 + totalSources * 3 + totalAllowlist * 2 + 2;
 }
 
 // ============================================================================
@@ -1241,8 +1247,11 @@ class SqlChunkWriter {
   private bufferBytes = 0;
   private chunkCatalogRows = 0;
   private chunkSourcesRows = 0;
+  private chunkAllowlistRows = 0;
   private chunkRowCount = 0;
+  private chunkStateKeys = new Set<string>();
   readonly entries: ChunkManifestEntry[] = [];
+  readonly stateKeysByChunk: Record<string, string[]> = {};
 
   constructor(
     private readonly outDir: string,
@@ -1255,7 +1264,12 @@ class SqlChunkWriter {
     }
   }
 
-  addStatement(sql: string, kind: 'catalog' | 'sources' | 'meta', rowCount = 1): void {
+  addStatement(
+    sql: string,
+    kind: 'catalog' | 'sources' | 'meta' | 'allowlist',
+    rowCount = 1,
+    stateKeys?: Iterable<string>
+  ): void {
     // Hard safety guard: never allow transaction statements in remote D1 chunk files
     if (/^\s*(BEGIN|COMMIT|ROLLBACK)\b/i.test(sql)) {
       throw new Error('D1_TRANSACTION_STATEMENT_FORBIDDEN');
@@ -1278,6 +1292,12 @@ class SqlChunkWriter {
     this.chunkRowCount += effectiveRows;
     if (kind === 'catalog') this.chunkCatalogRows += effectiveRows;
     if (kind === 'sources') this.chunkSourcesRows += effectiveRows;
+    if (kind === 'allowlist') this.chunkAllowlistRows += effectiveRows;
+    if (stateKeys) {
+      for (const k of stateKeys) {
+        if (k) this.chunkStateKeys.add(k);
+      }
+    }
   }
 
   finalizeWithSystemMeta(metaSql: string, extraStatements: string[] = []): void {
@@ -1292,6 +1312,19 @@ class SqlChunkWriter {
       this.bufferBytes += Buffer.byteLength(line, 'utf8');
     }
     this.flush(true);
+  }
+
+  finalizeExtraOnly(extraStatements: string[] = []): void {
+    for (const extraSql of extraStatements) {
+      if (!extraSql || !extraSql.trim()) continue;
+      if (/^\s*(BEGIN|COMMIT|ROLLBACK)\b/i.test(extraSql)) {
+        throw new Error('D1_TRANSACTION_STATEMENT_FORBIDDEN');
+      }
+      const line = `${extraSql.trim()}\n`;
+      this.buffer.push(line);
+      this.bufferBytes += Buffer.byteLength(line, 'utf8');
+    }
+    this.flush(false);
   }
 
   private flush(includesSystemMetaUpdate: boolean): void {
@@ -1313,14 +1346,20 @@ class SqlChunkWriter {
       statements: this.buffer.length,
       catalogRows: this.chunkCatalogRows,
       sourcesRows: this.chunkSourcesRows,
+      ...(this.chunkAllowlistRows > 0 ? { allowlistRows: this.chunkAllowlistRows } : {}),
       includesSystemMetaUpdate,
     });
+    if (this.chunkStateKeys.size > 0) {
+      this.stateKeysByChunk[fileName] = Array.from(this.chunkStateKeys);
+    }
 
     this.buffer = [];
     this.bufferBytes = 0;
     this.chunkCatalogRows = 0;
     this.chunkSourcesRows = 0;
+    this.chunkAllowlistRows = 0;
     this.chunkRowCount = 0;
+    this.chunkStateKeys.clear();
   }
 }
 
@@ -1367,10 +1406,35 @@ export function computeZkSourceAllowlistHash(pepper: string, canonicalRef: strin
     .replace(/=+$/g, '');
 }
 
-interface LocalDeltaState {
+export interface LocalDeltaState {
   version: 1;
   updatedAtMs: number;
+  packSeasons?: boolean;
+  zkAllowlistSynced?: boolean;
   entries: Record<string, string>;
+  chunkStateKeys?: Record<string, string[]>;
+}
+
+export function inferDeltaStatePackSeasons(state: LocalDeltaState | null | undefined): boolean | null {
+  if (!state || typeof state !== 'object') return null;
+  if (typeof state.packSeasons === 'boolean') return state.packSeasons;
+  let packedCount = 0;
+  let unpackedCount = 0;
+  for (const key of Object.keys(state.entries || {})) {
+    if (!key.startsWith('src:')) continue;
+    const lastColon = key.lastIndexOf(':');
+    const secondLastColon = lastColon > 4 ? key.lastIndexOf(':', lastColon - 1) : -1;
+    if (secondLastColon <= 4) continue;
+    const season = Number(key.slice(secondLastColon + 1, lastColon));
+    const episode = Number(key.slice(lastColon + 1));
+    if (!Number.isSafeInteger(season) || season <= 0 || !Number.isSafeInteger(episode)) continue;
+    if (episode === 0) packedCount++;
+    else if (episode > 0) unpackedCount++;
+  }
+  if (packedCount > 0 && unpackedCount === 0) return true;
+  if (unpackedCount > 0 && packedCount === 0) return false;
+  if (packedCount > 0 || unpackedCount > 0) return packedCount >= unpackedCount;
+  return null;
 }
 
 function loadLocalDeltaState(stateFilePath: string): LocalDeltaState {
@@ -1382,12 +1446,81 @@ function loadLocalDeltaState(stateFilePath: string): LocalDeltaState {
   return {
     version: 1,
     updatedAtMs: Number(parsed.updatedAtMs ?? 0),
+    ...(typeof parsed.packSeasons === 'boolean' ? { packSeasons: parsed.packSeasons } : {}),
+    ...(typeof parsed.zkAllowlistSynced === 'boolean' ? { zkAllowlistSynced: parsed.zkAllowlistSynced } : {}),
     entries: parsed.entries && typeof parsed.entries === 'object' ? { ...parsed.entries } : {},
   };
 }
 
 function saveLocalDeltaState(stateFilePath: string, state: LocalDeltaState): void {
   writePrivateFileAtomic0600(stateFilePath, `${JSON.stringify(state, null, 2)}\n`, 'stateFile');
+}
+
+/**
+ * Promotes delta state entries from a deferred `pending-import-state.json` into `stateFilePath`.
+ * - When `fullCommit` is true, writes the full pending state (stripping transient `chunkStateKeys`).
+ * - When `fullCommit` is false (e.g. quota pause exit 42 or abort), merges ONLY the keys belonging
+ *   to `completedChunks` so already-uploaded chunks are never re-uploaded even if the checkpoint is discarded.
+ */
+export function promoteCompletedChunksIntoDeltaState(
+  stateFilePath: string,
+  pendingStatePath: string,
+  completedChunks: Iterable<string>,
+  fullCommit = false
+): { promotedEntries: number; removedEntries: number } {
+  if (!fs.existsSync(pendingStatePath)) {
+    return { promotedEntries: 0, removedEntries: 0 };
+  }
+  assertNotSymlinkOrForeignFile(pendingStatePath, 'pendingState');
+  const pending = JSON.parse(fs.readFileSync(pendingStatePath, 'utf8')) as Partial<LocalDeltaState>;
+  const pendingEntries = pending.entries && typeof pending.entries === 'object' ? pending.entries : {};
+
+  if (fullCommit) {
+    const cleanState: LocalDeltaState = {
+      version: 1,
+      updatedAtMs: Number(pending.updatedAtMs ?? Date.now()),
+      ...(typeof pending.packSeasons === 'boolean' ? { packSeasons: pending.packSeasons } : {}),
+      ...(typeof pending.zkAllowlistSynced === 'boolean' ? { zkAllowlistSynced: pending.zkAllowlistSynced } : {}),
+      entries: { ...pendingEntries },
+    };
+    saveLocalDeltaState(stateFilePath, cleanState);
+    return { promotedEntries: Object.keys(cleanState.entries).length, removedEntries: 0 };
+  }
+
+  const chunkMap =
+    pending.chunkStateKeys && typeof pending.chunkStateKeys === 'object' ? pending.chunkStateKeys : null;
+  if (!chunkMap) {
+    return { promotedEntries: 0, removedEntries: 0 };
+  }
+
+  const current = loadLocalDeltaState(stateFilePath);
+  let promotedEntries = 0;
+  let removedEntries = 0;
+  for (const chunkFile of completedChunks) {
+    const keys = chunkMap[chunkFile];
+    if (!Array.isArray(keys)) continue;
+    for (const k of keys) {
+      if (typeof k !== 'string' || !k) continue;
+      if (Object.prototype.hasOwnProperty.call(pendingEntries, k)) {
+        if (current.entries[k] !== pendingEntries[k]) {
+          current.entries[k] = pendingEntries[k];
+          promotedEntries++;
+        }
+      } else if (Object.prototype.hasOwnProperty.call(current.entries, k)) {
+        delete current.entries[k];
+        removedEntries++;
+      }
+    }
+  }
+  if (promotedEntries > 0 || removedEntries > 0) {
+    current.updatedAtMs = Date.now();
+    if (typeof pending.packSeasons === 'boolean') {
+      current.packSeasons = pending.packSeasons;
+    }
+    // Keep existing zkAllowlistSynced status on partial promotion (full allowlist seed finishes in the final chunk).
+    saveLocalDeltaState(stateFilePath, current);
+  }
+  return { promotedEntries, removedEntries };
 }
 
 export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<BulkImportResult> {
@@ -1473,45 +1606,117 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
   const writer = new SqlChunkWriter(outDir, opts.dryRun, opts.maxRowsPerChunk, opts.maxChunkBytes);
   const nowMs = opts.nowMs ?? Date.now();
   const deltaState = stateFilePath ? loadLocalDeltaState(stateFilePath) : null;
-  const hadPreviousDeltaEntries = Boolean(deltaState && Object.keys(deltaState.entries).length > 0);
+  const previousDeltaEntriesCount = deltaState ? Object.keys(deltaState.entries).length : 0;
+  const hadPreviousDeltaEntries = previousDeltaEntriesCount > 0;
+  const prevDeltaPackMode = deltaState ? inferDeltaStatePackSeasons(deltaState) : null;
+  const deltaPackModeMismatch = Boolean(
+    deltaState && hadPreviousDeltaEntries && prevDeltaPackMode !== null && prevDeltaPackMode !== Boolean(opts.packSeasons)
+  );
+  // Only re-seed zk_source_allowlist for ALL rows on an initial import or one-time upgrade from a pre-allowlist state file.
+  // Once zkAllowlistSynced is true, delta runs emit zk_source_allowlist ONLY for newly emitted/changed source rows!
+  const needsFullZkAllowlistSeed = !deltaState || !hadPreviousDeltaEntries || deltaState.zkAllowlistSynced !== true;
   const seenStateKeys = deltaState ? new Set<string>() : null;
 
   const batchSize = Math.max(1, Math.min(50, Math.floor(Number(opts.multiRowBatchSize ?? 25) || 25)));
   // Cloudflare D1 hard limit: SQLITE_MAX_SQL_LENGTH = 100 KB -> keep every single multi-row INSERT <= 75 KB!
   const MAX_MULTI_INSERT_BYTES = 75_000;
   const catalogTupleBatch: string[] = [];
+  const catalogBatchStateKeys: string[] = [];
   let catalogBatchBytes = 0;
   const sourcesTupleBatch: string[] = [];
+  const sourcesBatchStateKeys: string[] = [];
+  const sourcesBatchZkRefs = new Map<string, string>();
   let sourcesBatchBytes = 0;
+  let allowlistRows = 0;
+  let zkAllowlistSchemaEmitted = false;
+  const emittedZkAllowlistRefs = new Set<string>();
+  const discoveredStorageChannels = new Set<string>();
+  const discoveredZkSourceRefs = new Map<string, string>();
+  const zkAllowlistPepper = String(
+    opts.userIdPepper ?? process.env.USER_ID_PEPPER ?? process.env.USER_HASH_PEPPER ?? ''
+  ).trim();
+  const emitZkAllowlistRefs = (refs: Map<string, string>) => {
+    const freshRefs = new Map<string, string>();
+    for (const [ref, ch] of refs.entries()) {
+      if (!emittedZkAllowlistRefs.has(ref)) {
+        freshRefs.set(ref, ch);
+      }
+    }
+    if (freshRefs.size === 0) return;
+    if (!zkAllowlistPepper) {
+      throw new Error(
+        'USER_ID_PEPPER_REQUIRED: USER_ID_PEPPER (Umgebungsvariable USER_ID_PEPPER oder opts.userIdPepper) ist zwingend erforderlich, um die opake zk_source_allowlist beim Bulk-Import zu erzeugen.'
+      );
+    }
+    const zkStmts = buildZkSourceAllowlistSqlStatements(
+      freshRefs,
+      zkAllowlistPepper,
+      nowMs,
+      200,
+      !zkAllowlistSchemaEmitted
+    );
+    zkAllowlistSchemaEmitted = true;
+    for (const zStmt of zkStmts) {
+      if (zStmt.isAllowlistData) {
+        allowlistRows += zStmt.rowCount;
+        writer.addStatement(zStmt.sql, 'allowlist', zStmt.rowCount);
+      } else {
+        writer.addStatement(zStmt.sql, 'meta', zStmt.rowCount);
+      }
+    }
+    for (const ref of freshRefs.keys()) {
+      emittedZkAllowlistRefs.add(ref);
+    }
+  };
   const flushCatalogBatch = () => {
     if (catalogTupleBatch.length === 0) return;
-    writer.addStatement(buildCatalogMultiUpsertSql(catalogTupleBatch), 'catalog', catalogTupleBatch.length);
+    writer.addStatement(
+      buildCatalogMultiUpsertSql(catalogTupleBatch),
+      'catalog',
+      catalogTupleBatch.length,
+      catalogBatchStateKeys
+    );
     catalogTupleBatch.length = 0;
+    catalogBatchStateKeys.length = 0;
     catalogBatchBytes = 0;
   };
   const flushSourcesBatch = () => {
     if (sourcesTupleBatch.length === 0) return;
-    writer.addStatement(buildSourcesMultiUpsertSql(sourcesTupleBatch), 'sources', sourcesTupleBatch.length);
+    // Emit zk_source_allowlist hashes BEFORE the corresponding media_sources batch so every chunk
+    // is immediately playable on Day 1 and partial checkpoint promotion never leaves un-allowlisted sources.
+    if (sourcesBatchZkRefs.size > 0) {
+      emitZkAllowlistRefs(sourcesBatchZkRefs);
+      sourcesBatchZkRefs.clear();
+    }
+    writer.addStatement(
+      buildSourcesMultiUpsertSql(sourcesTupleBatch),
+      'sources',
+      sourcesTupleBatch.length,
+      sourcesBatchStateKeys
+    );
     sourcesTupleBatch.length = 0;
+    sourcesBatchStateKeys.length = 0;
     sourcesBatchBytes = 0;
   };
-  const pushCatalogTuple = (tuple: string) => {
+  const pushCatalogTuple = (tuple: string, stateKey: string) => {
     const tBytes = Buffer.byteLength(tuple, 'utf8') + 2;
     if (catalogTupleBatch.length > 0 && (catalogTupleBatch.length >= batchSize || catalogBatchBytes + tBytes > MAX_MULTI_INSERT_BYTES)) {
       flushCatalogBatch();
     }
     catalogTupleBatch.push(tuple);
+    catalogBatchStateKeys.push(stateKey);
     catalogBatchBytes += tBytes;
     if (catalogTupleBatch.length >= batchSize || catalogBatchBytes >= MAX_MULTI_INSERT_BYTES) {
       flushCatalogBatch();
     }
   };
-  const pushSourcesTuple = (tuple: string) => {
+  const pushSourcesTuple = (tuple: string, stateKey: string) => {
     const tBytes = Buffer.byteLength(tuple, 'utf8') + 2;
     if (sourcesTupleBatch.length > 0 && (sourcesTupleBatch.length >= batchSize || sourcesBatchBytes + tBytes > MAX_MULTI_INSERT_BYTES)) {
       flushSourcesBatch();
     }
     sourcesTupleBatch.push(tuple);
+    sourcesBatchStateKeys.push(stateKey);
     sourcesBatchBytes += tBytes;
     if (sourcesTupleBatch.length >= batchSize || sourcesBatchBytes >= MAX_MULTI_INSERT_BYTES) {
       flushSourcesBatch();
@@ -1557,6 +1762,10 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
       skippedUnchangedRows++;
       return;
     }
+    if (srcRow.isDeleted === 0) {
+      collectCanonicalChannelIds(srcRow.sourcesPayload, discoveredStorageChannels);
+      collectZkAllowlistSourceRefs(srcRow.sourcesPayload, sourcesBatchZkRefs);
+    }
     const rev = nextRevision++;
     const aad = buildSourcesAadV2(srcRow.mediaId, srcRow.season, srcRow.episode, opts.keyVersion, rev);
     const encSources = opts.dryRun
@@ -1567,7 +1776,7 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
           aad,
           BUCKET_SIZE_CATALOG
         );
-    pushSourcesTuple(buildSourcesValuesTuple(srcRow, rev, opts.keyVersion, encSources));
+    pushSourcesTuple(buildSourcesValuesTuple(srcRow, rev, opts.keyVersion, encSources), stateKey);
     sourcesRows++;
     uniqueSourcesKeys.add(`${srcRow.mediaId}:${srcRow.season}:${srcRow.episode}`);
     if (deltaState) deltaState.entries[stateKey] = rowHash;
@@ -1665,8 +1874,9 @@ function buildZkSourceAllowlistSqlStatements(
   sourceRefs: Map<string, string>,
   pepper: string,
   nowMs: number,
-  batchSize = 200
-): string[] {
+  batchSize = 200,
+  includeSchema = true
+): Array<{ sql: string; rowCount: number; isAllowlistData: boolean }> {
   if (sourceRefs.size === 0) return [];
   const cleanPepper = String(pepper || '').trim();
   if (!cleanPepper) {
@@ -1675,28 +1885,34 @@ function buildZkSourceAllowlistSqlStatements(
     );
   }
   const entries = Array.from(sourceRefs.entries()).sort(([a], [b]) => a.localeCompare(b));
-  const stmts: string[] = [
-    `CREATE TABLE IF NOT EXISTS zk_source_allowlist (ref_hash TEXT PRIMARY KEY, channel_id TEXT NOT NULL, created_at INTEGER NOT NULL);`,
-    `CREATE INDEX IF NOT EXISTS idx_zk_source_allowlist_ch ON zk_source_allowlist (channel_id);`,
-  ];
+  const stmts: Array<{ sql: string; rowCount: number; isAllowlistData: boolean }> = includeSchema
+    ? [
+        {
+          sql: `CREATE TABLE IF NOT EXISTS zk_source_allowlist (ref_hash TEXT PRIMARY KEY, channel_id TEXT NOT NULL, created_at INTEGER NOT NULL);`,
+          rowCount: 1,
+          isAllowlistData: false,
+        },
+        {
+          sql: `CREATE INDEX IF NOT EXISTS idx_zk_source_allowlist_ch ON zk_source_allowlist (channel_id);`,
+          rowCount: 1,
+          isAllowlistData: false,
+        },
+      ]
+    : [];
   for (let i = 0; i < entries.length; i += batchSize) {
     const slice = entries.slice(i, i + batchSize);
     const tuples = slice.map(([canonicalRef, channelId]) => {
       const refHash = computeZkSourceAllowlistHash(cleanPepper, canonicalRef);
       return `(${sqlSafeB64u(refHash, 'ref_hash')}, ${sqlQuoteString(channelId)}, ${sqlSafeInt(nowMs, 'created_at')})`;
     });
-    stmts.push(
-      `INSERT OR IGNORE INTO zk_source_allowlist (ref_hash, channel_id, created_at) VALUES ${tuples.join(', ')};`
-    );
+    stmts.push({
+      sql: `INSERT OR IGNORE INTO zk_source_allowlist (ref_hash, channel_id, created_at) VALUES ${tuples.join(', ')};`,
+      rowCount: slice.length,
+      isAllowlistData: true,
+    });
   }
   return stmts;
 }
-
-  const discoveredStorageChannels = new Set<string>();
-  const discoveredZkSourceRefs = new Map<string, string>();
-  const zkAllowlistPepper = String(
-    opts.userIdPepper ?? process.env.USER_ID_PEPPER ?? process.env.USER_HASH_PEPPER ?? ''
-  ).trim();
 
   try {
     for await (const rawRecord of streamInputRecords(inputPath, resolvedFormat, opts.sqliteTable)) {
@@ -1728,7 +1944,7 @@ function buildZkSourceAllowlistSqlStatements(
                 aad,
                 BUCKET_SIZE_CATALOG
               );
-          pushCatalogTuple(buildCatalogValuesTuple(normalized.catalog, rev, opts.keyVersion, encMeta));
+          pushCatalogTuple(buildCatalogValuesTuple(normalized.catalog, rev, opts.keyVersion, encMeta), stateKey);
           catalogRows++;
           uniqueCatalogKeys.add(normalized.catalog.mediaId);
           if (deltaState) deltaState.entries[stateKey] = rowHash;
@@ -1736,7 +1952,7 @@ function buildZkSourceAllowlistSqlStatements(
       }
 
       for (const srcRow of normalized.sources) {
-        if (srcRow.isDeleted === 0) {
+        if (srcRow.isDeleted === 0 && needsFullZkAllowlistSeed) {
           collectCanonicalChannelIds(srcRow.sourcesPayload, discoveredStorageChannels);
           collectZkAllowlistSourceRefs(srcRow.sourcesPayload, discoveredZkSourceRefs);
         }
@@ -1850,7 +2066,7 @@ function buildZkSourceAllowlistSqlStatements(
                   aad,
                   BUCKET_SIZE_CATALOG
                 );
-            writer.addStatement(buildCatalogTombstoneSql(mediaId, rev, opts.keyVersion, nowMs, encMeta), 'catalog');
+            writer.addStatement(buildCatalogTombstoneSql(mediaId, rev, opts.keyVersion, nowMs, encMeta), 'catalog', 1, [prevKey]);
             tombstoneCatalogRows++;
           }
           delete deltaState.entries[prevKey];
@@ -1880,7 +2096,9 @@ function buildZkSourceAllowlistSqlStatements(
                   );
               writer.addStatement(
                 buildSourcesTombstoneSql(mediaId, season, episode, rev, opts.keyVersion, nowMs, encSources),
-                'sources'
+                'sources',
+                1,
+                [prevKey]
               );
               tombstoneSourcesRows++;
             }
@@ -1892,32 +2110,39 @@ function buildZkSourceAllowlistSqlStatements(
 
     const totalEmittedRows = catalogRows + sourcesRows + tombstoneCatalogRows + tombstoneSourcesRows;
     const endRevision = totalEmittedRows > 0 ? nextRevision - 1 : opts.startRevision - 1;
-    if (totalEmittedRows > 0) {
-      if ((discoveredZkSourceRefs.size > 0 || discoveredStorageChannels.size > 0) && !zkAllowlistPepper) {
+    const remainingLegacyAllowlistRefs = new Map<string, string>();
+    for (const [ref, ch] of discoveredZkSourceRefs.entries()) {
+      if (!emittedZkAllowlistRefs.has(ref)) {
+        remainingLegacyAllowlistRefs.set(ref, ch);
+      }
+    }
+    const hasPendingAllowlistSeed = needsFullZkAllowlistSeed && remainingLegacyAllowlistRefs.size > 0;
+    if (totalEmittedRows > 0 || hasPendingAllowlistSeed) {
+      if ((remainingLegacyAllowlistRefs.size > 0 || discoveredStorageChannels.size > 0) && !zkAllowlistPepper) {
         throw new Error(
           'USER_ID_PEPPER_REQUIRED: USER_ID_PEPPER (Umgebungsvariable USER_ID_PEPPER oder opts.userIdPepper) ist zwingend erforderlich, um die opake zk_source_allowlist beim Bulk-Import zu erzeugen.'
         );
       }
-      const storageChSql = buildStorageChannelsInsertOrIgnoreSql(Array.from(discoveredStorageChannels), nowMs);
-      const zkAllowlistStmts = buildZkSourceAllowlistSqlStatements(
-        discoveredZkSourceRefs,
-        zkAllowlistPepper,
-        nowMs
-      );
-      for (const zSql of zkAllowlistStmts) {
-        writer.addStatement(zSql, 'meta');
+      if (remainingLegacyAllowlistRefs.size > 0) {
+        emitZkAllowlistRefs(remainingLegacyAllowlistRefs);
       }
-      writer.finalizeWithSystemMeta(
-        buildSystemMetaUpdateSql(endRevision, nowMs),
-        storageChSql ? [storageChSql] : []
-      );
+      const storageChSql = buildStorageChannelsInsertOrIgnoreSql(Array.from(discoveredStorageChannels), nowMs);
+      if (totalEmittedRows > 0) {
+        writer.finalizeWithSystemMeta(
+          buildSystemMetaUpdateSql(endRevision, nowMs),
+          storageChSql ? [storageChSql] : []
+        );
+      } else {
+        writer.finalizeExtraOnly(storageChSql ? [storageChSql] : []);
+      }
     }
 
     const estimatedD1Writes = estimateD1RowWrites(
       catalogRows,
       sourcesRows,
       tombstoneCatalogRows,
-      tombstoneSourcesRows
+      tombstoneSourcesRows,
+      allowlistRows
     );
 
     const manifest: BulkImportManifest = {
@@ -1934,8 +2159,10 @@ function buildZkSourceAllowlistSqlStatements(
       uniqueSourcesRows: uniqueSourcesKeys.size,
       tombstoneCatalogRows,
       tombstoneSourcesRows,
+      ...(allowlistRows > 0 ? { allowlistRows } : {}),
       estimatedD1Writes,
       skippedUnchangedRows,
+      ...(stateFilePath ? { previousDeltaEntriesCount, deltaPackModeMismatch } : {}),
       mappedIdsCount: sanitizer.getMappedCount(),
       chunkCount: writer.entries.length,
       createdAtMs: nowMs,
@@ -1951,7 +2178,16 @@ function buildZkSourceAllowlistSqlStatements(
       }
       if (stateFilePath && deltaState) {
         deltaState.updatedAtMs = nowMs;
-        saveLocalDeltaState(pendingStateOutPath || stateFilePath, deltaState);
+        deltaState.packSeasons = Boolean(opts.packSeasons);
+        deltaState.zkAllowlistSynced = true;
+        if (pendingStateOutPath) {
+          saveLocalDeltaState(pendingStateOutPath, {
+            ...deltaState,
+            chunkStateKeys: writer.stateKeysByChunk,
+          });
+        } else {
+          saveLocalDeltaState(stateFilePath, deltaState);
+        }
       }
     }
 

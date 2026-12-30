@@ -112,15 +112,17 @@
 
     const row = await tpV1QueryAuthRowWithBotsMaskFallback(
       rawDb,
-      "SELECT u.user_hash, u.role, u.status, u.is_vip, d.device_id, d.platform, d.device_pubkey_b64u, d.wrapped_user_key_b64u, d.revoked_at, d.last_seen_at, EXISTS(SELECT 1 FROM pairing_sessions p WHERE p.user_hash = u.user_hash AND p.device_id = d.device_id AND p.status = 'approved') AS has_approved_pairing, k.wrapped_app_key_b64u, m.db_epoch_id, m.current_key_version, m.min_write_key_version FROM allowed_users u JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 LEFT JOIN key_envelopes k ON k.user_hash = u.user_hash AND k.device_id = d.device_id AND k.key_version = m.current_key_version AND k.status = 'active' WHERE u.user_hash = ?1",
+      "SELECT u.user_hash, u.role, u.status, u.is_vip, d.device_id, d.platform, d.device_pubkey_b64u, d.wrapped_user_key_b64u, d.revoked_at, d.last_seen_at, EXISTS(SELECT 1 FROM pairing_sessions p WHERE p.user_hash = u.user_hash AND p.device_id = d.device_id AND p.status = 'approved') AS has_approved_pairing, EXISTS(SELECT 1 FROM device_revocations dr WHERE dr.device_id = ?2) AS device_global_revoked, k.wrapped_app_key_b64u, m.db_epoch_id, m.current_key_version, m.min_write_key_version FROM allowed_users u JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 LEFT JOIN key_envelopes k ON k.user_hash = u.user_hash AND k.device_id = d.device_id AND k.key_version = m.current_key_version AND k.status = 'active' WHERE u.user_hash = ?1",
       "SELECT u.user_hash, u.role, u.status, d.device_id, d.platform, d.device_pubkey_b64u, d.wrapped_user_key_b64u, d.revoked_at, d.last_seen_at, EXISTS(SELECT 1 FROM pairing_sessions p WHERE p.user_hash = u.user_hash AND p.device_id = d.device_id AND p.status = 'approved') AS has_approved_pairing, k.wrapped_app_key_b64u, m.db_epoch_id, m.current_key_version, m.min_write_key_version FROM allowed_users u JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 LEFT JOIN key_envelopes k ON k.user_hash = u.user_hash AND k.device_id = d.device_id AND k.key_version = m.current_key_version AND k.status = 'active' WHERE u.user_hash = ?1",
       [String(ticket.uh), String(ticket.did)]
     );
 
     const isApkDeviceRevoked = Boolean(
       (row && row.revoked_at !== null) ||
-        (typeof tpV14IsDeviceRevoked === "function" &&
-          (await tpV14IsDeviceRevoked(rawDb, String(ticket.did))))
+        (row && row.device_global_revoked !== undefined
+          ? Number(row.device_global_revoked || 0) === 1
+          : typeof tpV14IsDeviceRevoked === "function" &&
+            (await tpV14IsDeviceRevoked(rawDb, String(ticket.did))))
     );
     if (!row || row.status !== "active" || isApkDeviceRevoked) {
       return tpV1JsonResponse(
@@ -184,30 +186,35 @@
     }
 
     const prevLastSeenAt = Number(row.last_seen_at || 0);
-    if (now - prevLastSeenAt > TP_V1_LAST_SEEN_THROTTLE_MS) {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      await rawDb
-        .prepare(
-          "UPDATE user_devices SET last_seen_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND COALESCE(last_seen_at, 0) < ?4"
-        )
-        .bind(now, String(ticket.uh), String(ticket.did), now - TP_V1_LAST_SEEN_THROTTLE_MS)
-        .run();
-    }
-
-    if (
+    const shouldUpdateLastSeen = now - prevLastSeenAt > TP_V1_LAST_SEEN_THROTTLE_MS;
+    const hasApprovedPairing =
       Number(row.has_approved_pairing || 0) === 1 &&
-      typeof tpV14AfterApkVerifySuccess === "function"
-    ) {
+      typeof tpV14AfterApkVerifySuccess === "function";
+
+    if (hasApprovedPairing) {
       await tpV14AfterApkVerifySuccess(rawDb, String(ticket.uh), String(ticket.did));
     }
 
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const activeEnvsRes = await rawDb
+    const activeEnvsStmt = rawDb
       .prepare(
-        "SELECT device_id, key_version, status, wrapped_app_key_b64u, updated_at FROM key_envelopes WHERE user_hash = ?1 AND (device_id = ?2 OR device_id = '*') AND status = 'active' ORDER BY key_version ASC"
+        "SELECT device_id, key_version, status, wrapped_app_key_b64u, updated_at FROM key_envelopes WHERE user_hash = ?1 AND (device_id = ?2 OR device_id = '*') AND status = 'active'"
       )
-      .bind(row.user_hash, row.device_id)
-      .all();
+      .bind(row.user_hash, row.device_id);
+
+    let activeEnvsRes = null;
+    if (shouldUpdateLastSeen) {
+      const updateLastSeenStmt = rawDb
+        .prepare(
+          "UPDATE user_devices SET last_seen_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND COALESCE(last_seen_at, 0) < ?4"
+        )
+        .bind(now, String(ticket.uh), String(ticket.did), now - TP_V1_LAST_SEEN_THROTTLE_MS);
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const [, envBatchRes] = await rawDb.batch([updateLastSeenStmt, activeEnvsStmt]);
+      activeEnvsRes = envBatchRes;
+    } else {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      activeEnvsRes = await activeEnvsStmt.all();
+    }
 
     const envByVersion = new Map();
     for (const envRow of activeEnvsRes?.results || []) {
@@ -295,11 +302,13 @@
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const res = await rawDb
       .prepare(
-        "SELECT device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at FROM user_devices WHERE user_hash = ?1 ORDER BY created_at DESC"
+        "SELECT device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at FROM user_devices WHERE user_hash = ?1"
       )
       .bind(caller.user_hash)
       .all();
-    const devices = res?.results || [];
+    const devices = (Array.isArray(res?.results) ? res.results : []).slice().sort(
+      (a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0)
+    );
     const thirtyDaysAgo = Date.now() - TP_V1_THIRTY_DAYS_MS;
     const recentRevocations = devices.filter(
       (d) =>
@@ -307,16 +316,53 @@
         Number(d.revoked_at) > thirtyDaysAgo &&
         Number(d.revoked_by_admin || 0) === 0
     ).length;
-    return tpV1JsonResponse(request, url, env, {
-      ok: true,
-      user_hash: caller.user_hash,
-      max_devices: TP_V1_MAX_ACTIVE_DEVICES,
-      max_active_devices: TP_V1_MAX_ACTIVE_DEVICES,
-      revocations_last_30d: recentRevocations,
-      max_revocations_30d: TP_V1_MAX_REVOCATIONS_30D,
-      remaining_revocations_30d: Math.max(0, TP_V1_MAX_REVOCATIONS_30D - recentRevocations),
-      devices,
-    });
+    const devSig = devices
+      .map(
+        (d) =>
+          `${d.device_id}:${d.platform}:${d.device_name}:${d.device_tier}:${d.revoked_at ?? ""}:${d.revoked_by_admin ?? 0}:${d.last_seen_at ?? 0}`
+      )
+      .join("|");
+    const devHash =
+      typeof computeLightweightEtag === "function"
+        ? computeLightweightEtag(`${caller.user_hash}|${recentRevocations}|${devSig}`)
+            .replace(/^W\//i, "")
+            .replace(/^"|"$/g, "")
+        : `${devices.length}-${recentRevocations}`;
+    const devEtag = `W/"tp1-dev-${devHash}"`;
+    const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
+    const normIfNoneMatch = ifNoneMatch.replace(/^W\//i, "");
+    if (
+      ifNoneMatch &&
+      (ifNoneMatch === devEtag || normIfNoneMatch === devEtag.replace(/^W\//i, ""))
+    ) {
+      return new Response(null, {
+        status: 304,
+        headers: tpV1BuildHeaders(request, url, env, {
+          "Cache-Control": "private, no-store",
+          "ETag": devEtag,
+        }),
+      });
+    }
+    return tpV1JsonResponse(
+      request,
+      url,
+      env,
+      {
+        ok: true,
+        user_hash: caller.user_hash,
+        max_devices: TP_V1_MAX_ACTIVE_DEVICES,
+        max_active_devices: TP_V1_MAX_ACTIVE_DEVICES,
+        revocations_last_30d: recentRevocations,
+        max_revocations_30d: TP_V1_MAX_REVOCATIONS_30D,
+        remaining_revocations_30d: Math.max(0, TP_V1_MAX_REVOCATIONS_30D - recentRevocations),
+        devices,
+      },
+      200,
+      {
+        "Cache-Control": "private, no-store",
+        "ETag": devEtag,
+      }
+    );
   }
 
   if (
@@ -523,6 +569,7 @@
     if (
       deviceId &&
       deviceId !== "*" &&
+      !(caller.device_revocation_checked && deviceId === caller.device_id) &&
       typeof tpV14IsDeviceRevoked === "function" &&
       (await tpV14IsDeviceRevoked(rawDb, deviceId))
     ) {
@@ -542,7 +589,7 @@
 
     const envStmt = rawDb
       .prepare(
-        "SELECT device_id, key_version, status, wrapped_app_key_b64u, updated_at FROM key_envelopes WHERE user_hash = ?1 AND (device_id = ?2 OR device_id = '*') AND status = 'active' ORDER BY key_version ASC"
+        "SELECT device_id, key_version, status, wrapped_app_key_b64u, updated_at FROM key_envelopes WHERE user_hash = ?1 AND (device_id = ?2 OR device_id = '*') AND status = 'active'"
       )
       .bind(caller.user_hash, deviceId);
 
@@ -2337,13 +2384,29 @@
             400
           );
         }
-        await kvBinding.put(`tp_catalog_snapshot_v1:part:${partFile}`, envelopeB64u);
+        const kvPartKey = `tp_catalog_snapshot_v1:part:${partFile}`;
+        let skippedUnchanged = false;
+        if (typeof kvBinding.getWithMetadata === "function") {
+          try {
+            const existing = await kvBinding.getWithMetadata(kvPartKey, { type: "text" });
+            if (existing?.value && existing?.metadata?.sha256 === computedSha) {
+              skippedUnchanged = true;
+            }
+          } catch {}
+        }
+        if (!skippedUnchanged) {
+          await kvBinding.put(kvPartKey, envelopeB64u, { metadata: { sha256: computedSha } });
+          try {
+            globalThis.__tpV1KvSnapPartCache?.delete(kvBinding);
+          } catch {}
+        }
         return tpV1JsonResponse(request, url, env, {
           ok: true,
           kind: "part",
           file: partFile,
           bytes: envelopeB64u.length,
           sha256: computedSha,
+          ...(skippedUnchanged ? { kv_write_skipped: true } : {}),
         });
       }
 
@@ -2702,6 +2765,10 @@
           prevPartFiles = new Set();
         }
         await kvBinding.put(SNAP_MANIFEST_KV_ENTRY, JSON.stringify(cleanManifest));
+        try {
+          globalThis.__tpV1KvSnapManifestCache?.delete(kvBinding);
+          globalThis.__tpV1KvSnapPartCache?.delete(kvBinding);
+        } catch {}
         if (typeof kvBinding.delete === "function") {
           for (const oldFile of prevPartFiles) {
             if (!nextPartFiles.has(oldFile)) {
@@ -2759,6 +2826,10 @@
         if (typeof kvBinding.delete === "function") {
           await kvBinding.delete(SNAP_MANIFEST_KV_ENTRY);
         }
+        try {
+          globalThis.__tpV1KvSnapManifestCache?.delete(kvBinding);
+          globalThis.__tpV1KvSnapPartCache?.delete(kvBinding);
+        } catch {}
         if (typeof tpV1InvalidateCatalogHeadCache === "function") {
           tpV1InvalidateCatalogHeadCache();
         }

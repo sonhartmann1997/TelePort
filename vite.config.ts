@@ -1,7 +1,9 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import {defineConfig, Plugin} from 'vite';
 import {extractStaticTmaAssets} from './scripts/build-worker.mjs';
 
@@ -61,18 +63,65 @@ function cloudflareStudioPlugin(): Plugin {
     },
     configureServer(server) {
       cleanAiStudioAttachments(path.resolve(rootDir, 'public'));
+      let cachedMtimeKey = '';
+      let cachedEtag = '';
+      let cachedRawBuf: Buffer | null = null;
+      let cachedGzipBuf: Buffer | null = null;
+
+      const getAssembledWorkerBuffers = () => {
+        if (!fs.existsSync(modulesDir)) return null;
+        const files = fs
+          .readdirSync(modulesDir)
+          .filter((f) => f.endsWith('.js'))
+          .sort();
+        if (files.length === 0) return null;
+        let mtimeKey = String(files.length);
+        for (const f of files) {
+          const st = fs.statSync(path.join(modulesDir, f));
+          mtimeKey += `:${st.mtimeMs}:${st.size}`;
+        }
+        if (cachedRawBuf && cachedMtimeKey === mtimeKey) {
+          return { raw: cachedRawBuf, gzip: cachedGzipBuf, etag: cachedEtag };
+        }
+        const combined =
+          files
+            .map((f) => fs.readFileSync(path.join(modulesDir, f), 'utf8').trimEnd())
+            .join('\n\n') + '\n';
+        cachedRawBuf = Buffer.from(combined, 'utf8');
+        cachedGzipBuf = zlib.gzipSync(cachedRawBuf, { level: 6 });
+        cachedEtag = `W/"tpw-${crypto.createHash('sha256').update(mtimeKey).digest('hex').slice(0, 16)}"`;
+        cachedMtimeKey = mtimeKey;
+        return { raw: cachedRawBuf, gzip: cachedGzipBuf, etag: cachedEtag };
+      };
+
       server.middlewares.use((req, res, next) => {
         if (req.url && req.url.split('?')[0] === '/worker.js') {
-          const assembled = assembleWorkerFromModulesSync();
-          if (assembled) {
+          const bufs = getAssembledWorkerBuffers();
+          if (bufs) {
             res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-            res.setHeader('Cache-Control', 'no-store');
-            res.end(assembled);
+            res.setHeader('Cache-Control', 'no-cache');
+            res.setHeader('ETag', bufs.etag);
+            res.setHeader('Vary', 'Accept-Encoding');
+            const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
+            if (ifNoneMatch && ifNoneMatch.includes(bufs.etag)) {
+              res.statusCode = 304;
+              res.end();
+              return;
+            }
+            const acceptEnc = String(req.headers['accept-encoding'] || '');
+            if (acceptEnc.includes('gzip') && bufs.gzip) {
+              res.setHeader('Content-Encoding', 'gzip');
+              res.setHeader('Content-Length', String(bufs.gzip.byteLength));
+              res.end(bufs.gzip);
+              return;
+            }
+            res.setHeader('Content-Length', String(bufs.raw.byteLength));
+            res.end(bufs.raw);
             return;
           }
           if (fs.existsSync(workerFile)) {
             res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-            res.setHeader('Cache-Control', 'no-store');
+            res.setHeader('Cache-Control', 'no-cache');
             fs.createReadStream(workerFile).pipe(res);
             return;
           }
@@ -134,7 +183,7 @@ function cloudflareStudioPlugin(): Plugin {
         "default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; media-src 'self' blob:; img-src 'self' data: blob: https://image.tmdb.org https://i.ytimg.com https://img.youtube.com; connect-src 'self' wss://*.web.telegram.org wss://*.telegram.org https://api.themoviedb.org; frame-src 'self' https://oauth.telegram.org https://www.youtube.com https://www.youtube-nocookie.com; object-src 'none'; base-uri 'self'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org";
       fs.writeFileSync(
         path.join(distDir, '_headers'),
-        `/*\n  Referrer-Policy: no-referrer\n  X-Content-Type-Options: nosniff\n  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\n  Access-Control-Expose-Headers: Date, Retry-After, ETag\n  Content-Security-Policy: ${tmaCsp}\n\n/\n  Cache-Control: no-cache, no-store, must-revalidate\n\n/app\n  Cache-Control: no-cache, no-store, must-revalidate\n\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n\n/favicon.svg\n  Cache-Control: public, max-age=86400\n\n/manifest.json\n  Cache-Control: public, max-age=86400\n\n/sw.js\n  Cache-Control: no-cache, no-store, must-revalidate\n  Service-Worker-Allowed: /\n  Referrer-Policy: no-referrer\n  X-Content-Type-Options: nosniff\n  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\n  Content-Security-Policy: ${tmaCsp}\n`,
+        `/*\n  Referrer-Policy: no-referrer\n  X-Content-Type-Options: nosniff\n  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\n  Access-Control-Expose-Headers: Date, Retry-After, ETag\n  Content-Security-Policy: ${tmaCsp}\n\n/\n  Cache-Control: no-cache, no-store, must-revalidate\n\n/app\n  Cache-Control: no-cache, no-store, must-revalidate\n\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n\n/favicon.svg\n  Cache-Control: public, max-age=86400\n\n/manifest.json\n  Cache-Control: public, max-age=86400\n\n/robots.txt\n  Cache-Control: public, max-age=86400\n\n/sw.js\n  Cache-Control: no-cache, no-store, must-revalidate\n  Service-Worker-Allowed: /\n  Referrer-Policy: no-referrer\n  X-Content-Type-Options: nosniff\n  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\n  Content-Security-Policy: ${tmaCsp}\n`,
         'utf8'
       );
       fs.writeFileSync(

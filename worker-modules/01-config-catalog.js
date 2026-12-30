@@ -2012,18 +2012,23 @@ import { AsyncLocalStorage } from "node:async_hooks";
         }
       } catch (e) {}
     }
-    try {
-      const raw = await kvCachedGetRaw(env, "admin_active_tiers", "MOVIE_SAVED", { ttlMs: 60000 });
-      if (raw) {
-        const parsed = { ...DEFAULT_ACTIVE_TIERS, ...JSON.parse(raw) };
-        memoryFallback.set("admin_active_tiers", parsed);
-        memoryFallback.set("admin_active_tiers_ts", Date.now());
-        if (hasD1 && typeof saveEntityToD1 === "function") {
-          saveEntityToD1(env, "admin_active_tiers", "config", parsed).catch(() => {});
-        }
-        return parsed;
+    if (!hasD1 || !memoryFallback.get("admin_active_tiers_kv_checked")) {
+      if (hasD1) {
+        memoryFallback.set("admin_active_tiers_kv_checked", true);
       }
-    } catch (e) {}
+      try {
+        const raw = await kvCachedGetRaw(env, "admin_active_tiers", "MOVIE_SAVED", { ttlMs: 300000 });
+        if (raw) {
+          const parsed = { ...DEFAULT_ACTIVE_TIERS, ...JSON.parse(raw) };
+          memoryFallback.set("admin_active_tiers", parsed);
+          memoryFallback.set("admin_active_tiers_ts", Date.now());
+          if (hasD1 && typeof saveEntityToD1 === "function") {
+            saveEntityToD1(env, "admin_active_tiers", "config", parsed).catch(() => {});
+          }
+          return parsed;
+        }
+      } catch (e) {}
+    }
     const fallbackTiers = { ...DEFAULT_ACTIVE_TIERS };
     memoryFallback.set("admin_active_tiers", fallbackTiers);
     memoryFallback.set("admin_active_tiers_ts", Date.now());

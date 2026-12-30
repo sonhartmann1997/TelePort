@@ -330,44 +330,124 @@ try {
         }
 
         const rcUp = run('npx', upArgs, opts.repoDir, uploadLock.childEnv);
+        const atomicWriteJson0600 = (targetPath, obj) => {
+          const resolvedState = path.resolve(targetPath);
+          ensurePrivateDir0700(path.dirname(resolvedState), 'stateFileDir');
+          assertNotSymlinkOrForeignFile(resolvedState, 'stateFile');
+          const payload = Buffer.from(`${JSON.stringify(obj, null, 2)}\n`, 'utf8');
+          const tmpTarget = path.join(
+            path.dirname(resolvedState),
+            `.${path.basename(resolvedState)}.tmp.${process.pid}.${crypto.randomBytes(8).toString('hex')}`
+          );
+          const flags =
+            fs.constants.O_WRONLY |
+            fs.constants.O_CREAT |
+            fs.constants.O_EXCL |
+            (fs.constants.O_NOFOLLOW ?? 0);
+          let fd = null;
+          try {
+            fd = fs.openSync(tmpTarget, flags, 0o600);
+            fs.writeFileSync(fd, payload);
+            fs.fchmodSync(fd, 0o600);
+            fs.closeSync(fd);
+            fd = null;
+            fs.renameSync(tmpTarget, resolvedState);
+          } catch (err) {
+            if (fd !== null) {
+              try {
+                fs.closeSync(fd);
+              } catch {}
+            }
+            try {
+              fs.unlinkSync(tmpTarget);
+            } catch {}
+            throw err;
+          }
+        };
+
+        const readOwnedRegularJsonNofollow = (filePath, label) => {
+          const resolved = path.resolve(filePath);
+          const fd = fs.openSync(resolved, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+          try {
+            const st = fs.fstatSync(fd);
+            if (!st.isFile()) {
+              throw new Error(`PRIVATE_FILE_NOT_A_FILE (${label}): '${resolved}' must be a regular file`);
+            }
+            const currentUid = typeof process.getuid === 'function' ? process.getuid() : null;
+            if (currentUid !== null && st.uid !== currentUid) {
+              throw new Error(`PRIVATE_FILE_WRONG_OWNER (${label}): '${resolved}' owned by uid ${st.uid}`);
+            }
+            const parsed = JSON.parse(fs.readFileSync(fd, 'utf8'));
+            return parsed && typeof parsed === 'object' ? parsed : null;
+          } finally {
+            fs.closeSync(fd);
+          }
+        };
+
         if (rcUp !== 0) {
+          // Promote already-completed chunks into stateFile so they are never re-uploaded if the user later discards the checkpoint
+          if (opts.deltaMode && opts.stateFile && fs.existsSync(pendingStatePath) && fs.existsSync(ckptPath)) {
+            try {
+              const ckptObj = readOwnedRegularJsonNofollow(ckptPath, 'uploadCheckpoint');
+              const completedChunks = Array.isArray(ckptObj?.completedChunks) ? ckptObj.completedChunks : [];
+              const pendingObj = readOwnedRegularJsonNofollow(pendingStatePath, 'pendingState');
+              const chunkMap = pendingObj?.chunkStateKeys && typeof pendingObj.chunkStateKeys === 'object' ? pendingObj.chunkStateKeys : null;
+              const pendingEntries = pendingObj?.entries && typeof pendingObj.entries === 'object' ? pendingObj.entries : {};
+              if (chunkMap && completedChunks.length > 0) {
+                let current = { version: 1, updatedAtMs: 0, entries: {} };
+                if (fs.existsSync(opts.stateFile)) {
+                  const parsedCur = readOwnedRegularJsonNofollow(opts.stateFile, 'stateFile');
+                  if (parsedCur) {
+                    current = {
+                      version: 1,
+                      updatedAtMs: Number(parsedCur.updatedAtMs ?? 0),
+                      ...(typeof parsedCur.packSeasons === 'boolean' ? { packSeasons: parsedCur.packSeasons } : {}),
+                      ...(typeof parsedCur.zkAllowlistSynced === 'boolean' ? { zkAllowlistSynced: parsedCur.zkAllowlistSynced } : {}),
+                      entries: parsedCur.entries && typeof parsedCur.entries === 'object' ? { ...parsedCur.entries } : {},
+                    };
+                  }
+                }
+                let promoted = 0;
+                for (const cf of completedChunks) {
+                  const keys = chunkMap[cf];
+                  if (!Array.isArray(keys)) continue;
+                  for (const k of keys) {
+                    if (typeof k !== 'string' || !k) continue;
+                    if (Object.prototype.hasOwnProperty.call(pendingEntries, k)) {
+                      if (current.entries[k] !== pendingEntries[k]) {
+                        current.entries[k] = pendingEntries[k];
+                        promoted++;
+                      }
+                    } else if (Object.prototype.hasOwnProperty.call(current.entries, k)) {
+                      delete current.entries[k];
+                      promoted++;
+                    }
+                  }
+                }
+                if (promoted > 0) {
+                  current.updatedAtMs = Date.now();
+                  if (typeof pendingObj.packSeasons === 'boolean') current.packSeasons = pendingObj.packSeasons;
+                  atomicWriteJson0600(opts.stateFile, current);
+                  console.log(`[scheduled-catalog-upload] Promoted ${promoted} completed delta entries into state file.`);
+                }
+              }
+            } catch (err) {
+              console.warn(`[scheduled-catalog-upload] Partial delta promotion skipped: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }
           exitCode = rcUp;
         } else {
           // Cross-device safe atomic promotion (0700 dir, 0600 file, O_EXCL | O_NOFOLLOW)
           if (opts.deltaMode && opts.stateFile && fs.existsSync(pendingStatePath)) {
-            assertNotSymlinkOrForeignFile(pendingStatePath, 'pendingState');
-            const resolvedState = path.resolve(opts.stateFile);
-            ensurePrivateDir0700(path.dirname(resolvedState), 'stateFileDir');
-            assertNotSymlinkOrForeignFile(resolvedState, 'stateFile');
-            const payload = fs.readFileSync(pendingStatePath);
-            const tmpTarget = path.join(
-              path.dirname(resolvedState),
-              `.${path.basename(resolvedState)}.tmp.${process.pid}.${crypto.randomBytes(8).toString('hex')}`
-            );
-            const flags =
-              fs.constants.O_WRONLY |
-              fs.constants.O_CREAT |
-              fs.constants.O_EXCL |
-              (fs.constants.O_NOFOLLOW ?? 0);
-            let fd = null;
-            try {
-              fd = fs.openSync(tmpTarget, flags, 0o600);
-              fs.writeFileSync(fd, payload);
-              fs.fchmodSync(fd, 0o600);
-              fs.closeSync(fd);
-              fd = null;
-              fs.renameSync(tmpTarget, resolvedState);
-            } catch (err) {
-              if (fd !== null) {
-                try {
-                  fs.closeSync(fd);
-                } catch {}
-              }
-              try {
-                fs.unlinkSync(tmpTarget);
-              } catch {}
-              throw err;
-            }
+            const pendingObj = readOwnedRegularJsonNofollow(pendingStatePath, 'pendingState');
+            const cleanState = {
+              version: 1,
+              updatedAtMs: Number(pendingObj?.updatedAtMs ?? Date.now()),
+              ...(typeof pendingObj?.packSeasons === 'boolean' ? { packSeasons: pendingObj.packSeasons } : {}),
+              ...(typeof pendingObj?.zkAllowlistSynced === 'boolean' ? { zkAllowlistSynced: pendingObj.zkAllowlistSynced } : {}),
+              entries: pendingObj?.entries && typeof pendingObj.entries === 'object' ? pendingObj.entries : {},
+            };
+            atomicWriteJson0600(opts.stateFile, cleanState);
             try {
               fs.unlinkSync(pendingStatePath);
             } catch {}

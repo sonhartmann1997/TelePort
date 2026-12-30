@@ -23,7 +23,9 @@ from gi.repository import Adw, GLib, Gtk  # noqa: E402
 from studio_modules.helpers_core import (
     extract_json_array_from_output,
     extract_json_object_from_output,
+    inspect_local_delta_state,
     load_vault_secrets_0600,
+    promote_delta_state_from_pending,
     redact_sensitive_log_text,
     save_config,
     sync_wrangler_vars,
@@ -411,6 +413,7 @@ class ImportR2Mixin:
         def _do_reset() -> None:
             if state_file.is_file():
                 state_file.unlink()
+            self._pack_seasons_user_modified = False
             self._refresh_autofill_status()
             self.show_toast("Zurückgesetzt — nächster Upload überträgt alle Einträge.")
 
@@ -534,27 +537,43 @@ class ImportR2Mixin:
                 summary = extract_json_object_from_output(out)["summary"]
                 cat = int(summary.get("catalogRows", 0))
                 src = int(summary.get("sourcesRows", 0))
+                allow_rows = int(summary.get("allowlistRows", 0))
                 tomb_cat = int(summary.get("tombstoneCatalogRows", 0))
                 tomb_src = int(summary.get("tombstoneSourcesRows", 0))
                 tomb_total = tomb_cat + tomb_src
-                est_writes = int(summary.get("estimatedD1Writes", cat * 4 + src * 3))
+                est_writes = int(summary.get("estimatedD1Writes", cat * 4 + src * 3 + allow_rows * 2))
                 neu = cat + src
                 skip = int(summary.get("skippedUnchangedRows", 0))
                 chunks = int(summary.get("chunkCount", 0))
+                prev_delta_entries = int(summary.get("previousDeltaEntriesCount", 0))
+                pack_mismatch = bool(summary.get("deltaPackModeMismatch", False))
                 with self._get_import_state_lock():
                     self._last_preview_chunks = chunks
                     self._last_preview_input_file = resolved_input
                 est_sec = max(5, chunks * 3)
                 est_dur = f"~{est_sec} Sek." if est_sec < 90 else f"~{max(1, round(est_sec / 60))} Min."
                 tomb_txt = f" · {tomb_total:,} gelöschte Alt-Einträge" if tomb_total > 0 else ""
+                allow_txt = f" · {allow_rows:,} Allowlist" if allow_rows > 0 else ""
+                warn_txt = ""
+                if pack_mismatch:
+                    warn_txt = " · ⚠️ Pack-Modus weicht vom Änderungs-Merker ab (würde Serien neu hochladen)"
+                    self.append_log(
+                        "Warnung: „Staffeln kompakt bündeln“ weicht vom bisherigen lokalen Änderungs-Merker ab — "
+                        "dadurch würden alle Serien-Einträge erneut hochgeladen. Stelle den Schalter auf den bisherigen Modus zurück."
+                    )
+                elif enc_opts.get("delta_mode") and prev_delta_entries == 0 and neu > 0:
+                    self.append_log(
+                        "Hinweis: Lokaler Änderungs-Merker (import-state.json) ist noch leer (0 Einträge) — "
+                        "dieser Erst-Sync überträgt alle Einträge einmalig; ab dem nächsten Update werden nur noch Änderungen hochgeladen."
+                    )
                 quota_txt = (
                     " · ⚠️ Über 85k-Tagespuffer (wird automatisch pausiert & ab 01:05 Uhr MEZ / 02:05 Uhr MESZ fortgesetzt)"
                     if est_writes > 85000
                     else ""
                 )
                 p_txt = (
-                    f"✅ {neu:,} neue/geänderte Einträge ({cat:,} Titel + {src:,} Quellen{tomb_txt}, {chunks} Pakete, {est_dur}) · "
-                    f"~{est_writes:,} Datenbank-Einträge · {skip:,} unverändert übersprungen{quota_txt}"
+                    f"✅ {neu:,} neue/geänderte Einträge ({cat:,} Titel + {src:,} Quellen{allow_txt}{tomb_txt}, {chunks} Pakete, {est_dur}) · "
+                    f"~{est_writes:,} Datenbank-Einträge · {skip:,} unverändert übersprungen{warn_txt}{quota_txt}"
                 ).replace(",", ".")
                 GLib.idle_add(self.import_preview_row.set_subtitle, GLib.markup_escape_text(p_txt))
                 GLib.idle_add(self._smart_big_update_box.set_visible, est_writes > 50000)
@@ -917,9 +936,16 @@ class ImportR2Mixin:
                 return
 
             self.delta_mode_switch.set_active(True)
-            # Only pack whole seasons during a clean master DB rebuild; additive multi-channel imports
-            # must NOT overwrite existing episodes of the same season via D1 ON CONFLICT.
-            self.pack_seasons_switch.set_active(bool(rb_master.get_active()))
+            if rb_master.get_active():
+                # Clean master DB rebuild packs whole seasons to save D1 writes.
+                self._pack_seasons_user_modified = False
+                self._set_pack_seasons_programmatic(True)
+            else:
+                # Normal update: preserve the pack_seasons mode recorded in the local delta state so
+                # we never silently flip src:<id>:<S>:0 <-> src:<id>:<S>:<E> and force a full re-upload!
+                st_info = inspect_local_delta_state(str(self.cfg.get("state_file", "")))
+                if st_info.get("pack_seasons") is not None:
+                    self._set_pack_seasons_programmatic(bool(st_info["pack_seasons"]))
             self.prune_missing_switch.set_active(False)
 
             if rb_master.get_active():
@@ -1567,6 +1593,37 @@ class ImportR2Mixin:
 
         self._run_background("Paket-Anzahl berechnen", task, on_complete=_after_calc)
 
+    def _promote_completed_chunks_from_checkpoint(self, chunks_dir_path: Path, state_target: Path) -> int:
+        """Persists delta-state entries for already-applied chunks from upload-checkpoint.json into import-state.json."""
+        ckpt_path = chunks_dir_path / "upload-checkpoint.json"
+        pending_path = chunks_dir_path / "pending-import-state.json"
+        try:
+            ckpt_loaded = self._read_owned_regular_file_nofollow(ckpt_path, "uploadCheckpoint")
+            if ckpt_loaded is None:
+                return 0
+            pending_loaded = self._read_owned_regular_file_nofollow(pending_path, "pendingDeltaState")
+            if pending_loaded is None:
+                return 0
+            ckpt_obj = json.loads(ckpt_loaded[0].decode("utf-8"))
+            completed = ckpt_obj.get("completedChunks") if isinstance(ckpt_obj, dict) else None
+            if not isinstance(completed, list) or not completed:
+                return 0
+            promoted, removed = promote_delta_state_from_pending(
+                str(state_target),
+                str(pending_path),
+                completed,
+                full_commit=False,
+            )
+            if promoted > 0 or removed > 0:
+                self.append_log(
+                    f"Zwischenstand gesichert: {promoted} bereits hochgeladene Einträge"
+                    + (f" (+{removed} gelöschte)" if removed > 0 else "")
+                    + " in den lokalen Änderungs-Merker übernommen."
+                )
+            return promoted + removed
+        except Exception:
+            return 0
+
     def _on_one_click_encrypt_and_upload(self, _btn: Optional[Gtk.Button], bypass_quota_cap: bool = False) -> None:
         self._cancel_upload_resume_timer(show_toast=False)
         input_file = self.import_input_row.get_text().strip()
@@ -1592,12 +1649,17 @@ class ImportR2Mixin:
             def task() -> Tuple[bool, str]:
                 try:
                     with self._acquire_upload_lock(chunks_dir_path, "setup-studio-upload") as lock_env:
+                        pending_state = chunks_dir_path / "pending-import-state.json"
+                        state_target = Path(enc_opts["state_file"])
+                        existing_ckpt = chunks_dir_path / "upload-checkpoint.json"
+                        existing_manifest = chunks_dir_path / "manifest.json"
+                        source_meta = chunks_dir_path / "studio-upload-source.json"
+
                         if discard_existing_checkpoint:
-                            for p in (
-                                chunks_dir_path / "upload-checkpoint.json",
-                                chunks_dir_path / "pending-import-state.json",
-                                chunks_dir_path / "studio-upload-source.json",
-                            ):
+                            # Promote all chunks already confirmed on Cloudflare D1 BEFORE discarding the old checkpoint!
+                            if enc_opts["delta_mode"]:
+                                self._promote_completed_chunks_from_checkpoint(chunks_dir_path, state_target)
+                            for p in (existing_ckpt, pending_state, source_meta):
                                 try:
                                     if p.is_file():
                                         p.unlink()
@@ -1605,16 +1667,36 @@ class ImportR2Mixin:
                                     pass
                         if backup_dir:
                             self._ensure_import_dir_0700(Path(backup_dir))
-                        pending_state = chunks_dir_path / "pending-import-state.json"
-                        state_target = Path(enc_opts["state_file"])
-                        existing_ckpt = chunks_dir_path / "upload-checkpoint.json"
-                        existing_manifest = chunks_dir_path / "manifest.json"
-                        source_meta = chunks_dir_path / "studio-upload-source.json"
 
                         # Resume interrupted upload directly without re-encrypting 140k+ rows
                         if (not discard_existing_checkpoint) and existing_ckpt.is_file() and existing_manifest.is_file():
                             self.append_log("Unterbrochener Upload gefunden — setze Upload fort…")
                         else:
+                            if enc_opts["delta_mode"]:
+                                st_info = inspect_local_delta_state(str(state_target))
+                                if st_info["entry_count"] == 0:
+                                    self.append_log(
+                                        "Hinweis: Lokaler Änderungs-Merker (import-state.json) ist noch leer (0 Einträge) — "
+                                        "Erst-Sync überträgt alle Einträge einmalig."
+                                    )
+                                else:
+                                    mode_mismatch = (
+                                        st_info["pack_seasons"] is not None
+                                        and bool(st_info["pack_seasons"]) != bool(enc_opts["pack_seasons"])
+                                    )
+                                    allow_note = (
+                                        " · einmalige Allowlist-Absicherung aktiv"
+                                        if not st_info["zk_allowlist_synced"]
+                                        else ""
+                                    )
+                                    self.append_log(
+                                        f"Delta-Status: {st_info['entry_count']} gemerkte Einträge im lokalen Änderungs-Merker{allow_note}."
+                                    )
+                                    if mode_mismatch:
+                                        self.append_log(
+                                            "Warnung: „Staffeln kompakt bündeln“ weicht vom Änderungs-Merker ab — "
+                                            "Serien-Quellen werden dadurch im neuen Format neu übertragen."
+                                        )
                             self._set_status("1/3: Hole aktuellen Stand aus der Cloud…", 0.05)
                             start_rev, kv = self._fetch_d1_head_sync(
                                 repo_dir, db_name, enc_opts["fallback_rev"], enc_opts["fallback_kv"]
@@ -1638,6 +1720,20 @@ class ImportR2Mixin:
                             try:
                                 summary = extract_json_object_from_output(out_e)["summary"]
                                 if int(summary.get("chunkCount", 0)) == 0:
+                                    if enc_opts["delta_mode"]:
+                                        pending_loaded = self._read_owned_regular_file_nofollow(
+                                            pending_state, "pendingDeltaState"
+                                        )
+                                        if pending_loaded is not None:
+                                            _data, pending_st = pending_loaded
+                                            promote_delta_state_from_pending(
+                                                str(state_target),
+                                                str(pending_state),
+                                                full_commit=True,
+                                            )
+                                            self._chmod_import_file_0600(state_target)
+                                            self._unlink_owned_inode_and_close(pending_state, -1, pending_st)
+                                            GLib.idle_add(self._refresh_autofill_status)
                                     return True, "Alles schon aktuell — keine neuen Einträge hochzuladen!"
                             except Exception:
                                 pass
@@ -1695,6 +1791,9 @@ class ImportR2Mixin:
                         )
                         self._chmod_import_file_0600(existing_ckpt)
                         if rc_u == 42:
+                            if enc_opts["delta_mode"]:
+                                self._promote_completed_chunks_from_checkpoint(chunks_dir_path, state_target)
+                                GLib.idle_add(self._refresh_autofill_status)
                             resume_ms = 0
                             rem_chunks = 1
                             reason = "D1_QUOTA_7500"
@@ -1708,40 +1807,27 @@ class ImportR2Mixin:
                             GLib.idle_add(self._schedule_upload_resume_timer, resume_ms, rem_chunks, reason)
                             return True, f"Upload sicher pausiert ({rem_chunks} Pakete offen) — Auto-Timer für 01:05 Uhr MEZ / 02:05 Uhr MESZ gesetzt!"
                         if rc_u != 0:
+                            if enc_opts["delta_mode"]:
+                                self._promote_completed_chunks_from_checkpoint(chunks_dir_path, state_target)
+                                GLib.idle_add(self._refresh_autofill_status)
                             return False, translate_teleport_cli_error(
                                 out_u, "Upload unterbrochen — einfach erneut klicken zum Fortsetzen."
                             )
 
                         # Promote pending delta state ONLY when delta_mode was active and remote D1 upload succeeded!
-                        # Cross-device safe (/tmp tmpfs -> /home): O_NOFOLLOW FD read + mkstemp (0600) + atomic os.replace!
+                        # Verify ownership with O_NOFOLLOW first, then strip transient chunkStateKeys via atomic 0600 commit.
                         if enc_opts["delta_mode"]:
                             pending_loaded = self._read_owned_regular_file_nofollow(
                                 pending_state, "pendingDeltaState"
                             )
                             if pending_loaded is not None:
-                                data, pending_st = pending_loaded
-                                self._ensure_import_dir_0700(state_target.parent)
-                                fd, tmp_target = tempfile.mkstemp(
-                                    prefix=f".{state_target.name}.tmp.", dir=str(state_target.parent)
+                                _data, pending_st = pending_loaded
+                                promote_delta_state_from_pending(
+                                    str(state_target),
+                                    str(pending_state),
+                                    full_commit=True,
                                 )
-                                try:
-                                    os.fchmod(fd, 0o600)
-                                    with os.fdopen(fd, "wb") as fh:
-                                        fd = -1
-                                        fh.write(data)
-                                    os.replace(tmp_target, str(state_target))
-                                    self._chmod_import_file_0600(state_target)
-                                except Exception:
-                                    if fd >= 0:
-                                        try:
-                                            os.close(fd)
-                                        except OSError:
-                                            pass
-                                    try:
-                                        os.unlink(tmp_target)
-                                    except OSError:
-                                        pass
-                                    raise
+                                self._chmod_import_file_0600(state_target)
                                 self._unlink_owned_inode_and_close(pending_state, -1, pending_st)
                         for stale_f in (existing_ckpt, source_meta):
                             try:
@@ -1754,6 +1840,7 @@ class ImportR2Mixin:
                             self._last_d1_stats = stats
 
                         def _post_upload_ui() -> bool:
+                            self._refresh_autofill_status()
                             if stats.get("status") == "ok" and hasattr(self, "_apply_d1_stats_to_admin_rows"):
                                 self._apply_d1_stats_to_admin_rows(stats)
                             if hasattr(self, "_refresh_start_live_ampel"):

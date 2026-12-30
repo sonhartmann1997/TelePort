@@ -19,15 +19,26 @@ const TP_V1_MAX_ID_LEN = 64;
 
 const tpV1IpRateMap = new Map();
 
+const TP_V1_TEXT_ENCODER = new TextEncoder();
+const TP_V1_TEXT_DECODER = new TextDecoder();
+const TP_V1_HEX_LUT = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+const tpV1HmacKeyCache = new Map(); // string key -> CryptoKey (bounded max 32)
+const TP_V1_HMAC_KEY_CACHE_MAX = 32;
+const tpV1Ed25519KeyCache = new Map(); // pubKeyB64u -> { algo: string, key: CryptoKey } (bounded max 128)
+const TP_V1_ED25519_KEY_CACHE_MAX = 128;
+
 function tpV1Utf8Bytes(str) {
-  return new TextEncoder().encode(String(str ?? ""));
+  return TP_V1_TEXT_ENCODER.encode(String(str ?? ""));
 }
 
 function tpV1BytesToB64u(bytes) {
   const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const len = u8.byteLength;
   let binary = "";
-  for (let i = 0; i < u8.byteLength; i++) {
-    binary += String.fromCharCode(u8[i]);
+  const chunkSize = 8192;
+  for (let i = 0; i < len; i += chunkSize) {
+    const end = Math.min(i + chunkSize, len);
+    binary += String.fromCharCode.apply(null, u8.subarray(i, end));
   }
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
@@ -52,7 +63,7 @@ function tpV1BytesToHex(bytes) {
   const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   let hex = "";
   for (let i = 0; i < u8.byteLength; i++) {
-    hex += u8[i].toString(16).padStart(2, "0");
+    hex += TP_V1_HEX_LUT[u8[i]];
   }
   return hex;
 }
@@ -144,54 +155,79 @@ async function tpV1Sha256Hex(input) {
 }
 
 async function tpV1HmacSha256Bytes(keyInput, messageInput) {
-  const rawKey =
-    typeof keyInput === "string"
-      ? tpV1Utf8Bytes(keyInput)
-      : keyInput instanceof Uint8Array
-        ? keyInput
-        : new Uint8Array(keyInput);
   const msgBytes =
     typeof messageInput === "string"
       ? tpV1Utf8Bytes(messageInput)
       : messageInput instanceof Uint8Array
         ? messageInput
         : new Uint8Array(messageInput);
-  const cryptoKey = await crypto.subtle.importKey(
-    "raw",
-    rawKey,
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
+  let cryptoKey = null;
+  if (typeof keyInput === "string") {
+    cryptoKey = tpV1HmacKeyCache.get(keyInput) || null;
+    if (!cryptoKey) {
+      cryptoKey = await crypto.subtle.importKey(
+        "raw",
+        tpV1Utf8Bytes(keyInput),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"]
+      );
+      if (tpV1HmacKeyCache.size >= TP_V1_HMAC_KEY_CACHE_MAX) {
+        const oldest = tpV1HmacKeyCache.keys().next().value;
+        if (oldest !== undefined) tpV1HmacKeyCache.delete(oldest);
+      }
+      tpV1HmacKeyCache.set(keyInput, cryptoKey);
+    }
+  } else {
+    const rawKey = keyInput instanceof Uint8Array ? keyInput : new Uint8Array(keyInput);
+    cryptoKey = await crypto.subtle.importKey(
+      "raw",
+      rawKey,
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
+  }
   const sig = await crypto.subtle.sign("HMAC", cryptoKey, msgBytes);
   return new Uint8Array(sig);
 }
 
 async function tpV1VerifyEd25519B64u(pubKeyB64u, messageStr, sigB64u) {
   try {
-    const pubBytes = tpV1B64uToBytes(pubKeyB64u);
+    const pubStr = String(pubKeyB64u ?? "").trim();
     const sigBytes = tpV1B64uToBytes(sigB64u);
-    if (pubBytes.byteLength !== 32 || sigBytes.byteLength !== 64) return false;
+    if (sigBytes.byteLength !== 64) return false;
     const msgBytes = tpV1Utf8Bytes(messageStr);
-    try {
-      const key = await crypto.subtle.importKey(
-        "raw",
-        pubBytes,
-        { name: "Ed25519" },
-        false,
-        ["verify"]
-      );
-      return await crypto.subtle.verify({ name: "Ed25519" }, key, sigBytes, msgBytes);
-    } catch {
-      const legacyKey = await crypto.subtle.importKey(
-        "raw",
-        pubBytes,
-        { name: "NODE-ED25519", namedCurve: "NODE-ED25519" },
-        false,
-        ["verify"]
-      );
-      return await crypto.subtle.verify({ name: "NODE-ED25519" }, legacyKey, sigBytes, msgBytes);
+    let cached = tpV1Ed25519KeyCache.get(pubStr) || null;
+    if (!cached) {
+      const pubBytes = tpV1B64uToBytes(pubStr);
+      if (pubBytes.byteLength !== 32) return false;
+      try {
+        const key = await crypto.subtle.importKey(
+          "raw",
+          pubBytes,
+          { name: "Ed25519" },
+          false,
+          ["verify"]
+        );
+        cached = { algo: "Ed25519", key };
+      } catch {
+        const legacyKey = await crypto.subtle.importKey(
+          "raw",
+          pubBytes,
+          { name: "NODE-ED25519", namedCurve: "NODE-ED25519" },
+          false,
+          ["verify"]
+        );
+        cached = { algo: "NODE-ED25519", key: legacyKey };
+      }
+      if (tpV1Ed25519KeyCache.size >= TP_V1_ED25519_KEY_CACHE_MAX) {
+        const oldest = tpV1Ed25519KeyCache.keys().next().value;
+        if (oldest !== undefined) tpV1Ed25519KeyCache.delete(oldest);
+      }
+      tpV1Ed25519KeyCache.set(pubStr, cached);
     }
+    return await crypto.subtle.verify({ name: cached.algo }, cached.key, sigBytes, msgBytes);
   } catch {
     return false;
   }
@@ -638,7 +674,7 @@ async function tpV1ReadJsonBodyLimited(request, maxBytes = TP_V1_MAX_JSON_BODY_B
     if (rawBytes.byteLength === 0) {
       return { ok: true, status: 200, error: "", maxBytes, body: {} };
     }
-    const text = new TextDecoder().decode(rawBytes);
+    const text = TP_V1_TEXT_DECODER.decode(rawBytes);
     if (!text.trim()) {
       return { ok: true, status: 200, error: "", maxBytes, body: {} };
     }
@@ -763,7 +799,9 @@ async function tpV1QueryAuthRowWithBotsMaskFallback(rawDb, sqlWithMask, sqlWitho
     return await rawDb.prepare(sqlWithMask).bind(...bindings).first();
   } catch (err) {
     const msg = String(err?.message || err?.cause?.message || err || "");
-    if (!/no such column.*(started_bots_mask|is_vip)/i.test(msg)) throw err;
+    if (!/no such column.*(started_bots_mask|is_vip)|no such table.*device_revocations/i.test(msg)) {
+      throw err;
+    }
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     return await rawDb.prepare(sqlWithoutMask).bind(...bindings).first();
   }
@@ -858,7 +896,7 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
       const effectiveDeviceId = String(tok.did || reqDeviceId || "").trim();
       const row = await tpV1QueryAuthRowWithBotsMaskFallback(
         rawDb,
-        "SELECT u.user_hash, u.role, u.status, u.is_vip, u.started_bots_mask, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        "SELECT u.user_hash, u.role, u.status, u.is_vip, u.started_bots_mask, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id, CASE WHEN ?2 != '' THEN EXISTS(SELECT 1 FROM device_revocations dr WHERE dr.device_id = ?2) ELSE 0 END AS device_global_revoked FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
         "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
         [String(tok.uh), effectiveDeviceId]
       );
@@ -879,11 +917,14 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
         TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: effectiveDeviceId });
         return null;
       }
+      const hasInlineRevCheck = Boolean(row && row.device_global_revoked !== undefined);
       const isDeviceInRevocations = Boolean(
         effectiveDeviceId &&
           (isGuestPassToken || isBoundOrHeaderDevice) &&
-          typeof tpV14IsDeviceRevoked === "function" &&
-          (await tpV14IsDeviceRevoked(rawDb, effectiveDeviceId))
+          (hasInlineRevCheck
+            ? Number(row.device_global_revoked || 0) === 1
+            : typeof tpV14IsDeviceRevoked === "function" &&
+              (await tpV14IsDeviceRevoked(rawDb, effectiveDeviceId)))
       );
       if (isGuestPassToken) {
         const gpId = String(tok.gp).trim();
@@ -933,6 +974,7 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
               guest_pass_id: gpId,
               forced_profile_id: "guest",
               device_id: effectiveDeviceId,
+              device_revocation_checked: true,
               delivery_tg_hash: String(gpRow.delivery_tg_hash || ""),
               current_key_version: Number(row.current_key_version || 1),
               min_write_key_version: Number(row.min_write_key_version || 1),
@@ -974,6 +1016,7 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
           status: String(row.status),
           shadow_quarantine: row.status === "shadow_quarantine",
           device_id: effectiveDeviceId,
+          device_revocation_checked: Boolean(effectiveDeviceId && isBoundOrHeaderDevice),
           device_matched: Boolean(row.matched_device_id && row.device_revoked_at === null),
           device_last_seen_at: Number(row.device_last_seen_at || 0),
           delivery_tg_hash: effectiveDeviceId ? String(row.delivery_tg_hash ?? "") : undefined,
@@ -1007,21 +1050,24 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
         : null
       : await tpV1VerifyTelegramInitData(initDataRaw, botToken, 300);
     if (verifiedTg) {
-      if (
-        reqDeviceId &&
-        typeof tpV14IsDeviceRevoked === "function" &&
-        (await tpV14IsDeviceRevoked(rawDb, reqDeviceId))
-      ) {
-        TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: reqDeviceId });
-        return null;
-      }
       const userHash = await tpV1ComputeUserHash(env, verifiedTg.telegramId);
       const row = await tpV1QueryAuthRowWithBotsMaskFallback(
         rawDb,
-        "SELECT u.user_hash, u.role, u.status, u.is_vip, u.started_bots_mask, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        "SELECT u.user_hash, u.role, u.status, u.is_vip, u.started_bots_mask, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id, CASE WHEN ?2 != '' THEN EXISTS(SELECT 1 FROM device_revocations dr WHERE dr.device_id = ?2) ELSE 0 END AS device_global_revoked FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
         "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
         [userHash, reqDeviceId]
       );
+      if (reqDeviceId) {
+        const inlineRev =
+          row && row.device_global_revoked !== undefined
+            ? Number(row.device_global_revoked || 0) === 1
+            : typeof tpV14IsDeviceRevoked === "function" &&
+              (await tpV14IsDeviceRevoked(rawDb, reqDeviceId));
+        if (inlineRev) {
+          TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: reqDeviceId });
+          return null;
+        }
+      }
       if (reqDeviceId && row && row.matched_device_id && row.device_revoked_at !== null) {
         TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: reqDeviceId });
         return null;
@@ -1039,6 +1085,7 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
           status: String(row.status),
           shadow_quarantine: row.status === "shadow_quarantine",
           device_id: reqDeviceId,
+          device_revocation_checked: Boolean(reqDeviceId),
           device_matched: Boolean(row.matched_device_id && row.device_revoked_at === null),
           device_last_seen_at: Number(row.device_last_seen_at || 0),
           delivery_tg_hash: reqDeviceId ? String(row.delivery_tg_hash ?? "") : undefined,
@@ -1076,26 +1123,24 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
     const tsMs = devTsRaw.length <= 11 ? tsNum * 1000 : tsNum;
     const nowMs = Date.now();
     if (Number.isFinite(tsMs) && Math.abs(nowMs - tsMs) <= 120 * 1000) {
-      if (
-        typeof tpV14IsDeviceRevoked === "function" &&
-        (await tpV14IsDeviceRevoked(rawDb, reqDeviceId))
-      ) {
-        TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: reqDeviceId });
-        return null;
-      }
       const reqUserHashHint = String(request.headers.get("X-TP-User-Hash") || "").trim();
       const hasUserHint = Boolean(reqUserHashHint && tpV1IsValidSafeId(reqUserHashHint));
       const devRow = await tpV1QueryAuthRowWithBotsMaskFallback(
         rawDb,
         hasUserHint
-          ? "SELECT u.user_hash, u.role, u.status, u.is_vip, u.started_bots_mask, d.device_id AS matched_device_id, d.device_pubkey_b64u, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash LEFT JOIN system_meta m ON m.id = 1 WHERE d.device_id = ?1 AND d.user_hash = ?2 ORDER BY (d.revoked_at IS NULL) DESC, d.created_at DESC LIMIT 1"
-          : "SELECT u.user_hash, u.role, u.status, u.is_vip, u.started_bots_mask, d.device_id AS matched_device_id, d.device_pubkey_b64u, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash LEFT JOIN system_meta m ON m.id = 1 WHERE d.device_id = ?1 ORDER BY (d.revoked_at IS NULL) DESC, d.created_at DESC LIMIT 1",
+          ? "SELECT u.user_hash, u.role, u.status, u.is_vip, u.started_bots_mask, d.device_id AS matched_device_id, d.device_pubkey_b64u, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id, EXISTS(SELECT 1 FROM device_revocations dr WHERE dr.device_id = ?1) AS device_global_revoked FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash LEFT JOIN system_meta m ON m.id = 1 WHERE d.device_id = ?1 AND d.user_hash = ?2 ORDER BY (d.revoked_at IS NULL) DESC, d.created_at DESC LIMIT 1"
+          : "SELECT u.user_hash, u.role, u.status, u.is_vip, u.started_bots_mask, d.device_id AS matched_device_id, d.device_pubkey_b64u, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id, EXISTS(SELECT 1 FROM device_revocations dr WHERE dr.device_id = ?1) AS device_global_revoked FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash LEFT JOIN system_meta m ON m.id = 1 WHERE d.device_id = ?1 ORDER BY (d.revoked_at IS NULL) DESC, d.created_at DESC LIMIT 1",
         hasUserHint
           ? "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.device_pubkey_b64u, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash LEFT JOIN system_meta m ON m.id = 1 WHERE d.device_id = ?1 AND d.user_hash = ?2 ORDER BY (d.revoked_at IS NULL) DESC, d.created_at DESC LIMIT 1"
           : "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.device_pubkey_b64u, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash LEFT JOIN system_meta m ON m.id = 1 WHERE d.device_id = ?1 ORDER BY (d.revoked_at IS NULL) DESC, d.created_at DESC LIMIT 1",
         hasUserHint ? [reqDeviceId, reqUserHashHint] : [reqDeviceId]
       );
-      if (devRow && devRow.device_revoked_at !== null) {
+      const devGlobalRevoked =
+        devRow && devRow.device_global_revoked !== undefined
+          ? Number(devRow.device_global_revoked || 0) === 1
+          : typeof tpV14IsDeviceRevoked === "function" &&
+            (await tpV14IsDeviceRevoked(rawDb, reqDeviceId));
+      if (devGlobalRevoked || (devRow && devRow.device_revoked_at !== null)) {
         TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: reqDeviceId });
         return null;
       }
@@ -1163,6 +1208,7 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
             status: String(devRow.status),
             shadow_quarantine: devRow.status === "shadow_quarantine",
             device_id: reqDeviceId,
+            device_revocation_checked: true,
             device_matched: true,
             device_last_seen_at: Number(devRow.device_last_seen_at || 0),
             delivery_tg_hash: String(devRow.delivery_tg_hash ?? ""),

@@ -1459,6 +1459,20 @@ class OpsOfflineMixin:
         )
 
     def _on_window_close_cleanup(self, _win: Adw.ApplicationWindow) -> bool:
+        try:
+            is_max = bool(self.is_maximized())
+            self.cfg["window_maximized"] = is_max
+            if not is_max:
+                w = int(self.get_width() or 0)
+                h = int(self.get_height() or 0)
+                if w >= 600 and h >= 480:
+                    self.cfg["window_width"] = w
+                    self.cfg["window_height"] = h
+            save_config(self.cfg)
+        except Exception:
+            pass
+        if hasattr(self, "_terminate_active_proc"):
+            self._terminate_active_proc()
         self._stop_lan_beam_internal()
         return False
 

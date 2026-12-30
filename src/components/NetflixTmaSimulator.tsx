@@ -17,6 +17,9 @@ import { executeWorkerSandbox, SimulatedKVNamespace } from '../utils/workerSandb
 
 interface NetflixTmaSimulatorProps {
   workerCode: string;
+  isWorkerLoading?: boolean;
+  workerLoadError?: string | null;
+  onRetryLoadWorker?: () => void;
   envVars: WorkerEnvVar[];
   kvNamespace: SimulatedKVNamespace;
   onAppendLogs?: (logs: ConsoleLogEntry[]) => void;
@@ -669,6 +672,9 @@ export function useMouseDragScroll(
 
 export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
   workerCode,
+  isWorkerLoading = false,
+  workerLoadError = null,
+  onRetryLoadWorker,
   envVars,
   kvNamespace,
   onAppendLogs,
@@ -1040,26 +1046,35 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
     [viewportPreset]
   );
 
-  const [activeWorkerCode, setActiveWorkerCode] = useState<string>(workerCode);
+  const [freshOverrideCode, setFreshOverrideCode] = useState<string | null>(null);
+  const activeWorkerCode = freshOverrideCode ?? workerCode;
   const onAppendLogsRef = useRef(onAppendLogs);
   useEffect(() => {
     onAppendLogsRef.current = onAppendLogs;
   }, [onAppendLogs]);
 
   useEffect(() => {
-    setActiveWorkerCode(workerCode);
+    setFreshOverrideCode(null);
   }, [workerCode]);
 
   const loadMiniApp = useCallback(async (fetchFreshBundle = false) => {
-    let codeToRun = activeWorkerCode || workerCode;
+    if (isWorkerLoading && !fetchFreshBundle) {
+      setIsLoading(true);
+      return;
+    }
+    if (workerLoadError && !freshOverrideCode && !fetchFreshBundle) {
+      setIsLoading(false);
+      return;
+    }
+    let codeToRun = freshOverrideCode ?? workerCode;
     if (fetchFreshBundle) {
       try {
-        const freshRes = await fetch(`/worker.js?v=${Date.now()}`, { cache: 'no-store' });
+        const freshRes = await fetch('/worker.js', { cache: 'no-cache' });
         if (freshRes.ok) {
           const freshTxt = await freshRes.text();
           if (freshTxt && freshTxt.trim().length > 100) {
             codeToRun = freshTxt;
-            setActiveWorkerCode(freshTxt);
+            setFreshOverrideCode(freshTxt);
           }
         }
       } catch {
@@ -1104,11 +1119,19 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [activeWorkerCode, workerCode, buildEnvMap, kvNamespace, buildInjectedMiniAppHtml, authPersona]);
+  }, [freshOverrideCode, workerCode, isWorkerLoading, workerLoadError, buildEnvMap, kvNamespace, buildInjectedMiniAppHtml, authPersona]);
 
   useEffect(() => {
+    if (isWorkerLoading) {
+      setIsLoading(true);
+      return;
+    }
+    if (workerLoadError && !freshOverrideCode) {
+      setIsLoading(false);
+      return;
+    }
     loadMiniApp(false);
-  }, [loadMiniApp]);
+  }, [isWorkerLoading, workerLoadError, freshOverrideCode, loadMiniApp]);
 
   const dispatchHeroSwipeToIframe = useCallback(
     (direction: 'up' | 'down' | 'left' | 'right', opts?: { bounceLock?: boolean }) => {
@@ -1570,6 +1593,24 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
             <span className="text-xs font-medium tracking-wide">
               TelePort Mini-App wird geladen…
             </span>
+          </div>
+        )}
+
+        {!isLoading && workerLoadError && !freshOverrideCode && (
+          <div className="absolute inset-0 z-20 bg-[#0b0d13]/95 flex flex-col items-center justify-center gap-3 p-6 text-center text-slate-200">
+            <span className="text-sm font-semibold text-amber-400">
+              Worker-Bundle vorübergehend nicht erreichbar
+            </span>
+            <span className="text-xs text-slate-400 max-w-md">
+              {workerLoadError}
+            </span>
+            <button
+              onClick={() => (onRetryLoadWorker ? onRetryLoadWorker() : loadMiniApp(true))}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#e50914] hover:bg-[#f6121d] text-white text-xs font-semibold transition-colors cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Erneut laden</span>
+            </button>
           </div>
         )}
 

@@ -131,6 +131,39 @@ export class TelePortCatalogSyncEngine {
   private cachedUserStateUserHash = '';
   private profileHeadRevisionMap = new Map<string, number>();
   private authoritativeProfileHeadSet = new Set<string>();
+  private lazySourcesCache = new Map<
+    string,
+    {
+      expiresAt: number;
+      etag: string;
+      dbEpochId: string;
+      media_id: string;
+      season: number;
+      episode: number;
+      revision_id: number;
+      key_version: number;
+      manifest: DecryptedSourcesManifest;
+      storageChannelsEmpty: boolean;
+    }
+  >();
+  private lazySourcesInFlight = new Map<
+    string,
+    Promise<{
+      ok: boolean;
+      media_id: string;
+      season: number;
+      episode: number;
+      revision_id: number;
+      key_version: number;
+      manifest: DecryptedSourcesManifest | null;
+      selection: PreferredSourceSelection;
+      error?: string;
+      errorCode?: string;
+      httpStatus?: number;
+      retryAfterSec?: number;
+      storageChannelsEmpty?: boolean;
+    }>
+  >();
 
   constructor(keyring: TelePortClientKeyring = TelePortKeyring) {
     this.keyring = keyring;
@@ -245,6 +278,8 @@ export class TelePortCatalogSyncEngine {
     this.watchlistToggleChain.clear();
     this.profileHeadRevisionMap.clear();
     this.authoritativeProfileHeadSet.clear();
+    this.lazySourcesCache.clear();
+    this.lazySourcesInFlight.clear();
     this.userStatePullInFlight = null;
     this.userStateSyncedOnce = false;
     this.syncProgress = {
@@ -1147,6 +1182,8 @@ export class TelePortCatalogSyncEngine {
     if (localEpoch && localEpoch !== cleanServerEpoch) {
       await this.storage.clearMediaCatalogOnly();
       this.catalogMap.clear();
+      this.lazySourcesCache.clear();
+      this.lazySourcesInFlight.clear();
       await this.setMetaValuesAtomic([
         ['db_epoch_id', cleanServerEpoch],
         ['catalog_cursor_rev', 0],
@@ -3144,18 +3181,82 @@ export class TelePortCatalogSyncEngine {
       }
     }
 
+    const LAZY_SOURCES_TTL_MS = 5 * 60 * 1000;
+    const LAZY_SOURCES_MAX_ENTRIES = 64;
+    const cacheKey = `${cleanMediaId}:${normSeason}:${normEpisode}`;
+    const existingCache = this.lazySourcesCache.get(cacheKey);
+    const nowMs = Date.now();
+    if (
+      existingCache &&
+      existingCache.expiresAt > nowMs &&
+      (!this.cachedDbEpochId || !existingCache.dbEpochId || existingCache.dbEpochId === this.cachedDbEpochId)
+    ) {
+      const selection = selectPreferredStreamSource(existingCache.manifest.sources, prefs);
+      return {
+        ok: true,
+        media_id: existingCache.media_id,
+        season: existingCache.season,
+        episode: existingCache.episode,
+        revision_id: existingCache.revision_id,
+        key_version: existingCache.key_version,
+        manifest: existingCache.manifest,
+        selection,
+        storageChannelsEmpty: existingCache.storageChannelsEmpty,
+      };
+    }
+
+    const existingInFlight = this.lazySourcesInFlight.get(cacheKey);
+    if (existingInFlight) {
+      const sharedRes = await existingInFlight;
+      if (sharedRes.ok && sharedRes.manifest) {
+        return {
+          ...sharedRes,
+          selection: selectPreferredStreamSource(sharedRes.manifest.sources, prefs),
+        };
+      }
+      return sharedRes;
+    }
+
+    const fetchPromise = (async () => {
     const qs = new URLSearchParams({
       season: String(normSeason),
       episode: String(normEpisode),
     });
     const url = `/api/media/${encodeURIComponent(cleanMediaId)}/sources?${qs.toString()}`;
+    const reqHeaders: Record<string, string> = { Accept: 'application/json' };
+    if (existingCache?.etag) {
+      reqHeaders['If-None-Match'] = existingCache.etag;
+    }
 
     const res = await executeWithExponentialBackoff(() =>
       this.keyring.fetchWithKeyringAuth(url, {
         method: 'GET',
-        headers: { Accept: 'application/json' },
+        headers: reqHeaders,
       })
     );
+
+    if (res.status === 304 && existingCache) {
+      const refreshedEpoch = String(res.headers.get('X-DB-Epoch-Id') || existingCache.dbEpochId || '').trim();
+      const refreshedEtag = String(res.headers.get('ETag') || existingCache.etag || '').trim();
+      const updatedEntry = {
+        ...existingCache,
+        etag: refreshedEtag,
+        dbEpochId: refreshedEpoch,
+        expiresAt: Date.now() + LAZY_SOURCES_TTL_MS,
+      };
+      this.lazySourcesCache.set(cacheKey, updatedEntry);
+      return {
+        ok: true,
+        media_id: updatedEntry.media_id,
+        season: updatedEntry.season,
+        episode: updatedEntry.episode,
+        revision_id: updatedEntry.revision_id,
+        key_version: updatedEntry.key_version,
+        manifest: updatedEntry.manifest,
+        selection: selectPreferredStreamSource(updatedEntry.manifest.sources, prefs),
+        storageChannelsEmpty: updatedEntry.storageChannelsEmpty,
+      };
+    }
 
     type RawEncryptedSourceRow = {
       media_id?: string;
@@ -3358,6 +3459,24 @@ export class TelePortCatalogSyncEngine {
       sources: mergedSources,
     };
     const selection = selectPreferredStreamSource(mergedSources, prefs);
+    const respEtag = String(res.headers.get('ETag') || '').trim();
+    const respEpoch = String(res.headers.get('X-DB-Epoch-Id') || this.cachedDbEpochId || '').trim();
+    if (this.lazySourcesCache.size >= LAZY_SOURCES_MAX_ENTRIES && !this.lazySourcesCache.has(cacheKey)) {
+      const oldestKey = this.lazySourcesCache.keys().next().value;
+      if (oldestKey !== undefined) this.lazySourcesCache.delete(oldestKey);
+    }
+    this.lazySourcesCache.set(cacheKey, {
+      expiresAt: Date.now() + LAZY_SOURCES_TTL_MS,
+      etag: respEtag,
+      dbEpochId: respEpoch,
+      media_id: primaryMediaId,
+      season: primarySeason,
+      episode: primaryEpisode,
+      revision_id: primaryRevId,
+      key_version: primaryKv,
+      manifest: combinedManifest,
+      storageChannelsEmpty,
+    });
 
     return {
       ok: true,
@@ -3370,6 +3489,16 @@ export class TelePortCatalogSyncEngine {
       selection,
       storageChannelsEmpty,
     };
+    })();
+
+    this.lazySourcesInFlight.set(cacheKey, fetchPromise);
+    try {
+      return await fetchPromise;
+    } finally {
+      if (this.lazySourcesInFlight.get(cacheKey) === fetchPromise) {
+        this.lazySourcesInFlight.delete(cacheKey);
+      }
+    }
   }
 
   // --------------------------------------------------------------------------

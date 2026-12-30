@@ -1998,6 +1998,10 @@ def load_config() -> Dict[str, Any]:
         "r2_snapshot_bucket": proj.get("r2_snapshot_bucket", ""),
         "r2_snapshot_public_url": proj.get("r2_snapshot_public_url", ""),
         "lan_beam_port": "",
+        "color_scheme": "system",
+        "window_width": 1020,
+        "window_height": 740,
+        "window_maximized": False,
     }
     try:
         if CONFIG_FILE.is_file():
@@ -2177,3 +2181,271 @@ def find_local_lan_ipv4() -> Optional[str]:
     except Exception:
         pass
     return None
+
+
+def _read_owned_regular_json_nofollow(file_path: Path) -> Optional[Dict[str, Any]]:
+    """Reads a JSON object from an owned regular file using O_NOFOLLOW + fstat (TOCTOU-safe)."""
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        rfd = os.open(str(file_path), os.O_RDONLY | o_nofollow)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(rfd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return None
+        chunks = bytearray()
+        while True:
+            part = os.read(rfd, 65536)
+            if not part:
+                break
+            chunks.extend(part)
+        parsed = json.loads(chunks.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+    finally:
+        try:
+            os.close(rfd)
+        except OSError:
+            pass
+
+
+def inspect_local_delta_state(state_file_path: str) -> Dict[str, Any]:
+    """Inspects an existing local import-state.json (entry count, pack_seasons mode, zk_allowlist_synced)."""
+    result: Dict[str, Any] = {
+        "exists": False,
+        "entry_count": 0,
+        "pack_seasons": None,
+        "zk_allowlist_synced": False,
+    }
+    raw_path = str(state_file_path or "").strip()
+    if not raw_path:
+        return result
+    data = _read_owned_regular_json_nofollow(Path(raw_path))
+    if data is None:
+        return result
+
+    entries = data.get("entries")
+    if not isinstance(entries, dict):
+        entries = {}
+    result["exists"] = True
+    result["entry_count"] = len(entries)
+    result["zk_allowlist_synced"] = bool(data.get("zkAllowlistSynced") is True)
+    if isinstance(data.get("packSeasons"), bool):
+        result["pack_seasons"] = bool(data["packSeasons"])
+        return result
+
+    packed_cnt = 0
+    unpacked_cnt = 0
+    for key in entries.keys():
+        if not isinstance(key, str) or not key.startswith("src:"):
+            continue
+        last_colon = key.rfind(":")
+        second_last = key.rfind(":", 0, last_colon) if last_colon > 4 else -1
+        if second_last <= 4:
+            continue
+        try:
+            season = int(key[second_last + 1 : last_colon])
+            episode = int(key[last_colon + 1 :])
+        except ValueError:
+            continue
+        if season <= 0:
+            continue
+        if episode == 0:
+            packed_cnt += 1
+        elif episode > 0:
+            unpacked_cnt += 1
+    if packed_cnt > 0 and unpacked_cnt == 0:
+        result["pack_seasons"] = True
+    elif unpacked_cnt > 0 and packed_cnt == 0:
+        result["pack_seasons"] = False
+    elif packed_cnt > 0 or unpacked_cnt > 0:
+        result["pack_seasons"] = packed_cnt >= unpacked_cnt
+    return result
+
+
+def promote_delta_state_from_pending(
+    state_file_path: str,
+    pending_state_path: str,
+    completed_chunks: Optional[Iterable[str]] = None,
+    *,
+    full_commit: bool = False,
+) -> Tuple[int, int]:
+    """Promotes entries from pending-import-state.json into state_file_path atomically (0600).
+
+    When full_commit=True, writes the full pending state (stripping transient chunkStateKeys).
+    When full_commit=False, merges ONLY entries belonging to completed_chunks so chunks already
+    applied to remote D1 are never re-uploaded even if the user later discards the checkpoint.
+    Returns (promoted_entries, removed_entries).
+    """
+    pend_path = Path(str(pending_state_path or "").strip())
+    target_path = Path(str(state_file_path or "").strip())
+    if not str(pending_state_path or "").strip() or not str(state_file_path or "").strip():
+        return 0, 0
+    pending = _read_owned_regular_json_nofollow(pend_path)
+    if pending is None:
+        return 0, 0
+
+    pending_entries = pending.get("entries")
+    if not isinstance(pending_entries, dict):
+        pending_entries = {}
+
+    ensure_private_dir_0700(target_path.parent, "stateFileDir")
+    if full_commit:
+        clean_state: Dict[str, Any] = {
+            "version": 1,
+            "updatedAtMs": int(pending.get("updatedAtMs") or int(time.time() * 1000)),
+            "entries": dict(pending_entries),
+        }
+        if isinstance(pending.get("packSeasons"), bool):
+            clean_state["packSeasons"] = bool(pending["packSeasons"])
+        if isinstance(pending.get("zkAllowlistSynced"), bool):
+            clean_state["zkAllowlistSynced"] = bool(pending["zkAllowlistSynced"])
+        _atomic_write_json_0600(target_path, clean_state)
+        return len(clean_state["entries"]), 0
+
+    chunk_map = pending.get("chunkStateKeys")
+    if not isinstance(chunk_map, dict) or not completed_chunks:
+        return 0, 0
+
+    current: Dict[str, Any] = {"version": 1, "updatedAtMs": 0, "entries": {}}
+    parsed_cur = _read_owned_regular_json_nofollow(target_path)
+    if parsed_cur is not None:
+        cur_entries = parsed_cur.get("entries")
+        current = {
+            "version": 1,
+            "updatedAtMs": int(parsed_cur.get("updatedAtMs") or 0),
+            "entries": dict(cur_entries) if isinstance(cur_entries, dict) else {},
+        }
+        if isinstance(parsed_cur.get("packSeasons"), bool):
+            current["packSeasons"] = bool(parsed_cur["packSeasons"])
+        if isinstance(parsed_cur.get("zkAllowlistSynced"), bool):
+            current["zkAllowlistSynced"] = bool(parsed_cur["zkAllowlistSynced"])
+
+    promoted = 0
+    removed = 0
+    cur_entries_dict: Dict[str, Any] = current["entries"]
+    for cf in completed_chunks:
+        keys = chunk_map.get(str(cf))
+        if not isinstance(keys, list):
+            continue
+        for k in keys:
+            if not isinstance(k, str) or not k:
+                continue
+            if k in pending_entries:
+                if cur_entries_dict.get(k) != pending_entries[k]:
+                    cur_entries_dict[k] = pending_entries[k]
+                    promoted += 1
+            elif k in cur_entries_dict:
+                del cur_entries_dict[k]
+                removed += 1
+
+    if promoted > 0 or removed > 0:
+        current["updatedAtMs"] = int(time.time() * 1000)
+        if isinstance(pending.get("packSeasons"), bool):
+            current["packSeasons"] = bool(pending["packSeasons"])
+        _atomic_write_json_0600(target_path, current)
+    return promoted, removed
+
+
+_RE_ALTER_ADD_COLUMN = re.compile(
+    r'^\s*ALTER\s+TABLE\s+[`"\[]?([A-Za-z_][A-Za-z0-9_]*)[`"\]]?\s+ADD\s+(?:COLUMN\s+)?[`"\[]?([A-Za-z_][A-Za-z0-9_]*)[`"\]]?\b',
+    re.IGNORECASE,
+)
+
+_SQL_TABLE_CONSTRAINT_KEYWORDS = frozenset(
+    {"primary", "unique", "check", "foreign", "constraint"}
+)
+
+
+def parse_add_column_statement(stmt: str) -> Optional[Tuple[str, str]]:
+    """Extracts lowercase (table_name, column_name) from an ALTER TABLE ... ADD COLUMN statement."""
+    m = _RE_ALTER_ADD_COLUMN.match(str(stmt or ""))
+    if not m:
+        return None
+    return m.group(1).lower(), m.group(2).lower()
+
+
+def extract_table_columns_from_create_sql(create_sql: str) -> set:
+    """Parses lowercase column names from a SQLite CREATE TABLE statement (as stored in sqlite_master.sql)."""
+    text = str(create_sql or "")
+    open_idx = text.find("(")
+    close_idx = text.rfind(")")
+    if open_idx < 0 or close_idx <= open_idx:
+        return set()
+    body = text[open_idx + 1 : close_idx]
+    items: List[str] = []
+    buf: List[str] = []
+    depth = 0
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and body[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == '"':
+                if i + 1 < n and body[i + 1] == '"':
+                    buf.append('"')
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and body[i + 1] == "-":
+            while i < n and body[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and body[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (body[i] == "*" and body[i + 1] == "/"):
+                i += 1
+            i = min(n, i + 2)
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+        elif ch == '"':
+            in_double = True
+            buf.append(ch)
+        elif ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            items.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+
+    cols = set()
+    for item in items:
+        m = re.match(r'^\s*[`"\[]?([A-Za-z_][A-Za-z0-9_]*)[`"\]]?\b', item)
+        if not m:
+            continue
+        tok = m.group(1).lower()
+        if tok in _SQL_TABLE_CONSTRAINT_KEYWORDS:
+            continue
+        cols.add(tok)
+    return cols
+

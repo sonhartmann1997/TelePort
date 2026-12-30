@@ -8262,6 +8262,318 @@ async function main() {
     console.log('[PASS] 25. Admin session management (devices/remove soft logout, users/logout-all & enriched devices-directory) verified');
   }
 
+  // ==========================================================================
+  // Test 26: Cloudflare Workers Free-Tier Optimizations
+  //          (SQLite row-value keyset plans w/o Temp B-Tree, sources sync RAM/ETag 304,
+  //           lazy sources RAM/ETag 304 & static asset exclusions)
+  // ==========================================================================
+  {
+    // 26a. Verify SQLite query plans use direct composite index seeks (NO MULTI-INDEX OR, NO TEMP B-TREE)
+    const srcPlan = sqlite
+      .prepare(
+        'EXPLAIN QUERY PLAN SELECT revision_id, media_id, tmdb_id, season, episode, key_version, is_deleted, deleted_at, encrypted_sources_b64u, updated_at FROM media_sources WHERE (revision_id, media_id, season, episode) > (?1, ?2, ?3, ?4) AND revision_id <= ?5 ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT ?6'
+      )
+      .all(1, 'm_101', 0, 0, 999999, 251) as Array<{ detail: string }>;
+    const srcPlanText = srcPlan.map((r) => String(r.detail || '')).join(' | ');
+    assert.ok(!srcPlanText.includes('MULTI-INDEX OR'), `media_sources query must not use MULTI-INDEX OR: ${srcPlanText}`);
+    assert.ok(!srcPlanText.includes('TEMP B-TREE'), `media_sources query must not use TEMP B-TREE: ${srcPlanText}`);
+
+    const catPlan = sqlite
+      .prepare(
+        'EXPLAIN QUERY PLAN SELECT revision_id, media_id, tmdb_id, media_type, key_version, is_deleted, deleted_at, encrypted_meta_b64u, updated_at FROM media_catalog WHERE (revision_id, media_id) > (?1, ?2) AND revision_id <= ?4 ORDER BY revision_id ASC, media_id ASC LIMIT ?3'
+      )
+      .all(1, 'm_101', 250, 999999) as Array<{ detail: string }>;
+    const catPlanText = catPlan.map((r) => String(r.detail || '')).join(' | ');
+    assert.ok(!catPlanText.includes('TEMP B-TREE'), `media_catalog query must not use TEMP B-TREE: ${catPlanText}`);
+
+    const progPlan = sqlite
+      .prepare(
+        'EXPLAIN QUERY PLAN SELECT profile_id, media_id, season, episode, revision_id, key_version, encrypted_state_b64u, updated_at FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2 AND (revision_id, media_id, season, episode) > (?3, ?4, ?5, ?6) ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT ?7'
+      )
+      .all(userHash, 'default', 1, 'm_101', 0, 0, 201) as Array<{ detail: string }>;
+    const progPlanText = progPlan.map((r) => String(r.detail || '')).join(' | ');
+    assert.ok(
+      progPlanText.includes('(revision_id,media_id,season,episode)>(?,?,?,?)'),
+      `watch_progress query must seek composite index directly: ${progPlanText}`
+    );
+    assert.ok(!progPlanText.includes('TEMP B-TREE'), `watch_progress query must not use TEMP B-TREE: ${progPlanText}`);
+
+    // 26b. /api/v1/catalog/sync?scope=sources returns ETag, caches page in RAM, and honors If-None-Match 304
+    const srcSync1 = await callWorker('GET', '/api/v1/catalog/sync?scope=sources&since_revision=0&limit=5', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+    });
+    assert.equal(srcSync1.status, 200);
+    assert.equal(srcSync1.json.ok, true);
+    assert.ok(Array.isArray(srcSync1.json.items) && srcSync1.json.items.length > 0);
+    const srcSyncEtag = srcSync1.headers.get('etag') || '';
+    assert.ok(srcSyncEtag.includes('tp1-src-'), `Expected tp1-src ETag, got: ${srcSyncEtag}`);
+
+    const srcSync2 = await callWorker('GET', '/api/v1/catalog/sync?scope=sources&since_revision=0&limit=5', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+    });
+    assert.equal(srcSync2.status, 200);
+    assert.deepEqual(srcSync2.json.items, srcSync1.json.items, 'RAM-cached sources sync page must match');
+
+    const srcSync304 = await callWorker('GET', '/api/v1/catalog/sync?scope=sources&since_revision=0&limit=5', {
+      headers: { Authorization: `Bearer ${phoneToken}`, 'If-None-Match': srcSyncEtag },
+    });
+    assert.equal(srcSync304.status, 304, 'Matching If-None-Match on scope=sources must return 304');
+
+    // 26c. /api/media/:id/sources returns ETag, caches in RAM, and returns 304 on If-None-Match
+    const activeSrcItem = (srcSync1.json.items as Array<Record<string, any>>).find(
+      (it) => Number(it.is_deleted || 0) === 0
+    );
+    assert.ok(activeSrcItem, 'Expected at least one active media_sources item for lazy sources test');
+    const lazyPath = `/api/media/${encodeURIComponent(String(activeSrcItem.media_id))}/sources?season=${Number(activeSrcItem.season || 0)}&episode=${Number(activeSrcItem.episode || 0)}`;
+    const lazy1 = await callWorker('GET', lazyPath, {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+    });
+    assert.equal(lazy1.status, 200);
+    const lazyEtag = lazy1.headers.get('etag') || '';
+    assert.ok(lazyEtag.includes('tp1-msrc-'), `Expected tp1-msrc ETag on lazy sources, got: ${lazyEtag}`);
+
+    const lazy304 = await callWorker('GET', lazyPath, {
+      headers: { Authorization: `Bearer ${phoneToken}`, 'If-None-Match': lazyEtag },
+    });
+    assert.equal(lazy304.status, 304, 'Matching If-None-Match on lazy sources must return 304');
+
+    // 26d. Verify idx_user_devices_device_id eliminates full-table SCAN on user_devices(device_id)
+    const devPlan = sqlite
+      .prepare('EXPLAIN QUERY PLAN SELECT user_hash, revoked_at FROM user_devices WHERE device_id = ?1')
+      .all('dev_probe_idx') as Array<{ detail: string }>;
+    const devPlanText = devPlan.map((r) => String(r.detail || '')).join(' | ');
+    assert.ok(
+      devPlanText.includes('idx_user_devices_device_id') && !/\bSCAN\s+user_devices\b/i.test(devPlanText),
+      `user_devices lookup by device_id must use idx_user_devices_device_id: ${devPlanText}`
+    );
+
+    // 26e. Verify warm 1-Query Auth-JOIN + 304 executes in exactly 1 D1 query (0 extra revocation round-trip!)
+    const qBefore304 = d1.queryCount;
+    const lazy304Second = await callWorker('GET', lazyPath, {
+      headers: { Authorization: `Bearer ${phoneToken}`, 'If-None-Match': lazyEtag },
+    });
+    assert.equal(lazy304Second.status, 304);
+    assert.equal(
+      d1.queryCount - qBefore304,
+      1,
+      `Expected exactly 1 D1 query (1-Query Auth-JOIN) on warm 304, got ${d1.queryCount - qBefore304}`
+    );
+
+    // 26f. Verify zone-scoped Edge Cache keys use active origin (never non-zone internal.cache)
+    const edgeKey = evalInSandbox<string>(
+      `tpV1BuildEdgeCacheKey(new URL("https://stream.teleport.example/api/v1/catalog/sync"), "/snap/ep1/42")`
+    );
+    assert.equal(
+      edgeKey,
+      'https://stream.teleport.example/__tp_cache/snap/ep1/42',
+      `Edge Cache key must stay scoped to active zone origin, got: ${edgeKey}`
+    );
+
+    // 26g. GET /api/user/profiles returns deterministic weak ETag & 304 Not Modified on If-None-Match
+    const prof1 = await callWorker('GET', '/api/user/profiles', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+    });
+    assert.equal(prof1.status, 200, `GET /api/user/profiles failed (${prof1.status}): ${prof1.text}`);
+    const profEtag = prof1.headers.get('etag') || '';
+    assert.ok(profEtag.includes('tp1-prof-'), `Expected tp1-prof ETag on /api/user/profiles, got: ${profEtag}`);
+    assert.ok(
+      String(prof1.headers.get('cache-control') || '').includes('no-store'),
+      'GET /api/user/profiles must preserve private, no-store Cache-Control'
+    );
+    const prof304 = await callWorker('GET', '/api/user/profiles', {
+      headers: { Authorization: `Bearer ${phoneToken}`, 'If-None-Match': profEtag },
+    });
+    assert.equal(prof304.status, 304, 'Matching If-None-Match on /api/user/profiles must return 304');
+
+    // 26h. Warm /api/v1/catalog/sync?scope=sources 304 skips duplicate device_revocations subrequest (1 D1 query total)
+    const qBeforeSrc304 = d1.queryCount;
+    const srcSync304Fast = await callWorker('GET', '/api/v1/catalog/sync?scope=sources&since_revision=0&limit=5', {
+      headers: { Authorization: `Bearer ${phoneToken}`, 'If-None-Match': srcSyncEtag },
+    });
+    assert.equal(srcSync304Fast.status, 304);
+    assert.equal(
+      d1.queryCount - qBeforeSrc304,
+      1,
+      `Expected exactly 1 D1 query on warm sources sync 304 (no duplicate device_revocations check), got ${d1.queryCount - qBeforeSrc304}`
+    );
+
+    // 26i. wrangler.jsonc excludes /sw.js and static assets from run_worker_first (0 Worker invocations for SW update polls)
+    const wranglerRaw = fs.readFileSync(path.resolve(process.cwd(), 'wrangler.jsonc'), 'utf8');
+    assert.ok(
+      wranglerRaw.includes('"!/sw.js"') && wranglerRaw.includes('"!/assets/*"'),
+      'wrangler.jsonc run_worker_first must exclude !/sw.js and !/assets/*'
+    );
+
+    // 26j. Stage-2 Cron fast probe & user_profiles SQLite plans have 0 USE TEMP B-TREE
+    const cronStage2Plan = sqlite
+      .prepare("EXPLAIN QUERY PLAN SELECT * FROM history_crawl_jobs WHERE status = 'running' ORDER BY id ASC LIMIT 1")
+      .all() as Array<{ detail: string }>;
+    const cronStage2Text = cronStage2Plan.map((r) => String(r.detail || '')).join(' | ');
+    assert.ok(!cronStage2Text.includes('TEMP B-TREE'), `Cron history_crawl_jobs seek must not use TEMP B-TREE: ${cronStage2Text}`);
+
+    const profPlan = sqlite
+      .prepare("EXPLAIN QUERY PLAN SELECT profile_id, key_version, is_deleted, encrypted_profile_b64u, updated_at FROM user_profiles WHERE user_hash = ?1 AND is_deleted = 0 ORDER BY profile_id ASC LIMIT 10")
+      .all(userHash) as Array<{ detail: string }>;
+    const profPlanText = profPlan.map((r) => String(r.detail || '')).join(' | ');
+    assert.ok(!profPlanText.includes('TEMP B-TREE'), `user_profiles query must not use TEMP B-TREE: ${profPlanText}`);
+
+    // 26k. GET /api/user/state SQLite ETag 304 short-circuit (skips watch_progress/watchlist rows on hit, returns delta on write)
+    const usNow = Date.now();
+    sqlite
+      .prepare(
+        "INSERT OR REPLACE INTO watch_progress (user_hash, profile_id, media_id, season, episode, revision_id, key_version, encrypted_state_b64u, updated_at) VALUES (?1, 'default', 'm_26k_probe', 0, 0, 3, 1, 'AgAAAAAAAAAAAAAAAAAAAA', ?2)"
+      )
+      .run(userHash, usNow);
+    sqlite
+      .prepare(
+        "INSERT OR REPLACE INTO user_state_revisions (user_hash, profile_id, head_revision_id, updated_at) VALUES (?1, 'default', 3, ?2)"
+      )
+      .run(userHash, usNow);
+    const us1 = await callWorker('GET', '/api/user/state?profile_id=default&since_revision=0', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+    });
+    assert.equal(us1.status, 200, `GET /api/user/state initial failed (${us1.status}): ${us1.text}`);
+    const usEtag1 = us1.headers.get('etag') || '';
+    assert.ok(usEtag1.includes('tp1-us-'), `Expected tp1-us ETag on /api/user/state, got: ${usEtag1}`);
+    const usHead1 = Number((us1.json as any)?.head_revision_id || 0);
+    assert.ok(usHead1 >= 3, `Expected head_revision_id >= 3 in /api/user/state, got ${usHead1}`);
+
+    const us304 = await callWorker('GET', '/api/user/state?profile_id=default&since_revision=0', {
+      headers: { Authorization: `Bearer ${phoneToken}`, 'If-None-Match': usEtag1 },
+    });
+    assert.equal(us304.status, 304, 'Matching If-None-Match on /api/user/state must short-circuit with 304');
+
+    // Advancing head_revision_id via SQLite must immediately invalidate the old ETag (0 stale reads)
+    sqlite
+      .prepare('UPDATE user_state_revisions SET head_revision_id = head_revision_id + 1, updated_at = ?1 WHERE user_hash = ?2 AND profile_id = ?3')
+      .run(Date.now(), userHash, 'default');
+    const us200AfterBump = await callWorker('GET', '/api/user/state?profile_id=default&since_revision=0', {
+      headers: { Authorization: `Bearer ${phoneToken}`, 'If-None-Match': usEtag1 },
+    });
+    assert.equal(us200AfterBump.status, 200, 'Stale If-None-Match after head_revision_id bump must return 200');
+    assert.equal(Number((us200AfterBump.json as any)?.head_revision_id || 0), usHead1 + 1);
+
+    const wpGuardPlan = sqlite
+      .prepare(
+        "EXPLAIN QUERY PLAN SELECT media_id, season, episode, revision_id, key_version, encrypted_state_b64u, updated_at FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2 AND revision_id > ?3 AND COALESCE((SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2 LIMIT 1), -1) != ?4 ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT 101"
+      )
+      .all(userHash, 'default', 0, usHead1) as Array<{ detail: string }>;
+    const wpGuardText = wpGuardPlan.map((r) => String(r.detail || '')).join(' | ');
+    assert.ok(
+      !wpGuardText.includes('TEMP B-TREE') && !/\bSCAN\s+watch_progress\b/i.test(wpGuardText),
+      `Guarded watch_progress query must stay index-backed without TEMP B-TREE: ${wpGuardText}`
+    );
+
+    // 26l. key_envelopes query without SQL ORDER BY key_version ASC has 0 USE TEMP B-TREE
+    const envPlan = sqlite
+      .prepare(
+        "EXPLAIN QUERY PLAN SELECT device_id, key_version, status, wrapped_app_key_b64u, updated_at FROM key_envelopes WHERE user_hash = ?1 AND (device_id = ?2 OR device_id = '*') AND status = 'active'"
+      )
+      .all(userHash, 'dev_probe_idx') as Array<{ detail: string }>;
+    const envPlanText = envPlan.map((r) => String(r.detail || '')).join(' | ');
+    assert.ok(!envPlanText.includes('TEMP B-TREE'), `key_envelopes lookup must not use TEMP B-TREE: ${envPlanText}`);
+
+    // 26m. /robots.txt is offloaded to Cloudflare Static Assets (0 Worker requests for crawlers)
+    assert.ok(wranglerRaw.includes('"!/robots.txt"'), 'wrangler.jsonc run_worker_first must exclude !/robots.txt');
+    const robotsTxt = fs.readFileSync(path.resolve(process.cwd(), 'public/robots.txt'), 'utf8');
+    assert.ok(robotsTxt.includes('Disallow: /'), 'public/robots.txt must disallow crawler indexing');
+
+    // 26n. schema_migrations version=14 marker & unified Cron probe (replProbe) work end-to-end
+    const sm14 = sqlite
+      .prepare('SELECT name, checksum_sha256 FROM schema_migrations WHERE version = 14 LIMIT 1')
+      .get() as { name?: string; checksum_sha256?: string } | undefined;
+    assert.equal(
+      String(sm14?.checksum_sha256 || ''),
+      'v14_2026_additive_v2',
+      `Expected schema_migrations version=14 marker v14_2026_additive_v2, got: ${JSON.stringify(sm14)}`
+    );
+    const getCronProbeFn = evalInSandbox<(e: Record<string, any>) => Promise<any>>('getCombinedCronFastProbeFromD1');
+    const unifiedProbe = await getCronProbeFn(env);
+    assert.ok(
+      unifiedProbe &&
+        unifiedProbe.replProbe &&
+        typeof unifiedProbe.replProbe.hasAirlock === 'boolean' &&
+        typeof unifiedProbe.replProbe.hasSelfHeal === 'boolean',
+      `getCombinedCronFastProbeFromD1 must return replProbe { hasAirlock, hasSelfHeal }, got: ${JSON.stringify(unifiedProbe)}`
+    );
+
+    // 26o. GET /api/v1/devices eliminates USE TEMP B-TREE and returns weak ETag + 304 Not Modified
+    const devListPlan = sqlite
+      .prepare(
+        'EXPLAIN QUERY PLAN SELECT device_id, platform, device_name, created_at FROM user_devices WHERE user_hash = ?1'
+      )
+      .all(userHash) as Array<{ detail: string }>;
+    const devListPlanText = devListPlan.map((r) => String(r.detail || '')).join(' | ');
+    assert.ok(
+      !devListPlanText.includes('TEMP B-TREE') && !/\bSCAN\s+user_devices\b/i.test(devListPlanText),
+      `GET /api/v1/devices must use PK seek without TEMP B-TREE: ${devListPlanText}`
+    );
+    const devRes1 = await callWorker('GET', '/api/v1/devices', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+    });
+    assert.equal(devRes1.status, 200);
+    const devListEtag = devRes1.headers.get('etag') || '';
+    assert.ok(devListEtag.includes('tp1-dev-'), `Expected tp1-dev ETag on /api/v1/devices, got: ${devListEtag}`);
+    const devRes304 = await callWorker('GET', '/api/v1/devices', {
+      headers: { Authorization: `Bearer ${phoneToken}`, 'If-None-Match': devListEtag },
+    });
+    assert.equal(devRes304.status, 304, 'Matching If-None-Match on /api/v1/devices must return 304');
+
+    // 26p. media_wishes & guest_passes indexes eliminate full-table SCAN + TEMP B-TREE, and GET /api/wishes uses RAM cache + ETag 304
+    const wishStatusPlan = sqlite
+      .prepare(
+        "EXPLAIN QUERY PLAN SELECT wish_id, user_hash, key_version, status, encrypted_wish_b64u, created_at, updated_at FROM media_wishes WHERE status = 'open' ORDER BY created_at DESC LIMIT 100"
+      )
+      .all() as Array<{ detail: string }>;
+    const wishStatusPlanText = wishStatusPlan.map((r) => String(r.detail || '')).join(' | ');
+    assert.ok(
+      wishStatusPlanText.includes('idx_media_wishes_status_created') && !wishStatusPlanText.includes('TEMP B-TREE'),
+      `GET /api/wishes?status=open must use idx_media_wishes_status_created without TEMP B-TREE: ${wishStatusPlanText}`
+    );
+    const gpCreatedPlan = sqlite
+      .prepare(
+        'EXPLAIN QUERY PLAN SELECT pass_id, created_at FROM guest_passes ORDER BY created_at DESC LIMIT 100'
+      )
+      .all() as Array<{ detail: string }>;
+    const gpCreatedPlanText = gpCreatedPlan.map((r) => String(r.detail || '')).join(' | ');
+    assert.ok(
+      gpCreatedPlanText.includes('idx_guest_passes_created') && !gpCreatedPlanText.includes('TEMP B-TREE'),
+      `GET /api/v1/admin/guest-passes must use idx_guest_passes_created without TEMP B-TREE: ${gpCreatedPlanText}`
+    );
+    const w1 = await callWorker('GET', '/api/wishes?status=open', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+    });
+    assert.equal(w1.status, 200);
+    const wEtag = w1.headers.get('etag') || '';
+    assert.ok(wEtag.includes('tp1-wish-'), `Expected tp1-wish ETag on /api/wishes, got: ${wEtag}`);
+    const qBeforeWishRam = d1.queryCount;
+    const w2 = await callWorker('GET', '/api/wishes?status=open', {
+      headers: { Authorization: `Bearer ${phoneToken}`, 'If-None-Match': wEtag },
+    });
+    assert.equal(w2.status, 304, 'Matching If-None-Match on /api/wishes must return 304');
+    assert.equal(
+      d1.queryCount - qBeforeWishRam,
+      1,
+      `Expected exactly 1 D1 query (1-Query Auth-JOIN, 0 wish D1 reads) on warm /api/wishes 304, got ${d1.queryCount - qBeforeWishRam}`
+    );
+
+    // 26q. Slim build/worker.js fixes dead App-Shell Edge-Cache guard and injects HTTP Link 103 Early Hints header
+    const slimWorkerPath = path.resolve(process.cwd(), 'build/worker.js');
+    if (fs.existsSync(slimWorkerPath)) {
+      const slimCode = fs.readFileSync(slimWorkerPath, 'utf8');
+      assert.ok(
+        !slimCode.includes('__TMA_APP_SHELL_SIG__') && !slimCode.includes('__TMA_EARLY_HINTS_LINK__'),
+        'build/worker.js must replace both __TMA_APP_SHELL_SIG__ and __TMA_EARLY_HINTS_LINK__ placeholders'
+      );
+      assert.ok(
+        slimCode.includes('rel=preload; as=style') && slimCode.includes('rel=preload; as=script'),
+        'build/worker.js must include HTTP Link preload header for Cloudflare 103 Early Hints'
+      );
+    }
+
+    console.log('[PASS] 26. Cloudflare Workers Free-Tier optimizations (Rounds 1-5: v14 v2 indexes, 1-query Cron, User-State ETag SQLite short-circuit, Wishes RAM+ETag, Devices ETag, App-Shell Edge Cache & 103 Early Hints) verified');
+  }
+
   console.log('\nALL TELEPORT V1.4-FINAL + K2–K6 WORKER-GUARDS & CHAOS TESTS PASSED');
 }
 

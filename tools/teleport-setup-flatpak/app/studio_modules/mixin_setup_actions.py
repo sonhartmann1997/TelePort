@@ -27,6 +27,7 @@ from studio_modules.helpers_core import (
     extract_json_array_from_output,
     extract_json_object_from_output,
     extract_kv_namespace_id_from_output,
+    extract_table_columns_from_create_sql,
     extract_telegram_bot_token,
     extract_telegram_bot_tokens,
     extract_tmdb_jwt_bearer,
@@ -34,11 +35,13 @@ from studio_modules.helpers_core import (
     fetch_telegram_bot_updates_chats,
     fetch_telegram_bot_username,
     gh_binary,
+    inspect_local_delta_state,
     is_valid_github_repo,
     is_valid_telegram_bot_token,
     load_vault_secrets_0600,
     merge_bot_usernames_csv,
     normalize_github_repo,
+    parse_add_column_statement,
     read_project_settings,
     redact_sensitive_log_text,
     sanitize_channel_ids_input,
@@ -56,12 +59,34 @@ from studio_modules.helpers_core import (
 )
 
 from studio_modules.helpers_diagnostics import (
+    REQUIRED_GITHUB_APK_SECRETS,
     classify_cli_http_warning,
+    detect_local_auth_hints,
     device_status_bucket,
+    is_d1_daily_write_quota_output,
+    is_worker_not_deployed_yet_error,
+    parse_gh_auth_status_output,
+    parse_gh_secret_names_output,
+    parse_wrangler_whoami_output,
+    pick_best_teleport_github_repo,
     translate_teleport_cli_error,
 )
 
 class SetupActionsMixin:
+    def _on_pack_seasons_manual_changed(self, _row: Adw.SwitchRow, _pspec: object) -> None:
+        if not getattr(self, "_programmatic_pack_seasons_update", False):
+            self._pack_seasons_user_modified = True
+
+    def _set_pack_seasons_programmatic(self, active: bool) -> None:
+        if not hasattr(self, "pack_seasons_switch"):
+            return
+        self._programmatic_pack_seasons_update = True
+        try:
+            if bool(self.pack_seasons_switch.get_active()) != bool(active):
+                self.pack_seasons_switch.set_active(bool(active))
+        finally:
+            self._programmatic_pack_seasons_update = False
+
     def _refresh_autofill_status(self) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_path = Path(self.vault_dir_row.get_text().strip())
@@ -139,15 +164,28 @@ class SetupActionsMixin:
         self.overview_db_row.set_subtitle(GLib.markup_escape_text(overview_db_msg))
         self.import_target_row.set_subtitle(GLib.markup_escape_text(db_msg))
 
-        state_file = Path(self.cfg["state_file"])
-        has_delta = False
-        if state_file.is_file():
-            try:
-                cnt = len((json.loads(state_file.read_text(encoding="utf-8")).get("entries") or {}))
-                has_delta = cnt > 0
-                d_msg = f"✅ {cnt} Einträge bereits bekannt — bei Updates werden nur Änderungen hochgeladen"
-            except Exception:
-                d_msg = "Noch keine Einträge gespeichert"
+        st_info = inspect_local_delta_state(str(self.cfg.get("state_file", "")))
+        cnt = int(st_info.get("entry_count") or 0)
+        has_delta = cnt > 0
+        if st_info.get("pack_seasons") is not None and not getattr(self, "_pack_seasons_user_modified", False):
+            self._set_pack_seasons_programmatic(bool(st_info["pack_seasons"]))
+        if has_delta:
+            allow_note = (
+                ""
+                if st_info.get("zk_allowlist_synced")
+                else " · einmalige Allowlist-Absicherung beim nächsten Lauf"
+            )
+            pack_note = (
+                " · Staffeln gebündelt"
+                if st_info.get("pack_seasons") is True
+                else (" · Einzel-Folgen-Modus" if st_info.get("pack_seasons") is False else "")
+            )
+            d_msg = (
+                f"✅ {cnt:,} Einträge bereits bekannt — bei Updates werden nur Änderungen hochgeladen"
+                f"{pack_note}{allow_note}"
+            ).replace(",", ".")
+        elif st_info.get("exists"):
+            d_msg = "Noch keine Einträge gespeichert"
         else:
             d_msg = "Noch kein Upload durchgeführt (erster Lauf lädt alles hoch)"
         self.overview_delta_row.set_subtitle(GLib.markup_escape_text(d_msg))
@@ -172,9 +210,10 @@ class SetupActionsMixin:
         # Update sidebar live progress subtitles
         self._sidebar_rows["keys"].set_subtitle(GLib.markup_escape_text("✅ Bereit" if (has_priv and has_app and has_vault_bkp) else "⚠️ Offen"))
         self._update_cloudflare_sidebar_badge(proj)
-        self._sidebar_rows["github"].set_subtitle(GLib.markup_escape_text("✅ Verknüpft" if self.github_repo_row.get_text().strip() else "Optional"))
+        self._update_github_sidebar_badge()
         self._sidebar_rows["import"].set_subtitle(GLib.markup_escape_text("✅ Synchron" if has_delta else "⚪ Bereit"))
         self._refresh_github_secrets_status_ui()
+        self._refresh_overview_accounts_row()
         self._refresh_start_page_mode()
         self._validate_all_setup_entries()
         self._refresh_offline_vault_summary_only()
@@ -207,9 +246,15 @@ class SetupActionsMixin:
                     self.fresh_setup_btn.set_label("Schlüssel erstellen →")
                 else:
                     self._fresh_setup_target_step = "cloudflare"
+                    cf_info = getattr(self, "_last_cf_auth_info", None)
+                    cf_logged = isinstance(cf_info, dict) and bool(cf_info.get("logged_in"))
                     self.fresh_setup_row.set_title(GLib.markup_escape_text("Server & Bot verbinden"))
                     self.fresh_setup_row.set_subtitle(
-                        GLib.markup_escape_text("Schlüssel sind bereit — weiter mit „Einrichtung: Server & Bot“")
+                        GLib.markup_escape_text(
+                            "Schlüssel & Cloudflare-Login sind bereit — 1 Klick richtet Server & Bot komplett ein"
+                            if cf_logged
+                            else "Schlüssel sind bereit — weiter mit „Einrichtung: Server & Bot“"
+                        )
                     )
                     self.fresh_setup_btn.set_label("Server & Bot öffnen →")
 
@@ -855,6 +900,9 @@ class SetupActionsMixin:
             else {}
         )
         d1_res = self._last_d1_stats if isinstance(getattr(self, "_last_d1_stats", None), dict) else {}
+        cf_auth = getattr(self, "_last_cf_auth_info", None)
+        cf_logged_in = isinstance(cf_auth, dict) and bool(cf_auth.get("logged_in"))
+        cf_status = str(cf_auth.get("status") or "") if isinstance(cf_auth, dict) else ""
         live_verified = bool(
             getattr(self, "_cf_live_verified", False)
             or (h_res.get("status") == "ok" and h_res.get("ok", True))
@@ -862,11 +910,284 @@ class SetupActionsMixin:
         )
         if live_verified:
             badge_txt = "✅ Verbunden"
+        elif cf_logged_in:
+            badge_txt = "✅ Angemeldet · Bereit"
+        elif cf_status == "expired":
+            badge_txt = "⚠️ Login abgelaufen"
         elif eff_proj.get("db_name") or eff_proj.get("found"):
             badge_txt = "Lokales Projekt erkannt"
         else:
             badge_txt = "⚪ Einrichten"
         row.set_subtitle(GLib.markup_escape_text(badge_txt))
+
+    def _update_github_sidebar_badge(self) -> None:
+        row = self._sidebar_rows.get("github") if hasattr(self, "_sidebar_rows") else None
+        if row is None:
+            return
+        gh_repo = self.github_repo_row.get_text().strip() if hasattr(self, "github_repo_row") else ""
+        gh_info = getattr(self, "_last_gh_auth_info", None)
+        gh_st = str(gh_info.get("status") or "") if isinstance(gh_info, dict) else ""
+        gh_acct = str(gh_info.get("account") or "") if isinstance(gh_info, dict) else ""
+        remote_sec = getattr(self, "_last_gh_remote_secrets", None)
+        all_remote_ready = isinstance(remote_sec, list) and all(s in remote_sec for s in REQUIRED_GITHUB_APK_SECRETS)
+        if gh_st == "logged_in" and is_valid_github_repo(gh_repo) and all_remote_ready:
+            badge_txt = "✅ Bereit zum Bauen"
+        elif gh_st == "logged_in" and is_valid_github_repo(gh_repo):
+            badge_txt = f"✅ @{gh_acct}" if gh_acct else "✅ Verknüpft"
+        elif gh_st == "missing_scopes":
+            badge_txt = "⚠️ Rechte fehlen"
+        elif gh_st == "logged_in":
+            badge_txt = f"🔑 @{gh_acct}" if gh_acct else "🔑 Angemeldet"
+        elif gh_st == "expired":
+            badge_txt = "⚠️ Login abgelaufen"
+        elif is_valid_github_repo(gh_repo):
+            badge_txt = "⚪ Login offen" if gh_st == "logged_out" else "✅ Verknüpft"
+        else:
+            badge_txt = "Optional"
+        row.set_subtitle(GLib.markup_escape_text(badge_txt))
+
+    def _refresh_overview_accounts_row(self) -> None:
+        if not hasattr(self, "overview_accounts_row"):
+            return
+        cf_info = getattr(self, "_last_cf_auth_info", None)
+        gh_info = getattr(self, "_last_gh_auth_info", None)
+
+        if isinstance(cf_info, dict):
+            cf_st = str(cf_info.get("status") or "")
+            if cf_st == "logged_in":
+                cf_who = str(cf_info.get("email") or "").strip()
+                if not cf_who:
+                    accs = cf_info.get("accounts") or []
+                    cf_who = str(accs[0].get("name") or "") if (accs and isinstance(accs[0], dict)) else ""
+                cf_txt = f"Cloudflare: ✅ {cf_who}" if cf_who else "Cloudflare: ✅ Angemeldet"
+            elif cf_st == "expired":
+                cf_txt = "Cloudflare: ⚠️ Abgelaufen"
+            elif cf_st == "missing_cli":
+                cf_txt = "Cloudflare: ❌ Wrangler fehlt"
+            elif cf_st == "logged_out":
+                cf_txt = "Cloudflare: ⚪ Nicht angemeldet"
+            elif cf_st == "hint_logged_in":
+                cf_txt = "Cloudflare: Prüft Sitzung…"
+            else:
+                cf_txt = "Cloudflare: Prüft…"
+        else:
+            cf_txt = "Cloudflare: Prüft…"
+
+        if isinstance(gh_info, dict):
+            gh_st = str(gh_info.get("status") or "")
+            gh_acc = str(gh_info.get("account") or "").strip()
+            if gh_st == "logged_in":
+                gh_txt = f"GitHub: ✅ @{gh_acc}" if gh_acc else "GitHub: ✅ Angemeldet"
+            elif gh_st == "missing_scopes":
+                gh_txt = f"GitHub: ⚠️ @{gh_acc} (Rechte fehlen)" if gh_acc else "GitHub: ⚠️ Rechte fehlen"
+            elif gh_st == "expired":
+                gh_txt = "GitHub: ⚠️ Abgelaufen"
+            elif gh_st == "missing_cli":
+                gh_txt = "GitHub: ⚪ gh nicht installiert"
+            elif gh_st == "logged_out":
+                gh_txt = "GitHub: ⚪ Nicht angemeldet"
+            elif gh_st == "hint_logged_in":
+                gh_txt = f"GitHub: Prüft (@{gh_acc})…" if gh_acc else "GitHub: Prüft Sitzung…"
+            else:
+                gh_txt = "GitHub: Prüft…"
+        else:
+            gh_txt = "GitHub: Prüft…"
+
+        self.overview_accounts_row.set_subtitle(GLib.markup_escape_text(f"{cf_txt} · {gh_txt}"))
+
+        def _style_chip(btn: Optional[Gtk.Button], label: str, cls: str, tip: str) -> None:
+            if btn is None:
+                return
+            btn.set_label(label)
+            for c in ("tp-cloud-chip-ok", "tp-cloud-chip-warn", "tp-cloud-chip-muted"):
+                btn.remove_css_class(c)
+            btn.add_css_class(cls)
+            btn.set_tooltip_text(tip)
+
+        if hasattr(self, "sidebar_cf_chip"):
+            cf_st_c = str(cf_info.get("status") or "") if isinstance(cf_info, dict) else ""
+            if cf_st_c == "logged_in":
+                cf_multi = bool(cf_info.get("multi_account")) if isinstance(cf_info, dict) else False
+                _style_chip(
+                    self.sidebar_cf_chip,
+                    "CF !" if cf_multi else "CF ✓",
+                    "tp-cloud-chip-warn" if cf_multi else "tp-cloud-chip-ok",
+                    f"{cf_txt} — klicken zum Öffnen",
+                )
+            elif cf_st_c in ("expired", "missing_cli"):
+                _style_chip(self.sidebar_cf_chip, "CF !", "tp-cloud-chip-warn", f"{cf_txt} — klicken zum Beheben")
+            elif cf_st_c == "logged_out":
+                _style_chip(self.sidebar_cf_chip, "CF ○", "tp-cloud-chip-muted", f"{cf_txt} — klicken zum Anmelden")
+            else:
+                _style_chip(self.sidebar_cf_chip, "CF …", "tp-cloud-chip-muted", f"{cf_txt}")
+
+        if hasattr(self, "sidebar_gh_chip"):
+            gh_st_c = str(gh_info.get("status") or "") if isinstance(gh_info, dict) else ""
+            if gh_st_c == "logged_in":
+                _style_chip(self.sidebar_gh_chip, "GH ✓", "tp-cloud-chip-ok", f"{gh_txt} — klicken zum Öffnen")
+            elif gh_st_c in ("missing_scopes", "expired"):
+                _style_chip(self.sidebar_gh_chip, "GH !", "tp-cloud-chip-warn", f"{gh_txt} — klicken zum Prüfen")
+            elif gh_st_c in ("logged_out", "missing_cli"):
+                _style_chip(self.sidebar_gh_chip, "GH ○", "tp-cloud-chip-muted", f"{gh_txt} — klicken zum Öffnen")
+            else:
+                _style_chip(self.sidebar_gh_chip, "GH …", "tp-cloud-chip-muted", f"{gh_txt}")
+
+    def _apply_local_auth_hints_sync(self) -> None:
+        """Applies instant (<1ms, non-secret) local session hints at startup before background CLI verification finishes."""
+        try:
+            hints = detect_local_auth_hints()
+        except Exception:
+            return
+        cf_h = hints.get("cloudflare") if isinstance(hints.get("cloudflare"), dict) else {}
+        gh_h = hints.get("github") if isinstance(hints.get("github"), dict) else {}
+        if getattr(self, "_last_cf_auth_info", None) is None:
+            h_state = str(cf_h.get("hint") or "none")
+            if h_state == "likely_logged_in":
+                self._last_cf_auth_info = {"status": "hint_logged_in", "logged_in": False, "auth_mode": str(cf_h.get("auth_mode") or "")}
+                if hasattr(self, "cf_auth_row"):
+                    self.cf_auth_row.set_subtitle(GLib.markup_escape_text("Lokale Cloudflare-Sitzung erkannt — prüfe live…"))
+                    self._update_status_pill(self.cf_auth_pill, "Prüft…", "tp-pill-neutral")
+            elif h_state == "likely_expired":
+                self._last_cf_auth_info = {"status": "expired", "logged_in": False}
+                self._apply_cloudflare_auth_ui(self._last_cf_auth_info)
+        if getattr(self, "_last_gh_auth_info", None) is None:
+            h_gh = str(gh_h.get("hint") or "none")
+            if h_gh == "likely_logged_in":
+                acc_hint = str(gh_h.get("account") or "")
+                self._last_gh_auth_info = {"status": "hint_logged_in", "logged_in": False, "account": acc_hint}
+                if hasattr(self, "gh_status_row"):
+                    who = f" (@{acc_hint})" if acc_hint else ""
+                    self.gh_status_row.set_subtitle(GLib.markup_escape_text(f"Lokale GitHub-Sitzung erkannt{who} — prüfe live…"))
+                    self._update_status_pill(self.gh_status_pill, "Prüft…", "tp-pill-neutral")
+        self._refresh_overview_accounts_row()
+
+    def _schedule_startup_cloud_auth_checks(self) -> bool:
+        self._refresh_all_cloud_auth_statuses(force=False)
+        return False
+
+    def _refresh_all_cloud_auth_statuses(self, force: bool = False) -> None:
+        self._refresh_cloudflare_auth_status(force=force)
+        self._refresh_github_step_status(force=force)
+        if force:
+            self.show_toast("Prüfe Cloudflare- & GitHub-Anmeldung…", timeout=2)
+
+    def _apply_cloudflare_auth_ui(self, info: dict) -> bool:
+        """Updates Step 2 Row A, 1-click button framing, sidebar badge, and overview row from parsed wrangler whoami."""
+        self._last_cf_auth_info = dict(info) if isinstance(info, dict) else {}
+        st = str(self._last_cf_auth_info.get("status") or "")
+        logged_in = bool(self._last_cf_auth_info.get("logged_in"))
+        email = str(self._last_cf_auth_info.get("email") or "").strip()
+        auth_mode = str(self._last_cf_auth_info.get("auth_mode") or "").strip()
+        accounts = self._last_cf_auth_info.get("accounts") or []
+        multi_acc = bool(self._last_cf_auth_info.get("multi_account"))
+
+        if hasattr(self, "cf_auth_row") and hasattr(self, "cf_auth_pill") and hasattr(self, "cf_auth_login_btn"):
+            if logged_in:
+                acc_names = [str(a.get("name") or "").strip() for a in accounts if isinstance(a, dict) and a.get("name")]
+                who_parts: List[str] = []
+                if email:
+                    who_parts.append(f"als {email}")
+                elif auth_mode == "api_token":
+                    who_parts.append("per API-Token")
+                if len(acc_names) == 1:
+                    who_parts.append(f"Konto: {acc_names[0]}")
+                elif len(acc_names) > 1:
+                    who_parts.append(f"⚠️ {len(acc_names)} Konten erkannt ({', '.join(acc_names[:2])})")
+                sub = "✅ Angemeldet" + (f" ({' · '.join(who_parts)})" if who_parts else "")
+                self.cf_auth_row.set_subtitle(GLib.markup_escape_text(sub))
+                self._update_status_pill(
+                    self.cf_auth_pill,
+                    "⚠️ Mehrere Konten" if multi_acc else "Angemeldet",
+                    "tp-pill-waiting" if multi_acc else "tp-pill-active",
+                )
+                self.cf_auth_login_btn.set_label("Konto wechseln")
+                self.cf_auth_login_btn.remove_css_class("suggested-action")
+                self.cf_auth_login_btn.add_css_class("flat")
+            elif st == "expired":
+                self.cf_auth_row.set_subtitle(
+                    GLib.markup_escape_text("⚠️ Anmeldung abgelaufen — klicke „Neu anmelden“ (öffnet Browser)")
+                )
+                self._update_status_pill(self.cf_auth_pill, "Abgelaufen", "tp-pill-waiting")
+                self.cf_auth_login_btn.set_label("Neu anmelden")
+                self.cf_auth_login_btn.remove_css_class("flat")
+                self.cf_auth_login_btn.add_css_class("suggested-action")
+            elif st == "missing_cli":
+                self.cf_auth_row.set_subtitle(
+                    GLib.markup_escape_text("❌ Node.js / Wrangler CLI nicht gefunden — bitte Node.js & npm install prüfen")
+                )
+                self._update_status_pill(self.cf_auth_pill, "Fehlt", "tp-pill-revoked")
+                self.cf_auth_login_btn.set_label("Anmelden")
+                self.cf_auth_login_btn.remove_css_class("suggested-action")
+                self.cf_auth_login_btn.remove_css_class("flat")
+            else:
+                self.cf_auth_row.set_subtitle(
+                    GLib.markup_escape_text(
+                        "⚪ Noch nicht angemeldet — klicke „Anmelden“ oder direkt auf „Alles automatisch einrichten“"
+                    )
+                )
+                self._update_status_pill(self.cf_auth_pill, "Nicht angemeldet", "tp-pill-neutral")
+                self.cf_auth_login_btn.set_label("Anmelden")
+                self.cf_auth_login_btn.remove_css_class("flat")
+                self.cf_auth_login_btn.add_css_class("suggested-action")
+
+        if hasattr(self, "cf_auto_setup_row") and hasattr(self, "btn_cf_setup_all"):
+            if logged_in:
+                self.cf_auto_setup_row.set_title(GLib.markup_escape_text("Empfohlen: Alles automatisch einrichten (B–F)"))
+                self.cf_auto_setup_row.set_subtitle(
+                    GLib.markup_escape_text(
+                        "Cloudflare-Anmeldung ist aktiv — prüft Datenbank & Speicher, sendet Zugangsdaten, startet Server & Bot"
+                    )
+                )
+                self.btn_cf_setup_all.set_label("Alles automatisch einrichten (B–F)")
+            else:
+                self.cf_auto_setup_row.set_title(GLib.markup_escape_text("Empfohlen: Alles automatisch einrichten (A–F)"))
+                self.cf_auto_setup_row.set_subtitle(
+                    GLib.markup_escape_text(
+                        "Meldet dich zuerst automatisch im Browser bei Cloudflare an und richtet dann alles (B–F) am Stück ein"
+                    )
+                )
+                self.btn_cf_setup_all.set_label("Alles automatisch einrichten (A–F)")
+
+        self._update_cloudflare_sidebar_badge()
+        self._refresh_overview_accounts_row()
+        self._refresh_start_page_mode()
+        return False
+
+    def _refresh_cloudflare_auth_status(self, force: bool = False) -> None:
+        """Checks Cloudflare Wrangler login status quietly in a background thread."""
+        if getattr(self, "_cf_auth_in_flight", False):
+            return
+        if not force and getattr(self, "_cf_auth_checked_once", False):
+            return
+        repo_dir = self.repo_dir_row.get_text().strip() if hasattr(self, "repo_dir_row") else ""
+        if not repo_dir or not os.path.isdir(repo_dir):
+            repo_dir = str(Path.home())
+        self._cf_auth_in_flight = True
+        if force and hasattr(self, "cf_auth_pill"):
+            self._update_status_pill(self.cf_auth_pill, "Prüft…", "tp-pill-neutral")
+
+        def _bg() -> None:
+            try:
+                local_wrangler = Path(repo_dir) / "node_modules" / ".bin" / "wrangler"
+                if local_wrangler.is_file():
+                    cmd = [str(local_wrangler), "whoami"]
+                elif force:
+                    cmd = ["npx", "-y", "wrangler", "whoami"]
+                else:
+                    cmd = ["npx", "--no-install", "wrangler", "whoami"]
+                rc, out = self._exec_quiet_host(cmd, repo_dir, timeout=18)
+                info = parse_wrangler_whoami_output(rc, out)
+
+                def _done() -> bool:
+                    self._cf_auth_checked_once = True
+                    self._apply_cloudflare_auth_ui(info)
+                    return False
+
+                GLib.idle_add(_done)
+            finally:
+                self._cf_auth_in_flight = False
+
+        threading.Thread(target=_bg, daemon=True).start()
 
     def _schedule_debounced_config_save(
         self,
@@ -1066,7 +1387,13 @@ class SetupActionsMixin:
                     self.show_toast(f"GitHub-Projekt automatisch auf {norm} normalisiert!")
                 raw = norm
         clean = raw.strip()
+        prev_gh = str(self.cfg.get("github_repo") or "").strip()
         self.cfg["github_repo"] = clean
+        if clean != prev_gh:
+            self._last_gh_remote_secrets = None
+            if hasattr(self, "gh_push_secrets_pill"):
+                self.gh_push_secrets_pill.set_visible(False)
+            self._gh_status_checked_once = False
         if not clean:
             self._set_entry_validation_state(row, "neutral")
         elif is_valid_github_repo(clean):
@@ -1077,7 +1404,22 @@ class SetupActionsMixin:
             )
         if hasattr(self, "gh_actions_btn"):
             self.gh_actions_btn.set_visible(is_valid_github_repo(clean))
+        self._update_github_sidebar_badge()
         self._schedule_debounced_config_save("github_repo", delay_ms=300)
+        if clean != prev_gh and is_valid_github_repo(clean):
+            gh_info = getattr(self, "_last_gh_auth_info", None)
+            if isinstance(gh_info, dict) and gh_info.get("status") == "logged_in":
+                old_tid = getattr(self, "_gh_repo_recheck_tid", None)
+                if old_tid is not None:
+                    try:
+                        GLib.source_remove(old_tid)
+                    except Exception:
+                        pass
+                def _recheck_gh_secrets() -> bool:
+                    self._gh_repo_recheck_tid = None
+                    self._refresh_github_step_status(force=True)
+                    return False
+                self._gh_repo_recheck_tid = GLib.timeout_add(650, _recheck_gh_secrets)
 
     def _on_copy_pubkey(self, _btn: Gtk.Button) -> None:
         pub = self.pubkey_row.get_subtitle() or ""
@@ -1213,7 +1555,8 @@ class SetupActionsMixin:
             "Bei Cloudflare anmelden",
             lambda: (
                 lambda rc_out: (rc_out[0] == 0, "Erfolgreich bei Cloudflare angemeldet!" if rc_out[0] == 0 else "Anmeldung abgebrochen.")
-            )(self._exec_sync_host(["npx", "-y", "wrangler", "login"], repo_dir)),
+            )(self._exec_sync_host(["npx", "-y", "wrangler", "login"], repo_dir, timeout_sec=180.0)),
+            on_complete=lambda _ok, _msg: self._refresh_cloudflare_auth_status(force=True),
         )
 
     def _sync_db_uuid_from_account(self, repo_dir: str, db_name: str) -> Optional[str]:
@@ -1394,24 +1737,57 @@ class SetupActionsMixin:
             vars_map["APK_DOWNLOAD_URL"] = f"https://github.com/{gh_repo}/releases/latest/download/TelePort-Universal.apk"
         return {k: v for k, v in vars_map.items() if v != ""}
 
-    def _detect_github_repo_via_gh_quiet(self, repo_dir: str) -> str:
-        """Fallback: resolves owner/repo via `gh repo view --json nameWithOwner`."""
-        if not repo_dir or not os.path.isdir(repo_dir):
-            return ""
-        rc, out = self._exec_quiet_host(
-            [gh_binary(), "repo", "view", "--json", "nameWithOwner"],
-            repo_dir,
+    def _detect_github_repo_via_gh_quiet(self, repo_dir: str, current_user: str = "") -> str:
+        """Resolves owner/repo via `gh repo view` (git repo) or falls back to `gh repo list` (ZIP downloads without .git)."""
+        if repo_dir and os.path.isdir(repo_dir):
+            rc, out = self._exec_quiet_host(
+                [gh_binary(), "repo", "view", "--json", "nameWithOwner"],
+                repo_dir,
+                timeout=10,
+            )
+            if rc == 0 and "{" in out:
+                try:
+                    obj = extract_json_object_from_output(out)
+                    cand = normalize_github_repo(str(obj.get("nameWithOwner") or ""))
+                    if is_valid_github_repo(cand):
+                        return cand
+                except Exception:
+                    pass
+        # Smart fallback when local directory has no .git (e.g. downloaded ZIP): find user's TelePort repo/fork
+        cwd_eff = repo_dir if (repo_dir and os.path.isdir(repo_dir)) else str(Path.home())
+        rc_l, out_l = self._exec_quiet_host(
+            [gh_binary(), "repo", "list", "--limit", "30", "--json", "nameWithOwner,isFork,pushedAt"],
+            cwd_eff,
             timeout=10,
         )
-        if rc == 0 and "{" in out:
+        if rc_l == 0 and "[" in out_l:
             try:
-                obj = extract_json_object_from_output(out)
-                cand = normalize_github_repo(str(obj.get("nameWithOwner") or ""))
-                if is_valid_github_repo(cand):
-                    return cand
+                repos_arr = extract_json_array_from_output(out_l)
+                return pick_best_teleport_github_repo(repos_arr, current_user=current_user)
             except Exception:
                 pass
         return ""
+
+    def _fetch_github_remote_secrets_quiet(self, repo_dir: str, gh_repo: str) -> Optional[List[str]]:
+        """Lists secret names (never values) on GitHub to detect if all 4 APK signing secrets are already uploaded."""
+        if not is_valid_github_repo(gh_repo):
+            return None
+        cwd_eff = repo_dir if (repo_dir and os.path.isdir(repo_dir)) else str(Path.home())
+        rc, out = self._exec_quiet_host(
+            [gh_binary(), "secret", "list", "--repo", gh_repo, "--json", "name"],
+            cwd_eff,
+            timeout=10,
+        )
+        parsed = parse_gh_secret_names_output(rc, out)
+        if parsed is not None:
+            return parsed
+        # Fallback for older gh versions without `--json` support on `secret list`
+        rc2, out2 = self._exec_quiet_host(
+            [gh_binary(), "secret", "list", "--repo", gh_repo],
+            cwd_eff,
+            timeout=10,
+        )
+        return parse_gh_secret_names_output(rc2, out2)
 
     def _on_autofill_all_vars(self, _btn: Gtk.Button) -> None:
         # Capture ALL GTK widget values on the GTK main thread before starting worker thread
@@ -1722,13 +2098,60 @@ class SetupActionsMixin:
             return []
         found = scan_channel_ids_from_catalog(cat_path)
         channel_ids = [cid for cid, _cnt in found]
-        sql_text, valid_ids = build_storage_channels_insert_ignore_sql(channel_ids, role="storage", zone="eu-central")
-        if not valid_ids or not sql_text:
+        _full_sql, valid_ids = build_storage_channels_insert_ignore_sql(channel_ids, role="storage", zone="eu-central")
+        if not valid_ids:
             return []
+
+        def _sync_ui_channels() -> None:
+            def _upd_ui() -> bool:
+                self._sync_detected_channels_to_ui(valid_ids, persist_vault=True)
+                self._refresh_storage_channels_banner()
+                return False
+            GLib.idle_add(_upd_ui)
+
+        # Read-only pre-check (0 D1 writes): avoid unnecessary writes when all channels are already registered.
+        existing_ids: set = set()
+        rc_ex, out_ex = self._exec_quiet_host(
+            [
+                "npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--json",
+                "--command", "SELECT channel_id FROM storage_channels;",
+            ],
+            repo_dir,
+            timeout=20,
+        )
+        if rc_ex != 0 and "no such table" in out_ex.lower():
+            self.append_log(
+                f"Auto-Sync: Datenbank-Tabellen werden beim ersten Server-Aufruf angelegt — "
+                f"{len(valid_ids)} erkannte(r) Speicherkanal/-kanäle im Tresor vorgemerkt."
+            )
+            _sync_ui_channels()
+            return valid_ids
+        if rc_ex == 0 and "[" in out_ex:
+            try:
+                arr_ex = extract_json_array_from_output(out_ex)
+                for row in (arr_ex[0].get("results") or []):
+                    if isinstance(row, dict) and row.get("channel_id"):
+                        existing_ids.add(str(row["channel_id"]).strip())
+            except Exception:
+                existing_ids = set()
+
+        missing_ids = [cid for cid in valid_ids if cid not in existing_ids]
+        if not missing_ids:
+            self.append_log(
+                f"Auto-Sync: Alle {len(valid_ids)} Speicherkanal/-kanäle aus {Path(cat_path).name} bereits in D1 vorhanden (0 Schreibzugriffe)."
+            )
+            _sync_ui_channels()
+            return valid_ids
+
+        sql_text, write_ids = build_storage_channels_insert_ignore_sql(missing_ids, role="storage", zone="eu-central")
+        if not write_ids or not sql_text:
+            _sync_ui_channels()
+            return valid_ids
+
         tmp_sql: Optional[Path] = None
         try:
-            if len(valid_ids) <= 25:
-                rc, _ = self._exec_quiet_host(
+            if len(write_ids) <= 25:
+                rc, out_ch = self._exec_quiet_host(
                     ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", sql_text],
                     repo_dir,
                     timeout=25,
@@ -1742,21 +2165,23 @@ class SetupActionsMixin:
                     pass
                 with os.fdopen(fd_sql, "w", encoding="utf-8") as fh:
                     fh.write(sql_text + "\n")
-                rc, _ = self._exec_quiet_host(
+                rc, out_ch = self._exec_quiet_host(
                     ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", f"--file={tmp_sql}"],
                     repo_dir,
                     timeout=30,
                 )
             if rc == 0:
                 self.append_log(
-                    f"Auto-Sync: {len(valid_ids)} Speicherkanal/-kanäle aus {Path(cat_path).name} in D1 (storage_channels) abgesichert."
+                    f"Auto-Sync: {len(write_ids)} neue(r) Speicherkanal/-kanäle aus {Path(cat_path).name} in D1 (storage_channels) abgesichert."
                 )
-                def _upd_ui() -> bool:
-                    self._sync_detected_channels_to_ui(valid_ids, persist_vault=True)
-                    self._refresh_storage_channels_banner()
-                    return False
-                GLib.idle_add(_upd_ui)
+                _sync_ui_channels()
                 return valid_ids
+            if is_d1_daily_write_quota_output(out_ch):
+                self.append_log(
+                    f"Hinweis: Auto-Sync von {len(write_ids)} neuen Speicherkanal/-kanälen in D1 wegen Cloudflare-Tageslimit übersprungen "
+                    "(wird beim nächsten Lauf nach 01:05 Uhr MEZ / 02:05 Uhr MESZ automatisch nachgeholt)."
+                )
+                _sync_ui_channels()
         except Exception:
             pass
         finally:
@@ -2275,6 +2700,10 @@ class SetupActionsMixin:
                 )
                 return True, ""
 
+            if is_d1_daily_write_quota_output(out_m):
+                return False, translate_teleport_cli_error(
+                    out_m, "Datenbank-Migration wegen Cloudflare-Tageslimit pausiert."
+                )
             low_m = out_m.lower()
             is_recoverable_partial = (
                 "duplicate column name" in low_m
@@ -2282,7 +2711,9 @@ class SetupActionsMixin:
                 or "active_delivery_chunks_v2 already exists" in low_m
             )
             if not is_recoverable_partial:
-                return False, "Datenbank-Tabellen konnten nicht vorbereitet werden."
+                return False, translate_teleport_cli_error(
+                    out_m, "Datenbank-Tabellen konnten nicht vorbereitet werden."
+                )
 
             # Re-query live state before entering fallback; never assume flags on error/timeout.
             state = self._query_d1_schema_v2_state(repo_dir, db_name)
@@ -2351,20 +2782,63 @@ class SetupActionsMixin:
             pending_batch.append(stmt)
         _flush_pending()
 
+        # Single read-only sqlite_master pre-check so already-present ADD COLUMN statements are skipped
+        # in 1 second instead of firing 10-15 noisy remote "duplicate column name" calls (~3-4 minutes!).
+        existing_cols_by_table: Dict[str, set] = {}
+        add_col_tables = sorted(
+            {
+                parsed[0]
+                for kind, payload in plan
+                if kind == "add_col"
+                for parsed in [parse_add_column_statement(str(payload))]
+                if parsed is not None and re.fullmatch(r"[a-z_][a-z0-9_]*", parsed[0])
+            }
+        )
+        if add_col_tables:
+            in_list = ",".join(f"'{t}'" for t in add_col_tables)
+            rc_cols, out_cols = self._exec_quiet_host(
+                [
+                    "npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--json",
+                    "--command", f"SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN ({in_list});",
+                ],
+                repo_dir,
+                timeout=25,
+            )
+            if rc_cols == 0 and "[" in out_cols:
+                try:
+                    arr_cols = extract_json_array_from_output(out_cols)
+                    for row in (arr_cols[0].get("results") or []):
+                        if isinstance(row, dict) and row.get("name"):
+                            existing_cols_by_table[str(row["name"]).lower()] = extract_table_columns_from_create_sql(
+                                str(row.get("sql") or "")
+                            )
+                except Exception:
+                    existing_cols_by_table = {}
+
+        skipped_existing_cols = 0
         for kind, payload in plan:
             if kind == "add_col":
                 stmt_s = str(payload)
+                parsed_col = parse_add_column_statement(stmt_s)
+                if parsed_col is not None:
+                    tbl_lc, col_lc = parsed_col
+                    if col_lc in existing_cols_by_table.get(tbl_lc, set()):
+                        skipped_existing_cols += 1
+                        continue
                 rc_s, out_s = self._exec_sync_host(
                     ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", stmt_s],
                     repo_dir,
                 )
                 if rc_s != 0:
                     if "duplicate column name" in out_s.lower():
+                        skipped_existing_cols += 1
                         continue
-                    return False, "Datenbank-Migration fehlgeschlagen — siehe Details."
+                    return False, translate_teleport_cli_error(
+                        out_s, "Datenbank-Migration fehlgeschlagen — siehe Details."
+                    )
             elif kind == "batch":
                 batch_stmts = list(payload) if isinstance(payload, list) else []
-                rc_b, _ = self._exec_d1_sql_file_0600(
+                rc_b, out_b = self._exec_d1_sql_file_0600(
                     repo_dir,
                     db_name,
                     ["PRAGMA foreign_keys = ON;", "PRAGMA defer_foreign_keys = ON;"]
@@ -2373,7 +2847,9 @@ class SetupActionsMixin:
                     prefix="teleport-mig-batch-",
                 )
                 if rc_b != 0:
-                    return False, "Datenbank-Migration fehlgeschlagen — siehe Details."
+                    return False, translate_teleport_cli_error(
+                        out_b, "Datenbank-Migration fehlgeschlagen — siehe Details."
+                    )
             elif kind == "rebuild_storage":
                 ok_r, err_r = self._recover_or_rebuild_v2_table(
                     repo_dir=repo_dir,
@@ -2403,6 +2879,10 @@ class SetupActionsMixin:
                 if not ok_r:
                     return False, err_r
 
+        if skipped_existing_cols > 0:
+            self.append_log(
+                f"Hinweis: {skipped_existing_cols} bereits vorhandene v2-Spalte(n) vorab erkannt & übersprungen."
+            )
         post_state = self._query_d1_schema_v2_state(repo_dir, db_name)
         if not post_state or not post_state["is_complete_v2"]:
             return False, "Datenbank-Migration unvollständig (schema_version < 2 oder v2-Tabellen fehlen)."
@@ -2468,7 +2948,9 @@ class SetupActionsMixin:
                 if rc_l2 == 0:
                     kv_id = extract_kv_namespace_id_from_output(out_l2, "MOVIE_SAVED")
             if rc_cr != 0 and not kv_id:
-                return False, None, "KV-Namespace MOVIE_SAVED konnte nicht angelegt werden"
+                return False, None, translate_teleport_cli_error(
+                    out_cr, "KV-Namespace MOVIE_SAVED konnte nicht angelegt werden"
+                )
         if kv_id and sync_wrangler_kv_id(repo_dir, "MOVIE_SAVED", kv_id):
             self.append_log(f"KV-Namespace MOVIE_SAVED automatisch verknüpft (ID: {kv_id[:8]}…).")
         return True, kv_id, ""
@@ -2478,6 +2960,18 @@ class SetupActionsMixin:
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
         secrets_file = str(Path(vault_dir) / "cloudflare-worker-secrets.json")
+
+        # 0. Pre-flight check on repository directory & dependencies before touching Cloudflare
+        repo_path = Path(repo_dir) if repo_dir else None
+        if not repo_path or not repo_path.is_dir() or not (repo_path / "package.json").is_file():
+            self.show_toast("Stopp vor Start: Bitte zuerst einen gültigen TelePort-Projektordner auswählen.")
+            return
+        if not any((repo_path / f).is_file() for f in ("wrangler.jsonc", "wrangler.json", "wrangler.toml")):
+            self.show_toast("Stopp vor Start: wrangler.jsonc fehlt im Projektordner.")
+            return
+        if not (repo_path / "node_modules").is_dir():
+            self.show_toast("Stopp vor Start: node_modules fehlt — bitte zuerst im Projektordner „npm install“ ausführen.")
+            return
 
         # 1. Auto-save Step 2 fields to 0600 vault BEFORE checks & push
         self._save_step2_fields_to_vault()
@@ -2503,28 +2997,74 @@ class SetupActionsMixin:
             self.show_toast("Pflichtfeld fehlt: Bitte zuerst deinen gültigen Telegram-Bot-Token eingeben.")
             return
 
-        db_name = self.db_name_row.get_text().strip() or read_project_settings(repo_dir).get("db_name") or "teleport-db"
+        raw_db_name = self.db_name_row.get_text().strip()
+        db_name = raw_db_name or read_project_settings(repo_dir).get("db_name") or "teleport-db"
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", db_name):
+            self.show_toast("Ungültiger Datenbankname: Nur Buchstaben, Ziffern, Bindestrich und Unterstrich erlaubt.")
+            return
+        if not raw_db_name:
+            self.db_name_row.set_text(db_name)
+
         cur_worker = self.cf_worker_url_row.get_text().strip().rstrip("/")
+        if cur_worker:
+            ok_url, url_err = validate_https_url(cur_worker, required=True)
+            if ok_url is not True:
+                self._set_entry_validation_state(self.cf_worker_url_row, "error", url_err)
+                self.show_toast(f"Ungültige Server-URL: {url_err}")
+                return
         standby_csv = self.hydra_standby_row.get_text().strip() if hasattr(self, "hydra_standby_row") else ""
         extra_env = self._build_step2_push_extra_env()
         vars_map = self._collect_wrangler_vars(repo_dir)
 
         def task() -> Tuple[bool, str]:
-            # Check A: Cloudflare Login
+            # Check A: Cloudflare Login (with automatic seamless browser login if not yet authenticated!)
             self._set_status("Prüfe Cloudflare-Login (Schritt A)…", 0.08)
             rc_who, out_who = self._exec_sync_host(["npx", "-y", "wrangler", "whoami"], repo_dir)
-            if rc_who != 0 or "not authenticated" in out_who.lower():
-                return False, "Stopp bei Schritt A (Cloudflare-Login): Bitte zuerst oben auf „Anmelden“ klicken."
+            cf_info = parse_wrangler_whoami_output(rc_who, out_who)
+            if not cf_info.get("logged_in"):
+                if cf_info.get("status") == "missing_cli":
+                    GLib.idle_add(self._apply_cloudflare_auth_ui, cf_info)
+                    return False, "Stopp bei Schritt A: Node.js / Wrangler CLI nicht gefunden."
+                self.append_log(
+                    "Hinweis: Noch nicht bei Cloudflare angemeldet — starte jetzt automatisch die Browser-Anmeldung (bitte im Browser auf „Allow“ klicken)…"
+                )
+                self._set_status("Schritt A: Öffne Browser für Cloudflare-Login (bitte „Allow“ klicken)…", 0.10)
+                rc_log, _out_log = self._exec_sync_host(["npx", "-y", "wrangler", "login"], repo_dir, timeout_sec=180.0)
+                if rc_log != 0:
+                    GLib.idle_add(self._apply_cloudflare_auth_ui, cf_info)
+                    return False, "Stopp bei Schritt A (Cloudflare-Login): Anmeldung wurde abgebrochen oder nicht abgeschlossen."
+                rc_who2, out_who2 = self._exec_sync_host(["npx", "-y", "wrangler", "whoami"], repo_dir)
+                cf_info = parse_wrangler_whoami_output(rc_who2, out_who2)
+                if not cf_info.get("logged_in"):
+                    GLib.idle_add(self._apply_cloudflare_auth_ui, cf_info)
+                    return False, "Stopp bei Schritt A (Cloudflare-Login): Anmeldung konnte nicht bestätigt werden — bitte oben auf „Anmelden“ klicken."
+                self.append_log("✅ Cloudflare-Anmeldung erfolgreich — fahre direkt mit Schritt B–F fort!")
+            else:
+                who_lbl = str(cf_info.get("email") or "").strip() or "aktiv"
+                self.append_log(f"✅ Cloudflare-Anmeldung bereits aktiv ({who_lbl}) — überspringe Browser-Login.")
+            if cf_info.get("multi_account"):
+                acc_list = ", ".join(
+                    str(a.get("name") or a.get("id") or "")
+                    for a in (cf_info.get("accounts") or [])
+                    if isinstance(a, dict)
+                )
+                self.append_log(
+                    f"Hinweis: Mehrere Cloudflare-Konten erkannt ({acc_list}). Falls Wrangler nachfragt, setze account_id in wrangler.jsonc."
+                )
+            GLib.idle_add(self._apply_cloudflare_auth_ui, cf_info)
 
             # Step B1: D1 Database (sync or create)
             self._set_status(f"Schritt B (1/2): Prüfe/erstelle D1-Datenbank „{db_name}“…", 0.18)
             uuid = self._sync_db_uuid_from_account(repo_dir, db_name)
             if not uuid:
                 self.append_log(f"D1-Datenbank „{db_name}“ nicht gefunden — wird jetzt automatisch angelegt…")
-                rc_d1c, _ = self._exec_sync_host(["npx", "-y", "wrangler", "d1", "create", db_name], repo_dir)
+                rc_d1c, out_d1c = self._exec_sync_host(["npx", "-y", "wrangler", "d1", "create", db_name], repo_dir)
                 uuid = self._sync_db_uuid_from_account(repo_dir, db_name)
                 if not uuid and rc_d1c != 0:
-                    return False, f"Stopp bei Schritt B (D1-Datenbank „{db_name}“): Konnte weder gefunden noch angelegt werden."
+                    return False, (
+                        f"Stopp bei Schritt B (D1-Datenbank „{db_name}“): "
+                        + translate_teleport_cli_error(out_d1c, "Konnte weder gefunden noch angelegt werden.")
+                    )
 
             # Step B2: KV Namespace MOVIE_SAVED (check or create directly)
             self._set_status("Schritt B (2/2): Prüfe/erstelle KV-Speicher MOVIE_SAVED…", 0.28)
@@ -2532,18 +3072,60 @@ class SetupActionsMixin:
             if not ok_kv:
                 return False, f"Stopp bei Schritt B (KV-Speicher MOVIE_SAVED): {kv_err}"
 
-            # Step C: Secrets & Public Vars
+            # Step C: Secrets & Public Vars (auto-handles fresh Cloudflare accounts where Worker doesn't exist yet!)
             self._set_status("Schritt C: Übertrage Zugangsdaten & Secrets an Cloudflare…", 0.42)
             self._enrich_push_extra_env_bg(extra_env, repo_dir)
             if sync_wrangler_vars(repo_dir, vars_map):
                 self.append_log("Öffentliche Server-Variablen automatisch in wrangler.jsonc gespeichert.")
-            rc_sec, _ = self._exec_sync_host(
+            did_pre_build = False
+            pre_deployed_url: Optional[str] = None
+            rc_sec, out_sec = self._exec_sync_host(
                 ["npx", "tsx", "scripts/setup-keygen.ts", "push-cloudflare-secrets", "--secrets-file", secrets_file],
                 repo_dir,
                 extra_env,
             )
+            if rc_sec != 0 and is_worker_not_deployed_yet_error(out_sec):
+                self.append_log(
+                    "Hinweis: Neuer Cloudflare-Account erkannt (Worker existiert noch nicht) — "
+                    "starte einmaligen Erst-Deploy und übertrage danach sofort alle Secrets…"
+                )
+                self._set_status("Schritt C (Erst-Deploy): Baue & registriere neuen Worker…", 0.46)
+                rc_pb, out_pb = self._exec_sync_host(["npm", "run", "build"], repo_dir)
+                if rc_pb != 0:
+                    return False, (
+                        "Stopp bei Schritt C (Erst-Build): "
+                        + translate_teleport_cli_error(out_pb, "npm run build fehlgeschlagen — siehe Details.")
+                    )
+                did_pre_build = True
+                rc_pd, out_pd = self._exec_sync_host(["npx", "-y", "wrangler", "deploy"], repo_dir)
+                if rc_pd != 0:
+                    return False, (
+                        "Stopp bei Schritt C (Erst-Deploy): "
+                        + translate_teleport_cli_error(out_pd, "wrangler deploy fehlgeschlagen — siehe Details.")
+                    )
+                pre_deployed_url = extract_workers_dev_url_from_output(out_pd)
+                if pre_deployed_url and not cur_worker:
+                    # Persist newly discovered live URL into wrangler.jsonc BEFORE Step D deploy
+                    # so Step D activates WEBHOOK_URL/WEBAPP_URL/ALLOWED_ORIGINS in one single deploy!
+                    sync_wrangler_vars(
+                        repo_dir,
+                        {
+                            "WEBHOOK_URL": f"{pre_deployed_url}/",
+                            "WEBAPP_URL": pre_deployed_url,
+                            "ALLOWED_ORIGINS": pre_deployed_url,
+                        },
+                    )
+                self._set_status("Schritt C: Übertrage Zugangsdaten & Secrets an Cloudflare…", 0.50)
+                rc_sec, out_sec = self._exec_sync_host(
+                    ["npx", "tsx", "scripts/setup-keygen.ts", "push-cloudflare-secrets", "--secrets-file", secrets_file],
+                    repo_dir,
+                    extra_env,
+                )
             if rc_sec != 0:
-                return False, "Stopp bei Schritt C (Secrets senden): Übertragung an Cloudflare fehlgeschlagen — siehe Details."
+                return False, (
+                    "Stopp bei Schritt C (Secrets senden): "
+                    + translate_teleport_cli_error(out_sec, "Übertragung an Cloudflare fehlgeschlagen — siehe Details.")
+                )
 
             # Step D: D1 Migration, Build & Deploy
             self._set_status("Schritt D (1/3): Prüfe & migriere Datenbank-Tabellen…", 0.54)
@@ -2551,23 +3133,30 @@ class SetupActionsMixin:
             if not ok_m:
                 return False, f"Stopp bei Schritt D (Datenbank-Migration): {err_m}"
 
-            self._set_status("Schritt D (2/3): Baue TelePort-Server (npm run build)…", 0.64)
-            rc_b, _ = self._exec_sync_host(["npm", "run", "build"], repo_dir)
-            if rc_b != 0:
-                return False, "Stopp bei Schritt D (Server-Build): npm run build fehlgeschlagen — siehe Details."
+            if not did_pre_build:
+                self._set_status("Schritt D (2/3): Baue TelePort-Server (npm run build)…", 0.64)
+                rc_b, out_b = self._exec_sync_host(["npm", "run", "build"], repo_dir)
+                if rc_b != 0:
+                    return False, (
+                        "Stopp bei Schritt D (Server-Build): "
+                        + translate_teleport_cli_error(out_b, "npm run build fehlgeschlagen — siehe Details.")
+                    )
 
             self._set_status("Schritt D (3/3): Starte Server auf Cloudflare (wrangler deploy)…", 0.74)
             rc_d, out_d = self._exec_sync_host(["npx", "-y", "wrangler", "deploy"], repo_dir)
             if rc_d != 0:
-                return False, "Stopp bei Schritt D (Server-Deploy): wrangler deploy fehlgeschlagen — siehe Details."
+                return False, (
+                    "Stopp bei Schritt D (Server-Deploy): "
+                    + translate_teleport_cli_error(out_d, "wrangler deploy fehlgeschlagen — siehe Details.")
+                )
 
-            deployed_url = extract_workers_dev_url_from_output(out_d)
+            deployed_url = extract_workers_dev_url_from_output(out_d) or pre_deployed_url
             eff_worker_url = cur_worker
             if deployed_url:
                 self.append_log(f"Live-Deploy-URL erkannt: {deployed_url}")
                 if not cur_worker:
                     eff_worker_url = deployed_url
-                    sync_wrangler_vars(
+                    changed_vars = sync_wrangler_vars(
                         repo_dir,
                         {
                             "WEBHOOK_URL": f"{deployed_url}/",
@@ -2575,9 +3164,17 @@ class SetupActionsMixin:
                             "ALLOWED_ORIGINS": deployed_url,
                         },
                     )
+                    if changed_vars:
+                        self._set_status("Schritt D (URL-Sync): Übernehme neue Live-URL auf Cloudflare…", 0.79)
+                        rc_d2, out_d2 = self._exec_sync_host(["npx", "-y", "wrangler", "deploy"], repo_dir)
+                        if rc_d2 == 0:
+                            self.append_log("Neue Live-URL (WEBHOOK_URL/WEBAPP_URL/ALLOWED_ORIGINS) live auf Cloudflare aktiviert.")
+                        else:
+                            self.append_log(
+                                "Hinweis: Zweiter Deploy für Live-URL-Variablen fehlgeschlagen — "
+                                + translate_teleport_cli_error(out_d2, "bitte später einmal „Server starten“ klicken.")
+                            )
                 GLib.idle_add(self._apply_deployed_worker_url_on_main, deployed_url, repo_dir)
-
-            self._auto_sync_catalog_channels_to_d1_sync(repo_dir, db_name)
 
             # Step E: Webhook & Bot API 10.5 Auto-Setup
             if not eff_worker_url.startswith("https://"):
@@ -2587,13 +3184,19 @@ class SetupActionsMixin:
                 )
             self._set_status("Schritt E: Verbinde Telegram-Webhook & Bot-Schutzsperre…", 0.85)
             bot_env = {"TP_SETUP_BOT_TOKEN": bot_tok_eff} if bot_tok_eff else None
-            rc_wh, _ = self._exec_sync_host(
+            rc_wh, out_wh = self._exec_sync_host(
                 ["npx", "tsx", "scripts/admin-ops.ts", "set-webhook", "--worker-url", eff_worker_url, "--vault-dir", vault_dir],
                 repo_dir,
                 bot_env,
             )
             if rc_wh != 0:
-                return False, "Stopp bei Schritt E (Telegram-Webhook): Webhook konnte nicht gesetzt werden — siehe Details."
+                return False, (
+                    "Stopp bei Schritt E (Telegram-Webhook): "
+                    + translate_teleport_cli_error(out_wh, "Webhook konnte nicht gesetzt werden — siehe Details.")
+                )
+
+            # Sync catalog storage_channels AFTER set-webhook so brand-new empty D1 tables are already initialized.
+            self._auto_sync_catalog_channels_to_d1_sync(repo_dir, db_name)
 
             argv_bot = [
                 "npx",
@@ -2607,22 +3210,50 @@ class SetupActionsMixin:
             ]
             if standby_csv:
                 argv_bot.extend(["--standby-urls", standby_csv])
-            rc_bot, _ = self._exec_sync_host(argv_bot, repo_dir, bot_env)
+            bot_setup_deferred_quota = False
+            rc_bot, out_bot = self._exec_sync_host(argv_bot, repo_dir, bot_env)
             if rc_bot != 0:
-                return False, "Stopp bei Schritt E (Bot-Auto-Setup): Bot-Einrichtung fehlgeschlagen — siehe Details."
+                if is_d1_daily_write_quota_output(out_bot):
+                    bot_setup_deferred_quota = True
+                    self.append_log(
+                        "Hinweis: Server & Telegram-Webhook sind live! Nur „Bot-Auto-Setup“ wurde wegen des "
+                        "Cloudflare-D1-Tageslimits (100.000 Schreibzugriffe, Replay-Schutz-Nonce) übersprungen. "
+                        "Prüfe jetzt direkt den Live-Verbindungstest (Schritt F) — Bot-Feineinstellung nach "
+                        "01:05 Uhr MEZ / 02:05 Uhr MESZ einfach einmal nachholen."
+                    )
+                else:
+                    return False, (
+                        "Stopp bei Schritt E (Bot-Auto-Setup): "
+                        + translate_teleport_cli_error(out_bot, "Bot-Einrichtung fehlgeschlagen — siehe Details.")
+                    )
 
-            # Step F: Smoke-Test
+            # Step F: Smoke-Test (read-only — works even when D1 daily write quota is exhausted!)
             self._set_status("Schritt F: Starte Live-Verbindungstest…", 0.94)
             health_secret = load_vault_secrets_0600(vault_dir).get("HEALTH_SECRET", "").strip()
             smoke_env = {"HEALTH_SECRET": health_secret} if health_secret else None
             rc_f, out_f = self._exec_sync_host(["node", "scripts/smoke-test-live.mjs", eff_worker_url], repo_dir, smoke_env)
             pass_cnt = len(re.findall(r"^PASS:", out_f, flags=re.MULTILINE))
             fail_cnt = len(re.findall(r"^FAIL:", out_f, flags=re.MULTILINE))
-            GLib.idle_add(self._trigger_silent_vault_sync_check, False, True)
+
+            def _mark_verified() -> bool:
+                if rc_f == 0:
+                    self._cf_live_verified = True
+                    self._update_cloudflare_sidebar_badge()
+                self._trigger_silent_vault_sync_check(False, True)
+                return False
+
+            GLib.idle_add(_mark_verified)
             if rc_f != 0:
                 return (
                     False,
                     f"Stopp bei Schritt F (Verbindungstest): {pass_cnt} OK, {fail_cnt} Fehler — Server & Bot sind aber bereits gestartet.",
+                )
+            if bot_setup_deferred_quota:
+                return (
+                    True,
+                    f"Server & Webhook sind live unter {eff_worker_url} ({pass_cnt} Tests OK)! "
+                    "Hinweis: Bot-Auto-Setup wegen Cloudflare-Tageslimit übersprungen — ab 01:05 Uhr MEZ / 02:05 Uhr MESZ "
+                    "einfach 1x „Bot automatisch einrichten“ klicken.",
                 )
             return True, f"Alles fertig eingerichtet (B–F)! Live unter {eff_worker_url} ({pass_cnt} Tests OK)."
 
@@ -2680,8 +3311,144 @@ class SetupActionsMixin:
             )
             self._update_status_pill(self.gh_secrets_status_pill, "Fehlt", "tp-pill-waiting")
 
+    def _apply_github_auth_ui(
+        self,
+        gh_info: dict,
+        remote_secrets: Optional[List[str]] = None,
+        detected_repo: str = "",
+    ) -> bool:
+        """Updates Step 3 status pills, smart button highlights, sidebar badge, and overview accounts row."""
+        self._last_gh_auth_info = dict(gh_info) if isinstance(gh_info, dict) else {}
+        if remote_secrets is not None:
+            self._last_gh_remote_secrets = list(remote_secrets)
+        elif not self._last_gh_auth_info.get("logged_in"):
+            self._last_gh_remote_secrets = None
+
+        if detected_repo and hasattr(self, "github_repo_row") and not self.github_repo_row.get_text().strip():
+            self.github_repo_row.set_text(detected_repo)
+            self.show_toast(f"GitHub-Projekt automatisch erkannt: {detected_repo}", timeout=3)
+
+        st = str(self._last_gh_auth_info.get("status") or "")
+        acct = str(self._last_gh_auth_info.get("account") or "").strip()
+        missing_scopes = list(self._last_gh_auth_info.get("missing_scopes") or [])
+        logged_in = bool(self._last_gh_auth_info.get("logged_in"))
+        gh_repo = normalize_github_repo(self.github_repo_row.get_text().strip()) if hasattr(self, "github_repo_row") else ""
+        has_local_sec = (Path(self.vault_dir_row.get_text().strip()) / "github-apk-secrets.json").is_file()
+
+        if hasattr(self, "gh_status_row") and hasattr(self, "gh_status_pill"):
+            if st == "logged_in":
+                who = f" als @{acct}" if acct else ""
+                self.gh_status_row.set_subtitle(GLib.markup_escape_text(f"✅ Mit GitHub verbunden{who} (Berechtigungen OK)"))
+                self._update_status_pill(self.gh_status_pill, "Angemeldet", "tp-pill-active")
+            elif st == "missing_scopes":
+                who = f" als @{acct}" if acct else ""
+                miss_s = ", ".join(missing_scopes)
+                self.gh_status_row.set_subtitle(
+                    GLib.markup_escape_text(f"⚠️ Verbunden{who}, aber Berechtigung fehlt ({miss_s}) — klicke „Rechte ergänzen“")
+                )
+                self._update_status_pill(self.gh_status_pill, "Rechte fehlen", "tp-pill-waiting")
+            elif st == "expired":
+                self.gh_status_row.set_subtitle(
+                    GLib.markup_escape_text("⚠️ GitHub-Anmeldung abgelaufen — bitte neu anmelden")
+                )
+                self._update_status_pill(self.gh_status_pill, "Abgelaufen", "tp-pill-waiting")
+            elif st == "missing_cli":
+                self.gh_status_row.set_subtitle(
+                    GLib.markup_escape_text("⚠️ GitHub CLI (gh) nicht gefunden — optional installieren")
+                )
+                self._update_status_pill(self.gh_status_pill, "Fehlt", "tp-pill-revoked")
+            else:
+                self.gh_status_row.set_subtitle(
+                    GLib.markup_escape_text("⚪ Noch nicht angemeldet — klicke „Anmelden“ oder direkt auf „App bauen“")
+                )
+                self._update_status_pill(self.gh_status_pill, "Nicht angemeldet", "tp-pill-neutral")
+
+        if hasattr(self, "gh_login_btn") and hasattr(self, "gh_login_row"):
+            if st == "logged_in":
+                self.gh_login_row.set_subtitle(
+                    GLib.markup_escape_text(f"✅ Aktiv angemeldet als @{acct} — kein erneuter Login nötig" if acct else "✅ Aktiv bei GitHub angemeldet")
+                )
+                self.gh_login_btn.set_label("Konto wechseln")
+                self.gh_login_btn.remove_css_class("suggested-action")
+                self.gh_login_btn.add_css_class("flat")
+            elif st == "missing_scopes":
+                self.gh_login_row.set_subtitle(
+                    GLib.markup_escape_text(f"Ergänzt fehlende Berechtigung(en): {', '.join(missing_scopes)}")
+                )
+                self.gh_login_btn.set_label("Rechte ergänzen")
+                self.gh_login_btn.remove_css_class("flat")
+                self.gh_login_btn.add_css_class("suggested-action")
+            elif st == "expired":
+                self.gh_login_row.set_subtitle(GLib.markup_escape_text("Sitzung abgelaufen — im Browser neu bestätigen"))
+                self.gh_login_btn.set_label("Neu anmelden")
+                self.gh_login_btn.remove_css_class("flat")
+                self.gh_login_btn.add_css_class("suggested-action")
+            else:
+                self.gh_login_row.set_subtitle(GLib.markup_escape_text("Einmaliger Login im Browser (erkennt aktive Anmeldung automatisch)"))
+                self.gh_login_btn.set_label("Anmelden")
+                self.gh_login_btn.remove_css_class("flat")
+                if st != "missing_cli":
+                    self.gh_login_btn.add_css_class("suggested-action")
+                else:
+                    self.gh_login_btn.remove_css_class("suggested-action")
+
+        # Smart Step 2 & Step 3 highlighting based on remote GitHub APK secrets
+        cur_remote = getattr(self, "_last_gh_remote_secrets", None)
+        present_cnt = (
+            sum(1 for k in REQUIRED_GITHUB_APK_SECRETS if k in cur_remote)
+            if isinstance(cur_remote, list)
+            else -1
+        )
+        all_remote_ok = present_cnt == len(REQUIRED_GITHUB_APK_SECRETS)
+
+        if hasattr(self, "gh_push_secrets_btn") and hasattr(self, "gh_push_secrets_pill") and hasattr(self, "gh_push_secrets_row"):
+            if all_remote_ok and st == "logged_in":
+                self.gh_push_secrets_row.set_subtitle(
+                    GLib.markup_escape_text(f"✅ Alle 4 Signier-Daten sind bereits in {gh_repo} hinterlegt")
+                )
+                self._update_status_pill(self.gh_push_secrets_pill, "4/4 auf GitHub", "tp-pill-active")
+                self.gh_push_secrets_pill.set_visible(True)
+                self.gh_push_secrets_btn.set_label("Erneut senden")
+                self.gh_push_secrets_btn.remove_css_class("suggested-action")
+                self.gh_push_secrets_btn.add_css_class("flat")
+            elif present_cnt >= 0 and st == "logged_in":
+                self.gh_push_secrets_row.set_subtitle(
+                    GLib.markup_escape_text(
+                        f"Noch {len(REQUIRED_GITHUB_APK_SECRETS) - present_cnt} von 4 Signier-Daten in {gh_repo} offen"
+                    )
+                )
+                self._update_status_pill(self.gh_push_secrets_pill, f"{present_cnt}/4 gesetzt", "tp-pill-waiting")
+                self.gh_push_secrets_pill.set_visible(True)
+                self.gh_push_secrets_btn.set_label("Übertragen")
+                self.gh_push_secrets_btn.remove_css_class("flat")
+                if has_local_sec:
+                    self.gh_push_secrets_btn.add_css_class("suggested-action")
+                else:
+                    self.gh_push_secrets_btn.remove_css_class("suggested-action")
+            else:
+                self.gh_push_secrets_row.set_subtitle(
+                    GLib.markup_escape_text("Speichert die 4 Signier-Daten sicher in deinem GitHub-Projekt")
+                )
+                self.gh_push_secrets_pill.set_visible(False)
+                self.gh_push_secrets_btn.set_label("Übertragen")
+                self.gh_push_secrets_btn.remove_css_class("flat")
+                if logged_in and st == "logged_in" and has_local_sec:
+                    self.gh_push_secrets_btn.add_css_class("suggested-action")
+                else:
+                    self.gh_push_secrets_btn.remove_css_class("suggested-action")
+
+        if hasattr(self, "gh_build_btn"):
+            if st == "logged_in" and is_valid_github_repo(gh_repo) and all_remote_ok:
+                self.gh_build_btn.add_css_class("suggested-action")
+            else:
+                self.gh_build_btn.remove_css_class("suggested-action")
+
+        self._update_github_sidebar_badge()
+        self._refresh_overview_accounts_row()
+        return False
+
     def _refresh_github_step_status(self, force: bool = False) -> None:
-        """Checks gh CLI login status & optionally resolves owner/repo via `gh repo view` in background."""
+        """Checks gh CLI login & scopes, resolves owner/repo (git or gh repo list), and checks remote APK secrets."""
         self._refresh_github_secrets_status_ui()
         if not hasattr(self, "gh_status_row"):
             return
@@ -2691,36 +3458,30 @@ class SetupActionsMixin:
             return
         self._gh_status_in_flight = True
         repo_dir = self.repo_dir_row.get_text().strip()
-        cur_gh = self.github_repo_row.get_text().strip()
+        cur_gh = normalize_github_repo(self.github_repo_row.get_text().strip())
+        if force:
+            self._update_status_pill(self.gh_status_pill, "Prüft…", "tp-pill-neutral")
 
         def _bg() -> None:
             try:
-                rc, out = self._exec_quiet_host([gh_binary(), "auth", "status"], repo_dir, timeout=10)
-                logged_in = rc == 0 and "logged in" in out.lower()
-                acct_m = re.search(r"account\s+([A-Za-z0-9_.-]+)", out, re.IGNORECASE)
-                acct = acct_m.group(1) if acct_m else ""
+                cwd_eff = repo_dir if (repo_dir and os.path.isdir(repo_dir)) else str(Path.home())
+                rc, out = self._exec_quiet_host([gh_binary(), "auth", "status"], cwd_eff, timeout=10)
+                gh_info = parse_gh_auth_status_output(rc, out)
                 detected_repo = ""
-                if logged_in and not cur_gh:
-                    detected_repo = self._detect_github_repo_via_gh_quiet(repo_dir)
+                eff_repo = cur_gh if is_valid_github_repo(cur_gh) else ""
+                if gh_info.get("logged_in") and not eff_repo:
+                    detected_repo = self._detect_github_repo_via_gh_quiet(
+                        repo_dir, current_user=str(gh_info.get("account") or "")
+                    )
+                    if detected_repo:
+                        eff_repo = detected_repo
+                remote_secrets: Optional[List[str]] = None
+                if gh_info.get("status") == "logged_in" and eff_repo:
+                    remote_secrets = self._fetch_github_remote_secrets_quiet(repo_dir, eff_repo)
 
                 def _apply() -> bool:
                     self._gh_status_checked_once = True
-                    if logged_in:
-                        who = f" als {acct}" if acct else ""
-                        self.gh_status_row.set_subtitle(GLib.markup_escape_text(f"✅ Mit GitHub verbunden{who}"))
-                        self._update_status_pill(self.gh_status_pill, "Angemeldet", "tp-pill-active")
-                    elif rc == -1:
-                        self.gh_status_row.set_subtitle(
-                            GLib.markup_escape_text("⚠️ GitHub CLI (gh) nicht gefunden — optional installieren oder Schritt 1 testen")
-                        )
-                        self._update_status_pill(self.gh_status_pill, "Fehlt", "tp-pill-revoked")
-                    else:
-                        self.gh_status_row.set_subtitle(
-                            GLib.markup_escape_text("⚪ Noch nicht angemeldet — klicke unten auf „Anmelden“")
-                        )
-                        self._update_status_pill(self.gh_status_pill, "Nicht angemeldet", "tp-pill-neutral")
-                    if detected_repo and not self.github_repo_row.get_text().strip():
-                        self.github_repo_row.set_text(detected_repo)
+                    self._apply_github_auth_ui(gh_info, remote_secrets=remote_secrets, detected_repo=detected_repo)
                     return False
 
                 GLib.idle_add(_apply)
@@ -2728,6 +3489,59 @@ class SetupActionsMixin:
                 self._gh_status_in_flight = False
 
         threading.Thread(target=_bg, daemon=True).start()
+
+    def _ensure_github_auth_sync(
+        self,
+        repo_dir: str,
+        required_scopes: Tuple[str, ...] = ("repo", "workflow"),
+    ) -> Tuple[bool, dict, str]:
+        """Checks `gh auth status` and seamlessly triggers browser login or scope refresh if needed."""
+        cwd_eff = repo_dir if (repo_dir and os.path.isdir(repo_dir)) else str(Path.home())
+        rc, out = self._exec_quiet_host([gh_binary(), "auth", "status"], cwd_eff, timeout=12)
+        info = parse_gh_auth_status_output(rc, out)
+        st = str(info.get("status") or "")
+        if st == "missing_cli":
+            GLib.idle_add(self._apply_github_auth_ui, info)
+            return False, info, "GitHub CLI (gh) ist nicht installiert."
+
+        missing = [s for s in required_scopes if s in (info.get("missing_scopes") or [])]
+        if info.get("logged_in") and not missing:
+            GLib.idle_add(self._apply_github_auth_ui, info)
+            return True, info, ""
+
+        if info.get("logged_in") and missing:
+            self.append_log(
+                f"Hinweis: GitHub-Berechtigung(en) fehlen ({', '.join(missing)}) — öffne Browser zur Ergänzung…"
+            )
+            self._set_status("Öffne Browser für fehlende GitHub-Berechtigungen…", 0.15)
+            argv_auth = [gh_binary(), "auth", "refresh", "--hostname", "github.com", "--scopes", "repo,workflow"]
+        else:
+            self.append_log(
+                "Hinweis: Noch nicht bei GitHub angemeldet — öffne automatisch den Browser-Login…"
+            )
+            self._set_status("Öffne Browser für GitHub-Anmeldung…", 0.15)
+            argv_auth = [
+                gh_binary(),
+                "auth",
+                "login",
+                "--web",
+                "--git-protocol",
+                "https",
+                "--hostname",
+                "github.com",
+                "--scopes",
+                "workflow",
+            ]
+        rc_l, _out_l = self._exec_sync_host(argv_auth, cwd_eff, timeout_sec=180.0)
+        if rc_l != 0:
+            return False, info, "GitHub-Anmeldung wurde abgebrochen oder nicht abgeschlossen."
+
+        rc2, out2 = self._exec_quiet_host([gh_binary(), "auth", "status"], cwd_eff, timeout=12)
+        info2 = parse_gh_auth_status_output(rc2, out2)
+        GLib.idle_add(self._apply_github_auth_ui, info2)
+        if not info2.get("logged_in"):
+            return False, info2, "GitHub-Anmeldung konnte nicht bestätigt werden."
+        return True, info2, ""
 
     def _on_open_github_actions(self, _btn: Gtk.Button) -> None:
         gh_repo = normalize_github_repo(self.github_repo_row.get_text().strip())
@@ -2749,55 +3563,139 @@ class SetupActionsMixin:
 
     def _on_gh_auth_login(self, _btn: Gtk.Button) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
+        gh_info = getattr(self, "_last_gh_auth_info", None)
+        is_scope_refresh = isinstance(gh_info, dict) and str(gh_info.get("status") or "") == "missing_scopes"
+        argv = (
+            [gh_binary(), "auth", "refresh", "--hostname", "github.com", "--scopes", "repo,workflow"]
+            if is_scope_refresh
+            else [
+                gh_binary(),
+                "auth",
+                "login",
+                "--web",
+                "--git-protocol",
+                "https",
+                "--hostname",
+                "github.com",
+                "--scopes",
+                "workflow",
+            ]
+        )
+        title = "GitHub-Berechtigungen ergänzen" if is_scope_refresh else "Mit GitHub verbinden"
         self._run_background(
-            "Mit GitHub verbinden",
+            title,
             lambda: (
                 lambda r: (r[0] == 0, "Mit GitHub verbunden!" if r[0] == 0 else "GitHub-Login abgebrochen.")
-            )(
-                self._exec_sync_host(
-                    [gh_binary(), "auth", "login", "--web", "--git-protocol", "https", "--hostname", "github.com"],
-                    repo_dir,
-                )
-            ),
+            )(self._exec_sync_host(argv, repo_dir, timeout_sec=180.0)),
             on_complete=lambda _ok, _msg: self._refresh_github_step_status(force=True),
         )
 
     def _on_push_github_apk_secrets(self, _btn: Gtk.Button) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
-        gh_repo = normalize_github_repo(self.github_repo_row.get_text().strip())
+        gh_repo_init = normalize_github_repo(self.github_repo_row.get_text().strip())
         sec_file = str(Path(self.vault_dir_row.get_text().strip()) / "github-apk-secrets.json")
-        if not is_valid_github_repo(gh_repo):
-            self.show_toast("Bitte zuerst dein GitHub-Projekt eintragen (z. B. meinname/TelePort).")
-            return
         if not os.path.isfile(sec_file):
             self.show_toast("Bitte zuerst Schritt 1 (Schlüssel erstellen) ausführen.")
             return
 
         def task() -> Tuple[bool, str]:
+            self._set_status("Prüfe GitHub-Anmeldung…", 0.15)
+            ok_gh, gh_info, gh_err = self._ensure_github_auth_sync(repo_dir, required_scopes=("repo",))
+            if not ok_gh:
+                return False, gh_err
+            gh_repo = gh_repo_init
+            if not is_valid_github_repo(gh_repo):
+                self._set_status("Suche dein TelePort-Projekt auf GitHub…", 0.30)
+                gh_repo = self._detect_github_repo_via_gh_quiet(
+                    repo_dir, current_user=str(gh_info.get("account") or "")
+                )
+                if is_valid_github_repo(gh_repo):
+                    GLib.idle_add(self.github_repo_row.set_text, gh_repo)
+                else:
+                    return False, "Bitte zuerst dein GitHub-Projekt eintragen (z. B. meinname/TelePort)."
+            self._set_status(f"Übertrage 4 App-Signier-Secrets nach {gh_repo}…", 0.60)
             if sync_wrangler_github_apk_vars(repo_dir, gh_repo):
                 self.append_log(f"APK_GITHUB_REPO & APK_DOWNLOAD_URL automatisch in wrangler.jsonc gespeichert ({gh_repo}).")
-            rc, _ = self._exec_sync_host(
+            rc, out = self._exec_sync_host(
                 ["npx", "tsx", "scripts/setup-keygen.ts", "push-github-apk-secrets", "--secrets-file", sec_file, "--repo", gh_repo],
                 repo_dir,
             )
             if rc != 0:
-                return False, "Erst bei GitHub anmelden (Schritt 1)."
+                return False, translate_teleport_cli_error(out, "Übertragung der App-Signatur zu GitHub fehlgeschlagen.")
             return True, f"App-Signatur übertragen & Download-Link automatisch gespeichert ({gh_repo})!"
 
-        self._run_background("App-Signatur zu GitHub übertragen", task)
+        self._run_background(
+            "App-Signatur zu GitHub übertragen",
+            task,
+            on_complete=lambda _ok, _msg: self._refresh_github_step_status(force=True),
+        )
 
     def _on_trigger_github_apk_workflow(self, _btn: Gtk.Button) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
-        gh_repo = normalize_github_repo(self.github_repo_row.get_text().strip())
-        if not is_valid_github_repo(gh_repo):
-            self.show_toast("Bitte zuerst dein GitHub-Projekt eintragen.")
-            return
+        gh_repo_init = normalize_github_repo(self.github_repo_row.get_text().strip())
+        sec_file = str(Path(self.vault_dir_row.get_text().strip()) / "github-apk-secrets.json")
 
         def task() -> Tuple[bool, str]:
+            self._set_status("Prüfe GitHub-Anmeldung & Rechte…", 0.15)
+            ok_gh, gh_info, gh_err = self._ensure_github_auth_sync(repo_dir, required_scopes=("repo", "workflow"))
+            if not ok_gh:
+                return False, gh_err
+            gh_repo = gh_repo_init
+            if not is_valid_github_repo(gh_repo):
+                self._set_status("Suche dein TelePort-Projekt auf GitHub…", 0.25)
+                gh_repo = self._detect_github_repo_via_gh_quiet(
+                    repo_dir, current_user=str(gh_info.get("account") or "")
+                )
+                if is_valid_github_repo(gh_repo):
+                    GLib.idle_add(self.github_repo_row.set_text, gh_repo)
+                else:
+                    return False, "Bitte zuerst dein GitHub-Projekt eintragen (z. B. meinname/TelePort)."
+
+            # Smart check: ensure the 4 APK signing secrets exist on GitHub before starting the workflow!
+            self._set_status("Prüfe App-Signier-Secrets auf GitHub…", 0.40)
+            remote_sec = self._fetch_github_remote_secrets_quiet(repo_dir, gh_repo)
+            missing_sec = (
+                [k for k in REQUIRED_GITHUB_APK_SECRETS if k not in remote_sec]
+                if isinstance(remote_sec, list)
+                else []
+            )
+            if missing_sec:
+                if os.path.isfile(sec_file):
+                    self.append_log(
+                        f"Auto-Sync: {len(missing_sec)} App-Signier-Secret(s) fehlen noch in {gh_repo} — übertrage automatisch vor dem Build…"
+                    )
+                    self._set_status("Übertrage fehlende App-Signier-Secrets…", 0.60)
+                    rc_s, out_s = self._exec_sync_host(
+                        [
+                            "npx",
+                            "tsx",
+                            "scripts/setup-keygen.ts",
+                            "push-github-apk-secrets",
+                            "--secrets-file",
+                            sec_file,
+                            "--repo",
+                            gh_repo,
+                        ],
+                        repo_dir,
+                    )
+                    if rc_s != 0:
+                        return False, translate_teleport_cli_error(
+                            out_s, "Fehlende App-Signatur konnte nicht automatisch zu GitHub übertragen werden."
+                        )
+                else:
+                    return False, (
+                        "App-Signier-Secrets fehlen noch auf GitHub und lokal im Tresor — "
+                        "bitte zuerst unter „Einrichtung: Schlüssel“ erstellen."
+                    )
+
+            self._set_status(f"Starte Android-App-Bau in {gh_repo}…", 0.85)
             sync_wrangler_github_apk_vars(repo_dir, gh_repo)
-            rc, _ = self._exec_sync_host([gh_binary(), "workflow", "run", "build-android-apk.yml", "--repo", gh_repo], repo_dir)
+            rc, out_wf = self._exec_sync_host(
+                [gh_binary(), "workflow", "run", "build-android-apk.yml", "--repo", gh_repo],
+                repo_dir,
+            )
             if rc != 0:
-                return False, "Konnte Bau nicht starten — siehe Details."
+                return False, translate_teleport_cli_error(out_wf, "Konnte App-Bau nicht starten — siehe Details.")
 
             def _highlight_actions() -> bool:
                 if hasattr(self, "gh_actions_btn"):
@@ -2808,7 +3706,11 @@ class SetupActionsMixin:
             GLib.idle_add(_highlight_actions)
             return True, "App-Bau auf GitHub gestartet! Klicke auf „Build-Fortschritt öffnen“ (Dauer ca. 3 Min.)."
 
-        self._run_background("Android-App-Bau starten", task)
+        self._run_background(
+            "Android-App-Bau starten",
+            task,
+            on_complete=lambda _ok, _msg: self._refresh_github_step_status(force=True),
+        )
 
     def _on_run_api_checks(self, _btn: Gtk.Button) -> None:
         if hasattr(self, "api_check_expander"):
@@ -2921,13 +3823,16 @@ class SetupActionsMixin:
             # 4. Cloudflare Login, D1 & KV
             self._set_status("4/6 Prüfe Cloudflare (Login, D1 & KV)…", 0.62)
             rc_w, out_w = self._exec_sync_host(["npx", "-y", "wrangler", "whoami"], repo_dir)
-            if rc_w == 0 and "not authenticated" not in out_w.lower():
+            cf_w_info = parse_wrangler_whoami_output(rc_w, out_w)
+            GLib.idle_add(self._apply_cloudflare_auth_ui, cf_w_info)
+            if cf_w_info.get("logged_in"):
                 uuid = self._sync_db_uuid_from_account(repo_dir, db_name)
                 rc_kv, out_kv = self._exec_sync_host(["npx", "-y", "wrangler", "kv", "namespace", "list"], repo_dir)
                 has_kv = rc_kv == 0 and "MOVIE_SAVED" in out_kv
                 db_str = f"D1 „{db_name}“ ✅" if uuid else f"D1 „{db_name}“ ❌"
                 kv_str = "KV MOVIE_SAVED ✅" if has_kv else "KV MOVIE_SAVED ⚠️"
-                GLib.idle_add(self.chk_cf_row.set_subtitle, GLib.markup_escape_text(f"✅ Cloudflare angemeldet | {db_str} | {kv_str}"))
+                who_s = f" ({cf_w_info.get('email')})" if cf_w_info.get("email") else ""
+                GLib.idle_add(self.chk_cf_row.set_subtitle, GLib.markup_escape_text(f"✅ Cloudflare angemeldet{who_s} | {db_str} | {kv_str}"))
                 ok_cnt += 1
             else:
                 GLib.idle_add(self.chk_cf_row.set_subtitle, GLib.markup_escape_text("❌ Nicht bei Cloudflare angemeldet — klicke auf „Anmelden“"))

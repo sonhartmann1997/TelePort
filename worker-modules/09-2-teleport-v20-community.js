@@ -1,6 +1,25 @@
 // @DEPARTMENT: 09-2-teleport-v20-community | TelePort V2.0 Household Profiles, Guest Passes & E2E Wishes
 // Extracted from 09-0-teleport-v1-core.js for clean module hygiene (< 30 KB, zero CONTRACT.md changes).
 
+const tpV20WishesCacheByDb = new WeakMap(); // rawDb -> Map<statusKey, { rows: Array, expiresAt: number }>
+const TP_V20_WISHES_RAM_TTL_MS = 60000;
+
+function tpV20GetWishesCacheMap(rawDb) {
+  if (!rawDb) return null;
+  let m = tpV20WishesCacheByDb.get(rawDb);
+  if (!m) {
+    m = new Map();
+    tpV20WishesCacheByDb.set(rawDb, m);
+  }
+  return m;
+}
+
+function tpV20InvalidateWishesCache(rawDb) {
+  if (!rawDb) return;
+  const m = tpV20WishesCacheByDb.get(rawDb);
+  if (m) m.clear();
+}
+
 async function handleTeleportV20AdminCommunityRequest(request, url, env, rawDb, method, pathname, body) {
   if (method === "GET" && pathname === "/api/v1/admin/wishes") {
     const filterStatus = String(url.searchParams.get("status") || "all").trim();
@@ -39,6 +58,7 @@ async function handleTeleportV20AdminCommunityRequest(request, url, env, rawDb, 
         .prepare("UPDATE media_wishes SET status = ?1, updated_at = ?2 WHERE wish_id = ?3")
         .bind(status, Date.now(), wishId),
     ]);
+    tpV20InvalidateWishesCache(rawDb);
     return tpV1JsonResponse(request, url, env, {
       ok: true,
       wish_id: wishId,
@@ -107,16 +127,40 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     const profRes = caller.is_guest
       ? await rawDb
           .prepare(
-            "SELECT profile_id, key_version, is_deleted, encrypted_profile_b64u, updated_at FROM user_profiles WHERE user_hash = ?1 AND profile_id = 'guest' AND is_deleted = 0 ORDER BY updated_at ASC"
+            "SELECT profile_id, key_version, is_deleted, encrypted_profile_b64u, updated_at FROM user_profiles WHERE user_hash = ?1 AND profile_id = 'guest' AND is_deleted = 0"
           )
           .bind(caller.user_hash)
           .all()
       : await rawDb
           .prepare(
-            "SELECT profile_id, key_version, is_deleted, encrypted_profile_b64u, updated_at FROM user_profiles WHERE user_hash = ?1 AND is_deleted = 0 ORDER BY updated_at ASC LIMIT 10"
+            "SELECT profile_id, key_version, is_deleted, encrypted_profile_b64u, updated_at FROM user_profiles WHERE user_hash = ?1 AND is_deleted = 0 ORDER BY profile_id ASC LIMIT 10"
           )
           .bind(caller.user_hash)
           .all();
+    const profRows = (Array.isArray(profRes?.results) ? profRes.results : [])
+      .slice()
+      .sort((a, b) => Number(a?.updated_at || 0) - Number(b?.updated_at || 0));
+    const profSig = profRows
+      .map(
+        (r) =>
+          `${String(r?.profile_id || "")}:${Number(r?.key_version || 1)}:${Number(r?.updated_at || 0)}`
+      )
+      .join(",");
+    const profEtag = `W/"tp1-prof-${caller.db_epoch_id || "ep_default"}-${caller.is_guest ? "g" : "u"}-${profRows.length}-${profSig || "empty"}"`;
+    const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
+    if (
+      ifNoneMatch &&
+      (ifNoneMatch === profEtag ||
+        ifNoneMatch.replace(/^W\//, "") === profEtag.replace(/^W\//, ""))
+    ) {
+      return new Response(null, {
+        status: 304,
+        headers: tpV1BuildHeaders(request, url, env, {
+          "Cache-Control": "private, no-store",
+          ETag: profEtag,
+        }),
+      });
+    }
     return tpV1JsonResponse(
       request,
       url,
@@ -125,10 +169,10 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
         ok: true,
         is_guest: Boolean(caller.is_guest),
         max_profiles: 5,
-        profiles: Array.isArray(profRes?.results) ? profRes.results : [],
+        profiles: profRows,
       },
       200,
-      { "Cache-Control": "private, no-store" }
+      { "Cache-Control": "private, no-store", ETag: profEtag }
     );
   }
 
@@ -635,23 +679,40 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
           { "Cache-Control": "private, no-store" }
         );
       }
-      const filterStatus = String(url.searchParams.get("status") || "open").trim();
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      const wishesRes =
-        filterStatus === "all"
-          ? await rawDb
-              .prepare(
-                "SELECT wish_id, user_hash, key_version, status, encrypted_wish_b64u, created_at, updated_at FROM media_wishes ORDER BY created_at DESC LIMIT 100"
-              )
-              .all()
-          : await rawDb
-              .prepare(
-                "SELECT wish_id, user_hash, key_version, status, encrypted_wish_b64u, created_at, updated_at FROM media_wishes WHERE status = ?1 ORDER BY created_at DESC LIMIT 100"
-              )
-              .bind(filterStatus === "fulfilled" || filterStatus === "dismissed" ? filterStatus : "open")
-              .all();
+      const rawFilterStatus = String(url.searchParams.get("status") || "open").trim();
+      const cacheKey =
+        rawFilterStatus === "all"
+          ? "all"
+          : rawFilterStatus === "fulfilled" || rawFilterStatus === "dismissed"
+            ? rawFilterStatus
+            : "open";
+      const nowMs = Date.now();
+      const wishesMap = tpV20GetWishesCacheMap(rawDb);
+      const cachedWishesEntry = wishesMap ? wishesMap.get(cacheKey) : null;
+      let rawWishes;
+      if (cachedWishesEntry && cachedWishesEntry.expiresAt > nowMs) {
+        rawWishes = cachedWishesEntry.rows;
+      } else {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const wishesRes =
+          cacheKey === "all"
+            ? await rawDb
+                .prepare(
+                  "SELECT wish_id, user_hash, key_version, status, encrypted_wish_b64u, created_at, updated_at FROM media_wishes ORDER BY created_at DESC LIMIT 100"
+                )
+                .all()
+            : await rawDb
+                .prepare(
+                  "SELECT wish_id, user_hash, key_version, status, encrypted_wish_b64u, created_at, updated_at FROM media_wishes WHERE status = ?1 ORDER BY created_at DESC LIMIT 100"
+                )
+                .bind(cacheKey)
+                .all();
+        rawWishes = Array.isArray(wishesRes?.results) ? wishesRes.results : [];
+        if (wishesMap) {
+          wishesMap.set(cacheKey, { rows: rawWishes, expiresAt: nowMs + TP_V20_WISHES_RAM_TTL_MS });
+        }
+      }
       const callerIsAdmin = Boolean(caller && caller.role === "admin");
-      const rawWishes = Array.isArray(wishesRes?.results) ? wishesRes.results : [];
       const sanitizedWishes = rawWishes.map((w) => {
         if (!w || typeof w !== "object") return w;
         const out = {
@@ -668,13 +729,40 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
         }
         return out;
       });
+      const wishSig = sanitizedWishes
+        .map((w) => `${w.wish_id}:${w.status}:${w.updated_at}:${w.is_mine ? 1 : 0}`)
+        .join("|");
+      const wishHash =
+        typeof computeLightweightEtag === "function"
+          ? computeLightweightEtag(`${cacheKey}|${callerIsAdmin ? 1 : 0}|${wishSig}`)
+              .replace(/^W\//i, "")
+              .replace(/^"|"$/g, "")
+          : `${cacheKey}-${sanitizedWishes.length}`;
+      const wishEtag = `W/"tp1-wish-${wishHash}"`;
+      const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
+      const normIfNoneMatch = ifNoneMatch.replace(/^W\//i, "");
+      if (
+        ifNoneMatch &&
+        (ifNoneMatch === wishEtag || normIfNoneMatch === wishEtag.replace(/^W\//i, ""))
+      ) {
+        return new Response(null, {
+          status: 304,
+          headers: tpV1BuildHeaders(request, url, env, {
+            "Cache-Control": "private, no-store",
+            "ETag": wishEtag,
+          }),
+        });
+      }
       return tpV1JsonResponse(
         request,
         url,
         env,
         { ok: true, wishes: sanitizedWishes },
         200,
-        { "Cache-Control": "private, no-store" }
+        {
+          "Cache-Control": "private, no-store",
+          "ETag": wishEtag,
+        }
       );
     }
 
@@ -765,6 +853,7 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
         429
       );
     }
+    tpV20InvalidateWishesCache(rawDb);
     return tpV1JsonResponse(request, url, env, {
       ok: true,
       wish_id: wishId,

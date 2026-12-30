@@ -1440,7 +1440,7 @@ if missing:
     '                if fl.startswith("--") and fl not in admin_flags:',
     '                    bad_flags.append((os.path.basename(p), node.lineno, elts[idx + 1], fl))',
     'missing_self = []',
-    'gtk_base = {"set_title","set_default_size","set_content","present","close","destroy","add_toast","get_application","get_display","get_clipboard","connect","set_resizable","add_controller","get_native","activate","run","quit","add_window","get_active_window","set_accels_for_action","add_action","set_visible","get_visible","queue_draw","set_sensitive"}',
+    'gtk_base = {"set_title","set_default_size","set_content","present","close","destroy","add_toast","get_application","get_display","get_clipboard","connect","set_resizable","add_controller","get_native","activate","run","quit","add_window","get_active_window","set_accels_for_action","add_action","lookup_action","set_visible","get_visible","queue_draw","set_sensitive","maximize","is_maximized","get_width","get_height","is_active","add_breakpoint"}',
     'win_defs = set()',
     'win_attrs = set()',
     'win_classes = []',

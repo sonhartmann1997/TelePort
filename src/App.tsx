@@ -57,6 +57,9 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<StudioTab>('tma');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(WORKER_TEMPLATES[0].id);
   const [workerCode, setWorkerCode] = useState<string>(WORKER_TEMPLATES[0].code);
+  const [isWorkerBundleLoading, setIsWorkerBundleLoading] = useState<boolean>(true);
+  const [workerLoadError, setWorkerLoadError] = useState<string | null>(null);
+  const [workerLoadNonce, setWorkerLoadNonce] = useState<number>(0);
   const [workerName, setWorkerName] = useState<string>('teleport');
 
   // KV store instance
@@ -111,16 +114,49 @@ export default function App() {
     setLogs((prev) => [...res.logs, ...prev].slice(0, 50));
   }, [workerCode, requestData, envVars, kvNamespace]);
 
-  // Load unified /worker.js on mount
+  // Load unified /worker.js on mount with ETag revalidation & automatic retry so TMA preview never races against demo template
   useEffect(() => {
-    fetch(`/worker.js?v=${Date.now()}`, { cache: 'no-store' })
-      .then((r) => (r.ok ? r.text() : null))
-      .then((txt) => {
-        if (txt && txt.trim().length > 100) {
-          setWorkerCode(txt);
+    let cancelled = false;
+    setIsWorkerBundleLoading(true);
+    setWorkerLoadError(null);
+    const delays = [0, 500, 1500, 3000];
+    (async () => {
+      let lastErr = 'Worker-Bundle konnte nicht geladen werden.';
+      for (let attempt = 0; attempt < delays.length; attempt++) {
+        if (cancelled) return;
+        if (delays[attempt] > 0) {
+          await new Promise((r) => setTimeout(r, delays[attempt]));
         }
-      })
-      .catch(() => {});
+        if (cancelled) return;
+        try {
+          const r = await fetch('/worker.js', { cache: 'no-cache' });
+          if (r.ok) {
+            const txt = await r.text();
+            if (!cancelled && txt && txt.trim().length > 100) {
+              setWorkerCode(txt);
+              setWorkerLoadError(null);
+              setIsWorkerBundleLoading(false);
+              return;
+            }
+          } else {
+            lastErr = `HTTP ${r.status}${r.status === 429 ? ' (Vorschau-Proxy Rate-Limit)' : ''}`;
+          }
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : 'Netzwerkfehler beim Laden von /worker.js';
+        }
+      }
+      if (!cancelled) {
+        setWorkerLoadError(lastErr);
+        setIsWorkerBundleLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [workerLoadNonce]);
+
+  const handleRetryLoadWorker = useCallback(() => {
+    setWorkerLoadNonce((n) => n + 1);
   }, []);
 
   const handleSelectTemplate = (template: WorkerTemplate) => {
@@ -563,6 +599,9 @@ export default function App() {
           <Suspense fallback={<ViewLoadingFallback label="TelePort Mini-App Simulator" />}>
             <NetflixTmaSimulator
               workerCode={workerCode}
+              isWorkerLoading={isWorkerBundleLoading}
+              workerLoadError={workerLoadError}
+              onRetryLoadWorker={handleRetryLoadWorker}
               envVars={envVars}
               kvNamespace={kvNamespace}
               onAppendLogs={handleAppendLogs}

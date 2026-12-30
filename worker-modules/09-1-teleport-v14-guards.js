@@ -52,6 +52,16 @@ const tpV14RevocationCache = new Map(); // deviceId -> { revoked: boolean, expir
 const tpV14RevocationInflight = new Map(); // deviceId -> Promise<boolean>
 const tpV14SlabDeliveryInflightMap = new Map();
 const tpV14AdditiveSchemaPromiseByDb = new WeakMap(); // rawDb -> Promise<{ hasSlabDeliveryPk: boolean, ready: true }>
+const TP_V14_ADDITIVE_SCHEMA_VERSION = 14;
+const TP_V14_ADDITIVE_SCHEMA_CHECKSUM = "v14_2026_additive_v2";
+
+function tpV14SeedAdditiveSchemaCache(rawDb, hasSlabDeliveryPk) {
+  if (!rawDb || tpV14AdditiveSchemaPromiseByDb.has(rawDb)) return;
+  tpV14AdditiveSchemaPromiseByDb.set(
+    rawDb,
+    Promise.resolve({ hasSlabDeliveryPk: Boolean(hasSlabDeliveryPk), ready: true })
+  );
+}
 
 function tpV14IsValidSafeId(raw) {
   return TP_V14_SAFE_ID_RE.test(String(raw ?? "").trim());
@@ -129,6 +139,40 @@ function tpV14IsValidRegMacB64u(rawMac) {
   }
 }
 
+const tpV14Ed25519PubKeyCache = new Map(); // pubKeyB64u -> { algo: string, key: CryptoKey }
+const TP_V14_ED25519_KEY_CACHE_MAX = 128;
+
+async function tpV14GetCachedEd25519VerifyKey(pubKeyB64u, pubBytes) {
+  const cached = tpV14Ed25519PubKeyCache.get(pubKeyB64u);
+  if (cached) return cached;
+  let entry = null;
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      pubBytes,
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    entry = { algo: "Ed25519", key };
+  } catch {
+    const legacyKey = await crypto.subtle.importKey(
+      "raw",
+      pubBytes,
+      { name: "NODE-ED25519", namedCurve: "NODE-ED25519" },
+      false,
+      ["verify"]
+    );
+    entry = { algo: "NODE-ED25519", key: legacyKey };
+  }
+  if (tpV14Ed25519PubKeyCache.size >= TP_V14_ED25519_KEY_CACHE_MAX) {
+    const oldest = tpV14Ed25519PubKeyCache.keys().next().value;
+    if (oldest !== undefined) tpV14Ed25519PubKeyCache.delete(oldest);
+  }
+  tpV14Ed25519PubKeyCache.set(pubKeyB64u, entry);
+  return entry;
+}
+
 async function tpV14VerifyEd25519StrictB64u(pubKeyB64u, messageBytesOrStr, sigB64u) {
   if (!tpV14IsValidRawEd25519PubKeyB64u(pubKeyB64u)) return false;
   const sigStr = String(sigB64u ?? "").trim();
@@ -149,25 +193,8 @@ async function tpV14VerifyEd25519StrictB64u(pubKeyB64u, messageBytesOrStr, sigB6
       messageBytesOrStr instanceof Uint8Array
         ? messageBytesOrStr
         : tpV1Utf8Bytes(String(messageBytesOrStr ?? ""));
-    try {
-      const key = await crypto.subtle.importKey(
-        "raw",
-        pubBytes,
-        { name: "Ed25519" },
-        false,
-        ["verify"]
-      );
-      return await crypto.subtle.verify({ name: "Ed25519" }, key, sigBytes, msgBytes);
-    } catch {
-      const legacyKey = await crypto.subtle.importKey(
-        "raw",
-        pubBytes,
-        { name: "NODE-ED25519", namedCurve: "NODE-ED25519" },
-        false,
-        ["verify"]
-      );
-      return await crypto.subtle.verify({ name: "NODE-ED25519" }, legacyKey, sigBytes, msgBytes);
-    }
+    const { algo, key } = await tpV14GetCachedEd25519VerifyKey(pubKeyB64u, pubBytes);
+    return await crypto.subtle.verify({ name: algo }, key, sigBytes, msgBytes);
   } catch {
     return false;
   }
@@ -269,87 +296,55 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
 
   let runPromise;
   runPromise = (async () => {
-    const inspectTables = [
-      "active_delivery_chunks",
-      "allowed_users",
-      "user_devices",
-      "pairing_sessions",
-      "system_meta",
-      "storage_channels",
-      "guest_passes",
-      "welcome_envelopes",
-      "club_cards",
-    ];
-    const inspectStmts = [
-      rawDb.prepare("SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'index')"),
-      ...inspectTables.map((tbl) => rawDb.prepare(`SELECT name FROM pragma_table_info('${tbl}')`)),
-    ];
+    // Ultra-fast 1-row schema_migrations version=14 check (eliminates 100+ row sqlite_master scan on every cold isolate)
+    try {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const v14Marker = await rawDb
+        .prepare("SELECT name, checksum_sha256 FROM schema_migrations WHERE version = ?1 LIMIT 1")
+        .bind(TP_V14_ADDITIVE_SCHEMA_VERSION)
+        .first();
+      if (
+        v14Marker &&
+        String(v14Marker.checksum_sha256 || "") === TP_V14_ADDITIVE_SCHEMA_CHECKSUM
+      ) {
+        return {
+          hasSlabDeliveryPk: String(v14Marker.name || "") === "tp_v14_additive_slab1",
+          ready: true,
+        };
+      }
+    } catch {}
 
-    let inspectResults = null;
-    if (typeof rawDb.batch === "function") {
-      try {
-        if (typeof countD1Subrequest === "function") countD1Subrequest();
-        const batchOut = await rawDb.batch(inspectStmts);
-        if (
-          Array.isArray(batchOut) &&
-          batchOut.length === inspectStmts.length &&
-          Array.isArray(batchOut[0]?.results)
-        ) {
-          inspectResults = batchOut;
-        }
-      } catch {}
-    }
-
+    // Single-query cold-start schema inspection: SQLite/D1 always updates sqlite_master.sql
+    // on ALTER TABLE ADD COLUMN, eliminating 9 redundant pragma_table_info statements per cold start.
     const existingObjects = new Set();
     const tableSqlMap = new Map();
+    const tableSqlNoLitMap = new Map();
     const tableColsMap = new Map();
 
-    if (inspectResults) {
-      for (const row of inspectResults[0]?.results || []) {
-        if (row?.name) {
-          const objName = String(row.name);
-          existingObjects.add(objName);
-          if (row.type === "table" && row.sql) {
-            tableSqlMap.set(objName, String(row.sql));
-          }
-        }
-      }
-      for (let i = 0; i < inspectTables.length; i++) {
-        const res = inspectResults[i + 1];
-        if (Array.isArray(res?.results) && res.results.length > 0) {
-          tableColsMap.set(
-            inspectTables[i],
-            new Set(res.results.map((c) => String(c?.name || "").toLowerCase()))
-          );
-        }
-      }
-    } else {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      const masterRes = await rawDb
-        .prepare("SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'index')")
-        .all();
-      for (const row of masterRes?.results || []) {
-        if (row?.name) {
-          const objName = String(row.name);
-          existingObjects.add(objName);
-          if (row.type === "table" && row.sql) {
-            tableSqlMap.set(objName, String(row.sql));
-          }
-        }
-      }
-      for (const tbl of inspectTables) {
-        if (typeof countD1Subrequest === "function") countD1Subrequest();
-        const colsRes = await rawDb.prepare(`PRAGMA table_info(${tbl})`).all();
-        if (Array.isArray(colsRes?.results) && colsRes.results.length > 0) {
-          tableColsMap.set(
-            tbl,
-            new Set(colsRes.results.map((c) => String(c?.name || "").toLowerCase()))
-          );
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const masterRes = await rawDb
+      .prepare("SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'index')")
+      .all();
+    for (const row of masterRes?.results || []) {
+      if (row?.name) {
+        const objName = String(row.name);
+        existingObjects.add(objName);
+        if (row.type === "table" && row.sql) {
+          const ddl = String(row.sql);
+          tableSqlMap.set(objName, ddl);
+          tableSqlNoLitMap.set(objName, ddl.replace(/'(?:''|[^'])*'/g, "''"));
         }
       }
     }
+    const tpV14TableHasCol = (tbl, col) => {
+      const colSet = tableColsMap.get(tbl);
+      if (colSet) return colSet.has(col.toLowerCase());
+      const ddlNoLit = tableSqlNoLitMap.get(tbl) || "";
+      if (!ddlNoLit) return false;
+      return new RegExp(`\\b${col}\\b`, "i").test(ddlNoLit);
+    };
 
-    const hasSlabDeliveryPk = Boolean(tableColsMap.get("active_delivery_chunks")?.has("slab_id"));
+    const hasSlabDeliveryPk = tpV14TableHasCol("active_delivery_chunks", "slab_id");
 
     const createTableDefs = [
       [
@@ -366,6 +361,11 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         "idx_device_revocations_user",
         null,
         `CREATE INDEX IF NOT EXISTS idx_device_revocations_user ON device_revocations (user_hash, device_id)`,
+      ],
+      [
+        "idx_user_devices_device_id",
+        "user_devices",
+        `CREATE INDEX IF NOT EXISTS idx_user_devices_device_id ON user_devices (device_id, user_hash, revoked_at)`,
       ],
       [
         "slabs",
@@ -417,6 +417,21 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         "idx_br_password_accounts_username",
         "br_password_accounts",
         `CREATE INDEX IF NOT EXISTS idx_br_password_accounts_username ON br_password_accounts (username_norm)`,
+      ],
+      [
+        "idx_guest_passes_created",
+        "guest_passes",
+        `CREATE INDEX IF NOT EXISTS idx_guest_passes_created ON guest_passes (created_at DESC)`,
+      ],
+      [
+        "idx_media_wishes_status_created",
+        "media_wishes",
+        `CREATE INDEX IF NOT EXISTS idx_media_wishes_status_created ON media_wishes (status, created_at DESC)`,
+      ],
+      [
+        "idx_media_wishes_created",
+        "media_wishes",
+        `CREATE INDEX IF NOT EXISTS idx_media_wishes_created ON media_wishes (created_at DESC)`,
       ],
     ];
 
@@ -536,13 +551,7 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
     ];
 
     for (const [tbl, col, sql] of additiveAlters) {
-      const colSet = tableColsMap.get(tbl);
-      if (colSet) {
-        if (colSet.has(col.toLowerCase())) continue;
-      } else {
-        const tblSql = tableSqlMap.get(tbl) || "";
-        if (!tblSql || new RegExp(`\\b${col}\\b`, "i").test(tblSql)) continue;
-      }
+      if (!tableSqlMap.has(tbl) || tpV14TableHasCol(tbl, col)) continue;
       try {
         if (typeof countD1Subrequest === "function") countD1Subrequest();
         await rawDb.prepare(sql).run();
@@ -550,6 +559,12 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         const errMsg = String(alterErr?.message || alterErr?.cause?.message || alterErr || "");
         if (!/duplicate column name/i.test(errMsg)) throw alterErr;
       }
+      let addedSet = tableColsMap.get(tbl);
+      if (!addedSet) {
+        addedSet = new Set();
+        tableColsMap.set(tbl, addedSet);
+      }
+      addedSet.add(col.toLowerCase());
     }
 
     const weSql = tableSqlMap.get("welcome_envelopes") || "";
@@ -559,7 +574,7 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
     if (needsWeBurnedRebuild || needsCcBurnedRebuild) {
       const rbStmts = [rawDb.prepare("PRAGMA defer_foreign_keys = ON")];
       if (needsWeBurnedRebuild) {
-        const hasStrict = /\bstrict_target\b/i.test(weSql) || Boolean(tableColsMap.get("welcome_envelopes")?.has("strict_target"));
+        const hasStrict = tpV14TableHasCol("welcome_envelopes", "strict_target");
         rbStmts.push(
           rawDb.prepare("DROP TABLE IF EXISTS welcome_envelopes_v4"),
           rawDb.prepare(
@@ -576,13 +591,12 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         );
       }
       if (needsCcBurnedRebuild) {
-        const ccCols = tableColsMap.get("club_cards");
-        const hasTier = /\bdevice_tier\b/i.test(ccSql) || Boolean(ccCols?.has("device_tier"));
-        const hasPaired = /\bpaired_card_id\b/i.test(ccSql) || Boolean(ccCols?.has("paired_card_id"));
-        const hasExp = /\bexpires_at_ms\b/i.test(ccSql) || Boolean(ccCols?.has("expires_at_ms"));
-        const hasMaxC = /\bmax_claims\b/i.test(ccSql) || Boolean(ccCols?.has("max_claims"));
-        const hasClaimsC = /\bclaims_count\b/i.test(ccSql) || Boolean(ccCols?.has("claims_count"));
-        const hasReqTg = /\brequire_telegram\b/i.test(ccSql) || Boolean(ccCols?.has("require_telegram"));
+        const hasTier = tpV14TableHasCol("club_cards", "device_tier");
+        const hasPaired = tpV14TableHasCol("club_cards", "paired_card_id");
+        const hasExp = tpV14TableHasCol("club_cards", "expires_at_ms");
+        const hasMaxC = tpV14TableHasCol("club_cards", "max_claims");
+        const hasClaimsC = tpV14TableHasCol("club_cards", "claims_count");
+        const hasReqTg = tpV14TableHasCol("club_cards", "require_telegram");
         rbStmts.push(
           rawDb.prepare("DROP TABLE IF EXISTS club_cards_v4"),
           rawDb.prepare(
@@ -614,7 +628,7 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         }
       }
     }
-    if (existingObjects.has("club_cards")) {
+    if (existingObjects.has("club_cards") && (needsCcBurnedRebuild || !existingObjects.has("idx_club_cards_paired"))) {
       try {
         if (typeof countD1Subrequest === "function") countD1Subrequest();
         await rawDb
@@ -635,6 +649,23 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         if (typeof countD1Subrequest === "function") countD1Subrequest();
         await rawDb
           .prepare("CREATE INDEX IF NOT EXISTS idx_club_cards_paired ON club_cards (paired_card_id, user_hash)")
+          .run();
+      } catch {}
+    }
+
+    if (existingObjects.has("schema_migrations")) {
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        await rawDb
+          .prepare(
+            "INSERT INTO schema_migrations (version, name, applied_at, checksum_sha256) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(version) DO UPDATE SET name = excluded.name, applied_at = excluded.applied_at, checksum_sha256 = excluded.checksum_sha256"
+          )
+          .bind(
+            TP_V14_ADDITIVE_SCHEMA_VERSION,
+            hasSlabDeliveryPk ? "tp_v14_additive_slab1" : "tp_v14_additive_slab0",
+            Date.now(),
+            TP_V14_ADDITIVE_SCHEMA_CHECKSUM
+          )
           .run();
       } catch {}
     }
@@ -1817,6 +1848,17 @@ async function tpV14HandleAdminBatchCas(request, url, env) {
 // 1b. Composite Keyset-Pagination for Sources & Catalog Sync
 // ============================================================================
 
+function tpV1BuildEdgeCacheKey(url, cachePath) {
+  const origin =
+    url && typeof url.origin === "string" && /^https?:\/\/[^/\s]+$/i.test(url.origin)
+      ? url.origin
+      : "https://internal.cache";
+  const cleanPath = String(cachePath || "").startsWith("/")
+    ? String(cachePath)
+    : `/${String(cachePath || "")}`;
+  return `${origin}/__tp_cache${cleanPath}`;
+}
+
 async function tpV14HandleSourcesSync(request, url, env, ctx) {
   if (!tpV1HasAnyAuthHeader(request)) {
     return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
@@ -1829,7 +1871,11 @@ async function tpV14HandleSourcesSync(request, url, env, ctx) {
   if (!caller) {
     return tpV1AuthRejectedResponse(request, url, env);
   }
-  if (caller.device_id && (await tpV14IsDeviceRevoked(rawDb, caller.device_id))) {
+  if (
+    caller.device_id &&
+    !caller.device_revocation_checked &&
+    (await tpV14IsDeviceRevoked(rawDb, caller.device_id))
+  ) {
     return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_REVOKED" }, 403);
   }
   if (caller.shadow_quarantine) {
@@ -1922,42 +1968,98 @@ async function tpV14HandleSourcesSync(request, url, env, ctx) {
   );
 
   const headEtag = `W/"tp1-src-${dbEpochId}-${catalogHeadRev}-head"`;
+  const canonicalEtag = `W/"tp1-src-${dbEpochId}-${catalogHeadRev}-${boundRev}-${boundMediaId || "_"}-${boundSeason}-${boundEpisode}-${effectiveLimit}"`;
+  const sourcesCacheKey = tpV1BuildEdgeCacheKey(
+    url,
+    `/srcsnap/${encodeURIComponent(dbEpochId)}/${catalogHeadRev}/${boundRev}/${encodeURIComponent(boundMediaId || "_")}/${boundSeason}/${boundEpisode}/${effectiveLimit}`
+  );
   const clientEpochParam = String(url.searchParams.get("db_epoch_id") || "").trim();
   const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
+  const normIfNoneMatch = ifNoneMatch.replace(/^W\//, "");
   const epochMatchesClient =
     (!clientEpochParam || clientEpochParam === dbEpochId) &&
     (!ifNoneMatch || ifNoneMatch.includes(`tp1-src-${dbEpochId}-`));
 
-  if (
+  const matchesHeadOrPageEtag =
     epochMatchesClient &&
-    catalogHeadRev > 0 &&
-    !hasCompositeCursor &&
-    sinceRevision >= catalogHeadRev
+    Boolean(ifNoneMatch) &&
+    (ifNoneMatch === headEtag ||
+      normIfNoneMatch === headEtag.replace(/^W\//, "") ||
+      ifNoneMatch === canonicalEtag ||
+      normIfNoneMatch === canonicalEtag.replace(/^W\//, ""));
+
+  if (
+    matchesHeadOrPageEtag ||
+    (epochMatchesClient &&
+      catalogHeadRev > 0 &&
+      !hasCompositeCursor &&
+      sinceRevision >= catalogHeadRev)
   ) {
     return new Response(null, {
       status: 304,
       headers: tpV1BuildHeaders(request, url, env, {
         "Cache-Control": "private, no-store",
-        "ETag": headEtag,
+        "ETag": matchesHeadOrPageEtag && (ifNoneMatch === canonicalEtag || normIfNoneMatch === canonicalEtag.replace(/^W\//, "")) ? canonicalEtag : headEtag,
         "X-DB-Epoch-Id": dbEpochId,
       }),
     });
   }
 
-  // Exact LIMIT + 1 composite keyset scan on idx_media_sources_revision (revision_id, media_id, season, episode)
+  // 1. Check Isolate-RAM Cache (0 D1 reads, 0 Cache API subrequests)
+  if (catalogHeadRev > 0 && typeof tpV1GetCatalogSnapRam === "function") {
+    const ramHit = tpV1GetCatalogSnapRam(sourcesCacheKey);
+    if (ramHit) {
+      return new Response(ramHit.jsonString, {
+        status: 200,
+        headers: tpV1BuildHeaders(request, url, env, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "private, no-store",
+          "ETag": ramHit.etag || canonicalEtag,
+          "X-DB-Epoch-Id": dbEpochId,
+        }),
+      });
+    }
+  }
+
+  // 2. Check Cloudflare Edge Cache (caches.default — 0 D1 reads across users/devices!)
+  const edgeCache =
+    catalogHeadRev > 0 && typeof caches !== "undefined" && caches?.default ? caches.default : null;
+  if (edgeCache) {
+    try {
+      const edgeHit = await edgeCache.match(sourcesCacheKey);
+      if (edgeHit) {
+        const cachedText = await edgeHit.text();
+        const edgeEtag = edgeHit.headers.get("ETag") || canonicalEtag;
+        if (typeof tpV1PutCatalogSnapRam === "function") {
+          tpV1PutCatalogSnapRam(sourcesCacheKey, cachedText, edgeEtag);
+        }
+        return new Response(cachedText, {
+          status: 200,
+          headers: tpV1BuildHeaders(request, url, env, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "private, no-store",
+            "ETag": edgeEtag,
+            "X-DB-Epoch-Id": dbEpochId,
+          }),
+        });
+      }
+    } catch {}
+  }
+
+  // 3. Exact LIMIT + 1 SQLite Row-Value Keyset Seek on idx_media_sources_revision (0 Temp B-Tree, ~200x fewer D1 reads!)
   const queryLimit = effectiveLimit + 1;
   if (typeof countD1Subrequest === "function") countD1Subrequest();
   const res =
     catalogHeadRev > 0
       ? await rawDb
           .prepare(
-            "SELECT revision_id, media_id, tmdb_id, season, episode, key_version, is_deleted, deleted_at, encrypted_sources_b64u, updated_at FROM media_sources WHERE ((revision_id > ?1) OR (revision_id = ?1 AND media_id > ?2) OR (revision_id = ?1 AND media_id = ?2 AND season > ?3) OR (revision_id = ?1 AND media_id = ?2 AND season = ?3 AND episode > ?4)) AND revision_id <= ?5 ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT ?6"
+            "SELECT revision_id, media_id, tmdb_id, season, episode, key_version, is_deleted, deleted_at, encrypted_sources_b64u, updated_at FROM media_sources WHERE (revision_id, media_id, season, episode) > (?1, ?2, ?3, ?4) AND revision_id <= ?5 ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT ?6"
           )
           .bind(boundRev, boundMediaId, boundSeason, boundEpisode, catalogHeadRev, queryLimit)
           .all()
       : await rawDb
           .prepare(
-            "SELECT revision_id, media_id, tmdb_id, season, episode, key_version, is_deleted, deleted_at, encrypted_sources_b64u, updated_at FROM media_sources WHERE (revision_id > ?1) OR (revision_id = ?1 AND media_id > ?2) OR (revision_id = ?1 AND media_id = ?2 AND season > ?3) OR (revision_id = ?1 AND media_id = ?2 AND season = ?3 AND episode > ?4) ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT ?5"
+            "SELECT revision_id, media_id, tmdb_id, season, episode, key_version, is_deleted, deleted_at, encrypted_sources_b64u, updated_at FROM media_sources WHERE (revision_id, media_id, season, episode) > (?1, ?2, ?3, ?4) ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT ?5"
           )
           .bind(boundRev, boundMediaId, boundSeason, boundEpisode, queryLimit)
           .all();
@@ -1996,34 +2098,61 @@ async function tpV14HandleSourcesSync(request, url, env, ctx) {
         cursor_episode: Math.max(0, boundEpisode),
       };
 
-  const pageEtag = hasMore
-    ? `W/"tp1-src-${dbEpochId}-${catalogHeadRev}-${boundRev}-${boundMediaId || "_"}-${boundSeason}-${boundEpisode}-${effectiveLimit}"`
-    : headEtag;
+  const pageEtag = hasMore ? canonicalEtag : headEtag;
+  const payloadObj = {
+    ok: true,
+    scope: "sources",
+    db_epoch_id: dbEpochId,
+    catalog_head_rev: catalogHeadRev,
+    head_etag: headEtag,
+    current_key_version: currentKeyVersion,
+    min_write_key_version: minWriteKeyVersion,
+    limit: effectiveLimit,
+    has_more: hasMore,
+    next_cursor: nextCursor,
+    items: pageRows,
+  };
+  const jsonString = JSON.stringify(payloadObj);
 
-  return tpV1JsonResponse(
-    request,
-    url,
-    env,
-    {
-      ok: true,
-      scope: "sources",
-      db_epoch_id: dbEpochId,
-      catalog_head_rev: catalogHeadRev,
-      head_etag: headEtag,
-      current_key_version: currentKeyVersion,
-      min_write_key_version: minWriteKeyVersion,
-      limit: effectiveLimit,
-      has_more: hasMore,
-      next_cursor: nextCursor,
-      items: pageRows,
-    },
-    200,
-    {
+  // Never cache empty stale deltas in RAM or Cloudflare caches.default (anti-cache-poisoning invariant)
+  const safeToCacheSourcesPage =
+    catalogHeadRev > 0 &&
+    pageRows.length > 0 &&
+    (!lastRow || lastRow.revision_id <= catalogHeadRev);
+
+  if (safeToCacheSourcesPage) {
+    if (typeof tpV1PutCatalogSnapRam === "function") {
+      tpV1PutCatalogSnapRam(sourcesCacheKey, jsonString, pageEtag);
+    }
+    if (edgeCache) {
+      const putPromise = edgeCache
+        .put(
+          sourcesCacheKey,
+          new Response(jsonString, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "public, max-age=86400",
+              "ETag": pageEtag,
+            },
+          })
+        )
+        .catch(() => {});
+      if (ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(putPromise);
+      }
+    }
+  }
+
+  return new Response(jsonString, {
+    status: 200,
+    headers: tpV1BuildHeaders(request, url, env, {
+      "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "private, no-store",
       "ETag": pageEtag,
       "X-DB-Epoch-Id": dbEpochId,
-    }
-  );
+    }),
+  });
 }
 
 // ============================================================================

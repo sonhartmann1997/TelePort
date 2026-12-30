@@ -102,17 +102,23 @@ from studio_modules.helpers_core import (  # noqa: E402, F401
     validate_https_url,
 )
 from studio_modules.helpers_diagnostics import (  # noqa: E402, F401
+    MAX_LOG_BUFFER_LINES,
+    REQUIRED_GITHUB_APK_SECRETS,
     SECONDARY_STEP_IDS,
     STEPS,
     STUDIO_CSS,
+    STUDIO_VERSION,
     bot_status_pill_info,
     build_admin_tma_boot_session_token,
+    build_redacted_diagnostic_report,
     channel_status_pill_info,
     check_telegram_webhook_live,
     check_vault_pubkey_against_worker,
     check_worker_health_live,
     classify_cli_http_warning,
+    classify_dropped_file_path,
     count_user_revocations_30d,
+    detect_local_auth_hints,
     device_status_bucket,
     device_status_pill_info,
     filter_cockpit_users_and_devices,
@@ -121,6 +127,11 @@ from studio_modules.helpers_diagnostics import (  # noqa: E402, F401
     invite_status_pill_info,
     is_orphan_br_placeholder,
     normalize_admin_pubkey_b64u,
+    normalize_color_scheme,
+    parse_gh_auth_status_output,
+    parse_gh_secret_names_output,
+    parse_wrangler_whoami_output,
+    pick_best_teleport_github_repo,
     platform_icon_and_label,
     proposal_status_pill_info,
     sort_cockpit_entries,
@@ -151,8 +162,15 @@ class TelePortSetupWindow(
 ):
     def __init__(self, app: Adw.Application):
         super().__init__(application=app, title=APP_NAME)
-        self.set_default_size(1000, 720)
         self.cfg = load_config()
+        try:
+            win_w = max(720, min(2400, int(self.cfg.get("window_width") or 1020)))
+            win_h = max(560, min(1600, int(self.cfg.get("window_height") or 740)))
+        except Exception:
+            win_w, win_h = 1020, 740
+        self.set_default_size(win_w, win_h)
+        if bool(self.cfg.get("window_maximized", False)):
+            self.maximize()
         self.running_task = False
         self._has_exact_progress = False
         self._proj_info: Dict[str, str] = {}
@@ -165,6 +183,18 @@ class TelePortSetupWindow(
         self._last_health_check_result: Optional[dict] = None
         self._last_d1_stats: Optional[dict] = None
         self._last_telegram_webhook_result: Optional[dict] = None
+        self._last_cf_auth_info: Optional[dict] = None
+        self._last_gh_auth_info: Optional[dict] = None
+        self._last_gh_remote_secrets: Optional[List[str]] = None
+        self._cf_auth_in_flight: bool = False
+        self._cf_auth_checked_once: bool = False
+        self._gh_status_in_flight: bool = False
+        self._gh_status_checked_once: bool = False
+        self._last_focus_hint_check_ts: float = 0.0
+        self._ampel_summary_text: str = "ungeprüft"
+        self._active_proc_lock = threading.Lock()
+        self._active_proc = None
+        self._task_cancel_event = threading.Event()
         self._adm_filter_status: str = "all"
         self._adm_sort_by: str = "last_active"
         self._adm_show_orphans: bool = False
@@ -197,10 +227,14 @@ class TelePortSetupWindow(
         self._adm_bot_lookup_timer_id: Optional[int] = None
         self._adm_bot_lookup_gen: int = 0
         self.connect("close-request", self._on_window_close_cleanup)
+        self.connect("notify::is-active", self._on_window_active_changed)
         self._install_css_provider()
+        self._apply_color_scheme(str(self.cfg.get("color_scheme") or "system"), persist=False)
+        self._install_window_actions()
 
-        root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        self.set_content(root_box)
+        self._root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.set_content(self._root_box)
+        root_box = self._root_box
 
         self.toast_overlay = Adw.ToastOverlay()
         self.toast_overlay.set_vexpand(True)
@@ -235,6 +269,28 @@ class TelePortSetupWindow(
 
         sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         sidebar_box.append(sidebar_scroll)
+
+        # Compact Cloud-Account Quick-Status Chips (Cloudflare & GitHub)
+        cloud_chip_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        cloud_chip_box.set_homogeneous(True)
+        cloud_chip_box.set_margin_start(8)
+        cloud_chip_box.set_margin_end(8)
+        self.sidebar_cf_chip = Gtk.Button(label="CF …")
+        self.sidebar_cf_chip.add_css_class("flat")
+        self.sidebar_cf_chip.add_css_class("tp-cloud-chip")
+        self.sidebar_cf_chip.add_css_class("tp-cloud-chip-muted")
+        self.sidebar_cf_chip.set_tooltip_text("Cloudflare-Anmeldestatus — klicken zum Öffnen")
+        self.sidebar_cf_chip.connect("clicked", lambda _b: self._go_to_step("cloudflare"))
+        self.sidebar_gh_chip = Gtk.Button(label="GH …")
+        self.sidebar_gh_chip.add_css_class("flat")
+        self.sidebar_gh_chip.add_css_class("tp-cloud-chip")
+        self.sidebar_gh_chip.add_css_class("tp-cloud-chip-muted")
+        self.sidebar_gh_chip.set_tooltip_text("GitHub-Anmeldestatus — klicken zum Öffnen")
+        self.sidebar_gh_chip.connect("clicked", lambda _b: self._go_to_step("github"))
+        cloud_chip_box.append(self.sidebar_cf_chip)
+        cloud_chip_box.append(self.sidebar_gh_chip)
+        sidebar_box.append(cloud_chip_box)
+
         self.sidebar_tools_btn = Gtk.ToggleButton(label="Setup & Werkzeuge ▸")
         self.sidebar_tools_btn.add_css_class("flat")
         self.sidebar_tools_btn.set_margin_start(8)
@@ -250,15 +306,31 @@ class TelePortSetupWindow(
         # --- Right Content Pane ---
         content_toolbar = Adw.ToolbarView()
         content_header = Adw.HeaderBar()
+        self.sidebar_toggle_btn = Gtk.Button(icon_name="sidebar-show-symbolic")
+        self.sidebar_toggle_btn.add_css_class("flat")
+        self.sidebar_toggle_btn.set_tooltip_text("Seitenleiste ein-/ausblenden")
+        self.sidebar_toggle_btn.set_visible(False)
+        self.sidebar_toggle_btn.connect("clicked", lambda _b: self.split_view.set_show_content(False))
+        content_header.pack_start(self.sidebar_toggle_btn)
+
         self.content_title = Adw.WindowTitle(title="Übersicht", subtitle="Dein aktueller Status auf einen Blick")
         content_header.set_title_widget(self.content_title)
-        self.header_all_green_btn = Gtk.Button(label="Prüfen")
-        self.header_all_green_btn.set_visible(False)
+
+        primary_menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic")
+        primary_menu_btn.set_tooltip_text("Hauptmenü (Design, Diagnose, Tastenkürzel, Über)")
+        primary_menu_btn.set_menu_model(self._build_primary_menu())
+        content_header.pack_end(primary_menu_btn)
+
+        self.header_all_green_btn = Gtk.Button(icon_name="view-refresh-symbolic")
+        self.header_all_green_btn.add_css_class("flat")
+        self.header_all_green_btn.set_tooltip_text("Status & Cloud-Konten prüfen (Strg+R)")
         self.header_all_green_btn.connect("clicked", self._on_header_all_green_clicked)
+        content_header.pack_end(self.header_all_green_btn)
+
         init_expert = bool(self.cfg.get("expert_mode", False))
         self.expert_mode_btn = Gtk.ToggleButton(label="Erweitert")
         self.expert_mode_btn.add_css_class("flat")
-        self.expert_mode_btn.set_tooltip_text("Zeigt oder versteckt Profi-Werkzeuge")
+        self.expert_mode_btn.set_tooltip_text("Zeigt oder versteckt Profi-Werkzeuge (Strg+E)")
         self.expert_mode_btn.set_active(init_expert)
         self.expert_mode_btn.connect("toggled", self._on_toggle_expert_mode)
         content_header.pack_end(self.expert_mode_btn)
@@ -266,6 +338,16 @@ class TelePortSetupWindow(
         self.spinner.set_visible(False)
         content_header.pack_end(self.spinner)
         content_toolbar.add_top_bar(content_header)
+
+        # Responsive Libadwaita breakpoint for narrow/split-screen windows
+        if hasattr(Adw, "Breakpoint") and hasattr(self, "add_breakpoint"):
+            try:
+                bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 780sp"))
+                bp.add_setter(self.split_view, "collapsed", True)
+                bp.add_setter(self.sidebar_toggle_btn, "visible", True)
+                self.add_breakpoint(bp)
+            except Exception:
+                pass
 
         self.vault_mismatch_banner = Adw.Banner()
         self.vault_mismatch_banner.set_title(GLib.markup_escape_text("Lokaler Schlüssel weicht vom Server ab"))
@@ -305,16 +387,31 @@ class TelePortSetupWindow(
 
         # Restore saved expert_mode preference (defaults to calm everyday view)
         self._apply_expert_mode(init_expert)
+        self._install_file_drop_target()
         self.sidebar_list.select_row(self._sidebar_rows["start"])
         self._load_all_fields_from_vault()
         self._refresh_autofill_status()
-        self.append_log("TelePort Setup Studio gestartet. Gespeicherte Tresor-Daten wurden automatisch geladen.")
+        self._apply_local_auth_hints_sync()
+        self.append_log(f"TelePort Setup Studio v{STUDIO_VERSION} gestartet. Gespeicherte Tresor-Daten wurden automatisch geladen.")
         GLib.timeout_add(450, self._schedule_silent_vault_sync_check)
+        GLib.timeout_add(650, self._schedule_startup_cloud_auth_checks)
 
 
 class TelePortSetupApplication(Adw.Application):
     def __init__(self) -> None:
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+
+    def do_startup(self) -> None:
+        Adw.Application.do_startup(self)
+        self.set_accels_for_action("win.refresh-all", ["<Primary>r", "F5"])
+        self.set_accels_for_action("win.toggle-log", ["<Primary>l"])
+        self.set_accels_for_action("win.toggle-expert", ["<Primary>e"])
+        self.set_accels_for_action("win.copy-log", ["<Primary><Shift>c"])
+        self.set_accels_for_action("win.show-shortcuts", ["<Primary>question"])
+        self.set_accels_for_action("win.go-start", ["<Primary>1"])
+        self.set_accels_for_action("win.go-import", ["<Primary>2"])
+        self.set_accels_for_action("win.go-admin", ["<Primary>3"])
+        self.set_accels_for_action("win.quit", ["<Primary>q"])
 
     def do_activate(self) -> None:
         win = self.props.active_window
