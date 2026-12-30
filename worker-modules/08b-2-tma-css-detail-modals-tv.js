@@ -2657,7 +2657,7 @@
         align-items: center;
         justify-content: space-between;
         gap: 12px;
-        max-width: min(94vw, 820px);
+        max-width: min(calc(100vw - 384px), 820px);
         min-height: 38px;
         max-height: 46px;
         padding: 6px 14px;
@@ -2806,6 +2806,10 @@
         letter-spacing: 0.15px;
       }
       @media (max-width: 780px) {
+        .catalog-focus-info-bar {
+          bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+          max-width: 94vw;
+        }
         .cfi-divider,
         .cfi-hints {
           display: none;
