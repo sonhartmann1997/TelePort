@@ -314,6 +314,7 @@
               kdfSaltB64u: zkBundle.kdfSaltB64u,
               authProofB64u: zkBundle.authProofB64u,
               encryptedVaultEnvelopeB64u: zkBundle.encryptedVaultEnvelopeB64u,
+              vaultKeyVersion: zkBundle.vaultKeyVersion,
               ...(currentAuthProofB64u ? { currentAuthProofB64u } : {})
             };
           }

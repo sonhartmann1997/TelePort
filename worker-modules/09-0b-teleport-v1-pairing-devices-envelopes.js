@@ -859,8 +859,8 @@
 
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const dirSql = includeAll
-        ? "SELECT u.user_hash, u.role, u.status, u.is_vip, u.created_at AS user_created_at, (SELECT COUNT(1) FROM recovery_vaults rv WHERE rv.user_hash = u.user_hash) AS has_vault, (SELECT COUNT(1) FROM br_password_accounts bpa WHERE bpa.user_hash = u.user_hash) AS has_br_pw, d.device_id, d.platform, d.device_name, d.device_tier, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.reg_mac_b64u, d.revoked_by_admin, d.revoked_at, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM device_revocations dr WHERE dr.device_id = d.device_id) AS is_banned_globally, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key, (SELECT COALESCE(MAX(k2.key_version), 0) FROM key_envelopes k2 WHERE k2.user_hash = u.user_hash AND (k2.device_id = d.device_id OR k2.device_id = '*') AND k2.status = 'active') AS max_envelope_key_version FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash ORDER BY u.created_at ASC, (d.revoked_at IS NOT NULL) ASC, d.last_seen_at DESC"
-        : "SELECT u.user_hash, u.role, u.status, u.is_vip, u.created_at AS user_created_at, (SELECT COUNT(1) FROM recovery_vaults rv WHERE rv.user_hash = u.user_hash) AS has_vault, (SELECT COUNT(1) FROM br_password_accounts bpa WHERE bpa.user_hash = u.user_hash) AS has_br_pw, d.device_id, d.platform, d.device_name, d.device_tier, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.reg_mac_b64u, d.revoked_by_admin, d.revoked_at, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM device_revocations dr WHERE dr.device_id = d.device_id) AS is_banned_globally, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key, (SELECT COALESCE(MAX(k2.key_version), 0) FROM key_envelopes k2 WHERE k2.user_hash = u.user_hash AND (k2.device_id = d.device_id OR k2.device_id = '*') AND k2.status = 'active') AS max_envelope_key_version FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.revoked_at IS NULL WHERE u.status = 'active' ORDER BY u.created_at ASC";
+        ? "SELECT u.user_hash, u.role, u.status, u.is_vip, u.created_at AS user_created_at, (SELECT COUNT(1) FROM recovery_vaults rv WHERE rv.user_hash = u.user_hash) AS has_vault, (SELECT COUNT(1) FROM br_password_accounts bpa WHERE bpa.user_hash = u.user_hash) AS has_br_pw, d.device_id, d.platform, d.device_name, d.device_tier, COALESCE(d.onboarded_key_version, 0) AS onboarded_key_version, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.reg_mac_b64u, d.revoked_by_admin, d.revoked_at, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM device_revocations dr WHERE dr.device_id = d.device_id) AS is_banned_globally, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key, (SELECT COALESCE(MAX(k2.key_version), 0) FROM key_envelopes k2 WHERE k2.user_hash = u.user_hash AND (k2.device_id = d.device_id OR k2.device_id = '*') AND k2.status = 'active') AS max_envelope_key_version FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash ORDER BY u.created_at ASC, (d.revoked_at IS NOT NULL) ASC, d.last_seen_at DESC"
+        : "SELECT u.user_hash, u.role, u.status, u.is_vip, u.created_at AS user_created_at, (SELECT COUNT(1) FROM recovery_vaults rv WHERE rv.user_hash = u.user_hash) AS has_vault, (SELECT COUNT(1) FROM br_password_accounts bpa WHERE bpa.user_hash = u.user_hash) AS has_br_pw, d.device_id, d.platform, d.device_name, d.device_tier, COALESCE(d.onboarded_key_version, 0) AS onboarded_key_version, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.reg_mac_b64u, d.revoked_by_admin, d.revoked_at, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM device_revocations dr WHERE dr.device_id = d.device_id) AS is_banned_globally, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key, (SELECT COALESCE(MAX(k2.key_version), 0) FROM key_envelopes k2 WHERE k2.user_hash = u.user_hash AND (k2.device_id = d.device_id OR k2.device_id = '*') AND k2.status = 'active') AS max_envelope_key_version FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.revoked_at IS NULL WHERE u.status = 'active' ORDER BY u.created_at ASC";
       const rowsRes = await rawDb.prepare(dirSql).bind(currentKeyVer).all();
 
       const usersMap = new Map();
@@ -882,7 +882,10 @@
           const revokedAt = r.revoked_at != null ? Number(r.revoked_at) : null;
           const isRevoked = revokedAt !== null && revokedAt > 0;
           const isBannedGlobally = Number(r.is_banned_globally || 0) > 0;
-          const missingCurrentKey = !isRevoked && Number(r.has_current_key || 0) === 0;
+          const onboardedKv = Math.max(0, Number(r.onboarded_key_version || 0));
+          const maxEnvelopeKv = Math.max(Number(r.max_envelope_key_version || 0), onboardedKv);
+          const hasCurrentKeyNow = Number(r.has_current_key || 0) > 0 || onboardedKv >= currentKeyVer;
+          const missingCurrentKey = !isRevoked && !hasCurrentKeyNow;
           const devObj = {
             device_id: r.device_id,
             platform: r.platform,
@@ -898,7 +901,8 @@
             is_banned_globally: isBannedGlobally,
             last_seen_at: Number(r.last_seen_at || 0),
             created_at: Number(r.created_at || r.last_seen_at || 0),
-            max_envelope_key_version: Number(r.max_envelope_key_version || 0),
+            onboarded_key_version: onboardedKv,
+            max_envelope_key_version: maxEnvelopeKv,
             missing_current_key: missingCurrentKey,
             has_current_key_envelope: !isRevoked && !missingCurrentKey,
           };

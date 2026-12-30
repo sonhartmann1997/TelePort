@@ -1734,7 +1734,7 @@ class SetupActionsMixin:
         }
         if is_valid_github_repo(gh_repo):
             vars_map["APK_GITHUB_REPO"] = gh_repo
-            vars_map["APK_DOWNLOAD_URL"] = f"https://github.com/{gh_repo}/releases/latest/download/TelePort-Universal.apk"
+            vars_map["APK_DOWNLOAD_URL"] = f"https://github.com/{gh_repo}/releases/download/latest-apk/TelePort-Universal.apk"
         return {k: v for k, v in vars_map.items() if v != ""}
 
     def _detect_github_repo_via_gh_quiet(self, repo_dir: str, current_user: str = "") -> str:
@@ -1935,7 +1935,7 @@ class SetupActionsMixin:
                 vars_map["APK_VERSION"] = eff_apk_ver
             if is_valid_github_repo(eff_gh):
                 vars_map["APK_GITHUB_REPO"] = eff_gh
-                vars_map["APK_DOWNLOAD_URL"] = f"https://github.com/{eff_gh}/releases/latest/download/TelePort-Universal.apk"
+                vars_map["APK_DOWNLOAD_URL"] = f"https://github.com/{eff_gh}/releases/download/latest-apk/TelePort-Universal.apk"
             if sync_wrangler_vars(repo_dir, vars_map):
                 self.append_log("wrangler.jsonc automatisch aktualisiert: " + ", ".join(sorted(vars_map.keys())))
                 filled.append("wrangler.jsonc")

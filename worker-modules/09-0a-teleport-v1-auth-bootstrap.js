@@ -2573,15 +2573,21 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         ? 1
         : 0;
 
-    // Enforce 4-device limit before and inside atomic D1 batch
+    // Enforce 4-device limit and cryptographic Split-Brain guard before and inside atomic D1 batch
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const quotaRow = await rawDb
       .prepare(
-        "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) AS target_active, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id NOT IN (SELECT device_id FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL)) AS incoming_active, (SELECT COUNT(1) FROM club_cards WHERE user_hash = ?2 AND status = 'active' AND (max_claims = 0 OR max_claims > 1)) AS multi_claim_cards, (SELECT COUNT(1) FROM club_cards WHERE user_hash = ?2 AND status = 'active' AND max_claims > 1) AS explicit_shared_cards, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id != ?3) AS other_br_devices"
+        "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) AS target_active, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id NOT IN (SELECT device_id FROM user_devices WHERE user_hash = ?2)) AS target_other_devs, (SELECT COUNT(1) FROM recovery_vaults WHERE user_hash = ?1) AS target_has_vault, (SELECT COUNT(1) FROM key_envelopes WHERE user_hash = ?1) AS target_has_envelopes, (SELECT COUNT(1) FROM br_password_accounts WHERE user_hash = ?1) AS target_has_br_pw, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id NOT IN (SELECT device_id FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL)) AS incoming_active, (SELECT COUNT(1) FROM club_cards WHERE user_hash = ?2 AND status = 'active' AND (max_claims = 0 OR max_claims > 1)) AS multi_claim_cards, (SELECT COUNT(1) FROM club_cards WHERE user_hash = ?2 AND status = 'active' AND max_claims > 1) AS explicit_shared_cards, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id != ?3) AS other_br_devices"
       )
       .bind(tgUserHash, brUserHash, deviceId)
       .first();
     const targetActiveCnt = Number(quotaRow?.target_active || 0);
+    const targetOtherDevsCnt = Number(quotaRow?.target_other_devs || 0);
+    const targetAlreadyInitialized =
+      targetOtherDevsCnt > 0 ||
+      Number(quotaRow?.target_has_vault || 0) > 0 ||
+      Number(quotaRow?.target_has_envelopes || 0) > 0 ||
+      Number(quotaRow?.target_has_br_pw || 0) > 0;
     const incomingActiveCnt = Number(quotaRow?.incoming_active || 0);
     const otherBrDevicesCnt = Number(quotaRow?.other_br_devices || 0);
     const multiClaimCardsCnt = Number(quotaRow?.multi_claim_cards || 0);
@@ -2614,9 +2620,28 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         403
       );
     }
+    if (targetAlreadyInitialized) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "TARGET_ACCOUNT_ALREADY_INITIALIZED",
+          requires_live_pairing: true,
+          message: "Dieses Telegram-Konto ist bereits auf einem anderen Gerät eingerichtet. Bitte kopple dieses Gerät stattdessen über dein bestehendes Hauptgerät (QR oder 6-Ziffern-Code), damit kein Schlüssel-Konflikt entsteht.",
+        },
+        409
+      );
+    }
+
+    const linkRegMac =
+      typeof tpV14IsValidRegMacB64u === "function" && tpV14IsValidRegMacB64u(body?.reg_mac_b64u)
+        ? String(body.reg_mac_b64u).trim()
+        : "";
 
     // Single atomic DB.batch([...]): ensure target allowed_users (preserving admin role),
-    // migrate user_devices + key_envelopes + club_cards + welcome_envelopes target_user_hash,
+    // migrate user_devices + key_envelopes + club_cards + welcome_envelopes/live_pairing_tickets target_user_hash,
     // and delete empty br_ placeholder from allowed_users.
     const linkTx = await tpV1RunD1BatchWithRetry(rawDb, [
       rawDb
@@ -2634,9 +2659,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         ),
       rawDb
         .prepare(
-          "UPDATE user_devices SET user_hash = ?1, last_seen_at = CASE WHEN device_id = ?3 THEN ?4 ELSE last_seen_at END WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'active') AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?2 AND status = 'active') AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?2 AND device_id = ?3 AND revoked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?3) AND NOT EXISTS (SELECT 1 FROM club_cards WHERE user_hash = ?2 AND status = 'active' AND max_claims > 1) AND NOT (EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id != ?3) AND EXISTS (SELECT 1 FROM club_cards WHERE user_hash = ?2 AND status = 'active' AND (max_claims = 0 OR max_claims > 1))) AND ((SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) + (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id NOT IN (SELECT device_id FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL))) <= ?5"
+          "UPDATE user_devices SET user_hash = ?1, reg_mac_b64u = CASE WHEN device_id = ?3 AND device_tier = 'trusted' AND platform != 'android_tv' AND ?6 != '' THEN ?6 ELSE reg_mac_b64u END, last_seen_at = CASE WHEN device_id = ?3 THEN ?4 ELSE last_seen_at END WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'active') AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?2 AND status = 'active') AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?2 AND device_id = ?3 AND revoked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?3) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id NOT IN (SELECT device_id FROM user_devices WHERE user_hash = ?2)) AND NOT EXISTS (SELECT 1 FROM recovery_vaults WHERE user_hash = ?1) AND NOT EXISTS (SELECT 1 FROM key_envelopes WHERE user_hash = ?1) AND NOT EXISTS (SELECT 1 FROM br_password_accounts WHERE user_hash = ?1) AND NOT EXISTS (SELECT 1 FROM club_cards WHERE user_hash = ?2 AND status = 'active' AND max_claims > 1) AND NOT (EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id != ?3) AND EXISTS (SELECT 1 FROM club_cards WHERE user_hash = ?2 AND status = 'active' AND (max_claims = 0 OR max_claims > 1))) AND ((SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) + (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id NOT IN (SELECT device_id FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL))) <= ?5"
         )
-        .bind(tgUserHash, brUserHash, deviceId, now, TP_V1_MAX_ACTIVE_DEVICES),
+        .bind(tgUserHash, brUserHash, deviceId, now, TP_V1_MAX_ACTIVE_DEVICES, linkRegMac),
       rawDb
         .prepare(
           "INSERT INTO key_envelopes (user_hash, device_id, key_version, status, wrapped_app_key_b64u, updated_at, created_at) SELECT ?1, k.device_id, k.key_version, k.status, k.wrapped_app_key_b64u, ?3, k.created_at FROM key_envelopes k WHERE k.user_hash = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?4 AND revoked_at IS NULL) ON CONFLICT(user_hash, device_id, key_version) DO UPDATE SET status = excluded.status, wrapped_app_key_b64u = excluded.wrapped_app_key_b64u, updated_at = excluded.updated_at"
@@ -2655,6 +2680,11 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       rawDb
         .prepare(
           "UPDATE welcome_envelopes SET target_user_hash = ?1 WHERE target_user_hash = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NULL)"
+        )
+        .bind(tgUserHash, brUserHash, deviceId),
+      rawDb
+        .prepare(
+          "UPDATE live_pairing_tickets SET target_user_hash = ?1 WHERE target_user_hash = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NULL)"
         )
         .bind(tgUserHash, brUserHash, deviceId),
       rawDb

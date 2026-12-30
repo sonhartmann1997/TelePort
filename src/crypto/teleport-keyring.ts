@@ -949,9 +949,75 @@ export class TelePortClientKeyring {
     return /^br_[0-9a-f]{24,32}$/i.test(String(userHash || '').trim());
   }
 
+  public getMigratedFromUserHash(): string {
+    return String(this.meta.migrated_from_user_hash || '').trim();
+  }
+
+  private async computeOptionalDeviceRegMacB64u(dev: TeleportDeviceKeys): Promise<string> {
+    if (
+      dev.platform === 'android_tv' ||
+      this.meta.device_tier === 'leaf' ||
+      !this.userPsk ||
+      this.userPsk.byteLength !== 32
+    ) {
+      return '';
+    }
+    const pinnedAdminPub = String(this.meta.pinned_admin_ed25519_pubkey || '').trim();
+    if (!pinnedAdminPub || !/^[A-Za-z0-9_-]{43}$/.test(pinnedAdminPub)) {
+      return '';
+    }
+    try {
+      return await computeInviteRegMacB64u({
+        userPsk32: this.userPsk,
+        deviceId: dev.device_id,
+        devicePubKeyB64u: dev.ed25519_pub_b64u,
+        deviceEncPubKeyB64u: dev.x25519_pub_b64u,
+        adminEd25519PubKeyB64u: pinnedAdminPub,
+      });
+    } catch {
+      return '';
+    }
+  }
+
+  private async resyncRecoveryAndEscrowAfterAccountLink(): Promise<void> {
+    const tg = getTelegramWebApp();
+    if (tg?.CloudStorage) {
+      const synced = await this.syncTelegramTwoVaultRecoveryIfPossible().catch(() => false);
+      if (synced) return;
+    }
+    if (
+      !this.hasUserPrivateKey() ||
+      !this.userPrivateKey ||
+      this.userPrivateKey.byteLength !== 32 ||
+      !this.meta.user_hash ||
+      !this.meta.admin_escrow_x25519_pubkey ||
+      !this.meta.pinned_admin_ed25519_pubkey
+    ) {
+      return;
+    }
+    try {
+      const esc = await sealUserKeyEscrowV1({
+        userKeyB64u: bytesToBase64Url(this.userPrivateKey),
+        userHash: this.meta.user_hash,
+        adminEscrowX25519PubB64u: this.meta.admin_escrow_x25519_pubkey,
+        adminEd25519PubKeyB64u: this.meta.pinned_admin_ed25519_pubkey,
+        keyVersion: 1,
+      });
+      await this.fetchWithKeyringAuth('/api/v1/recovery/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          escrow_user_key_b64u: esc.envelopeB64u,
+        }),
+      });
+    } catch {
+      // Optional background escrow re-seal must never disrupt user session
+    }
+  }
+
   private parseTp1sTokenPayload(
     token: string
-  ): { uh?: string; role?: string; exp?: number; guest?: boolean; is_guest?: boolean; gp?: string } | null {
+  ): { uh?: string; u?: string; role?: string; r?: string; exp?: number; guest?: boolean; is_guest?: boolean; gp?: string } | null {
     const clean = String(token || '').trim();
     if (!clean.startsWith('tp1s.')) return null;
     const parts = clean.split('.');
@@ -960,7 +1026,9 @@ export class TelePortClientKeyring {
       const jsonStr = new TextDecoder().decode(base64UrlToBytes(parts[1]));
       const parsed = JSON.parse(jsonStr) as {
         uh?: string;
+        u?: string;
         role?: string;
+        r?: string;
         exp?: number;
         guest?: boolean;
         is_guest?: boolean;
@@ -976,7 +1044,7 @@ export class TelePortClientKeyring {
     const payload = this.parseTp1sTokenPayload(this.sessionToken);
     if (!payload || payload.guest || payload.is_guest) return false;
     if (typeof payload.gp === 'string' && payload.gp.trim().length > 0) return false;
-    const uh = String(payload.uh || '').trim();
+    const uh = String(payload.uh || payload.u || '').trim();
     if (!uh || this.isBrowserPlaceholderUserHash(uh)) return false;
     const exp = Number(payload.exp || 0);
     return Number.isFinite(exp) && exp > this.getServerNowMs() + 30_000;
@@ -1008,6 +1076,7 @@ export class TelePortClientKeyring {
       return { ok: false, error: 'MISSING_TELEGRAM_PROOF' };
     }
 
+    const regMacB64u = await this.computeOptionalDeviceRegMacB64u(dev);
     const bodyObj: Record<string, string> = {};
     if (initData) bodyObj.init_data = initData;
     if (webSessionToken && !webSessionToken.startsWith('tp1s.')) {
@@ -1015,6 +1084,9 @@ export class TelePortClientKeyring {
     }
     if (nonBrSessionToken && nonBrSessionToken.startsWith('tp1s.')) {
       bodyObj.session_token = nonBrSessionToken;
+    }
+    if (regMacB64u) {
+      bodyObj.reg_mac_b64u = regMacB64u;
     }
     const bodyStr = JSON.stringify(bodyObj);
     const devAuthHdrs = this.buildPureBrowserDeviceAuthHeaders(
@@ -1069,13 +1141,31 @@ export class TelePortClientKeyring {
 
     const previousUserHash = this.meta.user_hash;
     this.meta.user_hash = data.user_hash;
+    if (previousUserHash && previousUserHash !== data.user_hash) {
+      this.meta.migrated_from_user_hash = previousUserHash;
+    }
     if (data.role) {
       this.meta.role = data.role;
     }
     if (typeof data.is_vip === 'boolean') {
       this.meta.is_vip = data.is_vip;
     }
+    if (
+      dev.platform !== 'android_tv' &&
+      this.meta.device_tier !== 'leaf' &&
+      this.userPsk &&
+      this.userPsk.byteLength === 32
+    ) {
+      const nextDevicePsk = await deriveDevicePsk(this.userPsk, data.user_hash, dev.device_id);
+      if (this.devicePsk && this.devicePsk !== nextDevicePsk) {
+        this.devicePsk.fill(0);
+      }
+      this.devicePsk = nextDevicePsk;
+    }
     this.deviceRegisteredOnServer = true;
+    if (regMacB64u) {
+      this.deviceHasRegMacOnServer = true;
+    }
     this.listDevicesCache = null;
     this.vaultConfigCache = null;
     this.envelopesTtlCache = null;
@@ -1088,6 +1178,7 @@ export class TelePortClientKeyring {
       user_hash: data.user_hash,
       role: this.meta.role,
     });
+    void this.resyncRecoveryAndEscrowAfterAccountLink().catch(() => {});
 
     return {
       ok: true,
@@ -1136,6 +1227,7 @@ export class TelePortClientKeyring {
   private async resetKeysForAccountSwitch(nextUserHash = ''): Promise<void> {
     this.zeroizeUserAndAppKeys();
     this.meta.user_hash = String(nextUserHash || '').trim();
+    this.meta.migrated_from_user_hash = undefined;
     this.meta.role = 'member';
     this.meta.is_vip = false;
     this.meta.device_tier = undefined;
@@ -1273,6 +1365,7 @@ export class TelePortClientKeyring {
       highest_seen_key_version: 0,
       user_key_version: 1,
       user_hash: '',
+      migrated_from_user_hash: undefined,
       role: 'member',
       is_vip: false,
       device_tier: undefined,
@@ -2968,6 +3061,7 @@ export class TelePortClientKeyring {
 
     const token = data.session_token || data.sessionToken || '';
     let linkedFromBr = false;
+    let linkBrFailError = '';
     if (
       data.user_hash &&
       this.isBrowserPlaceholderUserHash(this.meta.user_hash) &&
@@ -2986,7 +3080,12 @@ export class TelePortClientKeyring {
           data.role = linkRes.role;
         }
         data.device_registered = true;
+        if (this.deviceHasRegMacOnServer === true) {
+          data.device_has_reg_mac = true;
+        }
         data.needs_bootstrap = false;
+      } else if (linkRes?.error) {
+        linkBrFailError = String(linkRes.error).trim();
       }
     }
 
@@ -3010,8 +3109,8 @@ export class TelePortClientKeyring {
     if (data.user_hash && !linkedFromBr) {
       if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
         if (this.isBrowserPlaceholderUserHash(this.meta.user_hash) && !this.isBrowserPlaceholderUserHash(data.user_hash)) {
-          // Do NOT silently wipe working br_ keys when automatic link-telegram failed (e.g. 409 shared card or 403 quota)
-          return { ok: false, mode: 'tma', bootstrap_error_code: 'LINK_TELEGRAM_FAILED' };
+          // Do NOT silently wipe working br_ keys when automatic link-telegram failed (e.g. 409 split-brain / shared card or 403 quota)
+          return { ok: false, mode: 'tma', bootstrap_error_code: linkBrFailError || 'LINK_TELEGRAM_FAILED' };
         }
         await this.resetKeysForAccountSwitch(data.user_hash);
       } else {
@@ -3234,6 +3333,7 @@ export class TelePortClientKeyring {
 
     const token = data.session_token || data.sessionToken || '';
     let linkedFromBr = false;
+    let linkBrFailError = '';
     if (
       data.user_hash &&
       this.isBrowserPlaceholderUserHash(this.meta.user_hash) &&
@@ -3252,7 +3352,12 @@ export class TelePortClientKeyring {
           data.role = linkRes.role;
         }
         data.device_registered = true;
+        if (this.deviceHasRegMacOnServer === true) {
+          data.device_has_reg_mac = true;
+        }
         data.needs_bootstrap = false;
+      } else if (linkRes?.error) {
+        linkBrFailError = String(linkRes.error).trim();
       }
     }
 
@@ -3276,8 +3381,8 @@ export class TelePortClientKeyring {
     if (data.user_hash && !linkedFromBr) {
       if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
         if (this.isBrowserPlaceholderUserHash(this.meta.user_hash) && !this.isBrowserPlaceholderUserHash(data.user_hash)) {
-          // Do NOT silently wipe working br_ keys when automatic link-telegram failed (e.g. 409 shared card or 403 quota)
-          return { ok: false, mode: 'tma', bootstrap_error_code: 'LINK_TELEGRAM_FAILED' };
+          // Do NOT silently wipe working br_ keys when automatic link-telegram failed (e.g. 409 split-brain / shared card or 403 quota)
+          return { ok: false, mode: 'tma', bootstrap_error_code: linkBrFailError || 'LINK_TELEGRAM_FAILED' };
         }
         await this.resetKeysForAccountSwitch(data.user_hash);
       } else {
@@ -4425,10 +4530,24 @@ export class TelePortClientKeyring {
     const dev = await this.ensureDeviceKeypair();
     const userHash = this.meta.user_hash;
     if (!userHash) return result;
+    const migratedFromUh =
+      this.getMigratedFromUserHash() && this.getMigratedFromUserHash() !== userHash
+        ? this.getMigratedFromUserHash()
+        : '';
 
-    if (!this.devicePsk && this.userPsk && dev.device_id) {
+    if (
+      this.userPsk &&
+      this.userPsk.byteLength === 32 &&
+      dev.device_id &&
+      dev.platform !== 'android_tv' &&
+      this.meta.device_tier !== 'leaf'
+    ) {
       try {
-        this.devicePsk = await deriveDevicePsk(this.userPsk, userHash, dev.device_id);
+        const expectedDevPsk = await deriveDevicePsk(this.userPsk, userHash, dev.device_id);
+        if (this.devicePsk && this.devicePsk !== expectedDevPsk) {
+          this.devicePsk.fill(0);
+        }
+        this.devicePsk = expectedDevPsk;
       } catch (_pskErr) {}
     }
 
@@ -4439,15 +4558,39 @@ export class TelePortClientKeyring {
           ? opts?.pairPsk ?? this.pendingPairPsk
           : this.devicePsk;
       try {
-        const unwrapped = await unwrapKeyForDeviceX25519Auto({
-          wrappedKeyB64u: wrappedUserKeyB64u,
-          recipientEncPrivKey: this.getDeviceX25519PrivKey(),
-          activePsk: activePskForUser,
-          requireV2: Boolean(opts?.requireV2 || (activePskForUser && activePskForUser.byteLength === 32)),
-          userHash,
-          deviceId: dev.device_id,
-          keySlot: userSlot,
-        });
+        let unwrapped: { version: 1 | 2; plaintext: Uint8Array };
+        let unwrappedViaMigratedAad = false;
+        try {
+          unwrapped = await unwrapKeyForDeviceX25519Auto({
+            wrappedKeyB64u: wrappedUserKeyB64u,
+            recipientEncPrivKey: this.getDeviceX25519PrivKey(),
+            activePsk: activePskForUser,
+            requireV2: Boolean(opts?.requireV2 || (activePskForUser && activePskForUser.byteLength === 32)),
+            userHash,
+            deviceId: dev.device_id,
+            keySlot: userSlot,
+          });
+        } catch (primaryUserKeyErr) {
+          if (!migratedFromUh || userSlot === 'pair-user') throw primaryUserKeyErr;
+          let fallbackUserPsk: Uint8Array | null = null;
+          try {
+            if (this.userPsk && this.userPsk.byteLength === 32 && dev.device_id) {
+              fallbackUserPsk = await deriveDevicePsk(this.userPsk, migratedFromUh, dev.device_id);
+            }
+            unwrapped = await unwrapKeyForDeviceX25519Auto({
+              wrappedKeyB64u: wrappedUserKeyB64u,
+              recipientEncPrivKey: this.getDeviceX25519PrivKey(),
+              activePsk: fallbackUserPsk,
+              requireV2: Boolean(opts?.requireV2 || (fallbackUserPsk && fallbackUserPsk.byteLength === 32)),
+              userHash: migratedFromUh,
+              deviceId: dev.device_id,
+              keySlot: userSlot,
+            });
+            unwrappedViaMigratedAad = true;
+          } finally {
+            fallbackUserPsk?.fill(0);
+          }
+        }
         if (unwrapped.version === 2) {
           try {
             const decoded = decodeWrappedUserKeyPayload(unwrapped.plaintext);
@@ -4469,10 +4612,6 @@ export class TelePortClientKeyring {
                 this.userPrivateKey.fill(0);
               }
               this.userPrivateKey = decoded.userPrivateKey32;
-              if (this.devicePsk && this.devicePsk !== decoded.devicePsk32) {
-                this.devicePsk.fill(0);
-              }
-              this.devicePsk = decoded.devicePsk32;
               if (decoded.kind === 'primary' && decoded.userPsk32) {
                 if (this.meta.device_tier === 'leaf' || this.deviceKeys?.platform === 'android_tv') {
                   decoded.userPsk32.fill(0);
@@ -4482,6 +4621,27 @@ export class TelePortClientKeyring {
                   this.userPsk.fill(0);
                 }
                 this.userPsk = decoded.userPsk32;
+              }
+              if (unwrappedViaMigratedAad) {
+                decoded.devicePsk32.fill(0);
+                if (
+                  this.userPsk &&
+                  this.userPsk.byteLength === 32 &&
+                  dev.device_id &&
+                  dev.platform !== 'android_tv' &&
+                  this.meta.device_tier !== 'leaf'
+                ) {
+                  const freshDevPsk = await deriveDevicePsk(this.userPsk, userHash, dev.device_id);
+                  if (this.devicePsk && this.devicePsk !== freshDevPsk) {
+                    this.devicePsk.fill(0);
+                  }
+                  this.devicePsk = freshDevPsk;
+                }
+              } else {
+                if (this.devicePsk && this.devicePsk !== decoded.devicePsk32) {
+                  this.devicePsk.fill(0);
+                }
+                this.devicePsk = decoded.devicePsk32;
               }
               result.userKeyUnwrapped = true;
             }
@@ -4505,16 +4665,45 @@ export class TelePortClientKeyring {
 
     const unwrapAppEntry = async (kv: number, wrapped: string): Promise<void> => {
       try {
-        const unwrapped = await unwrapKeyForDeviceX25519Auto({
-          wrappedKeyB64u: wrapped,
-          recipientEncPrivKey: this.getDeviceX25519PrivKey(),
-          activePsk: this.devicePsk,
-          requireV2: Boolean(opts?.requireV2 || (this.devicePsk && this.devicePsk.byteLength === 32)),
-          userHash,
-          deviceId: dev.device_id,
-          keySlot: String(kv),
-          expectedPlaintextLength: 32,
-        });
+        let unwrapped: { version: 1 | 2; plaintext: Uint8Array };
+        try {
+          unwrapped = await unwrapKeyForDeviceX25519Auto({
+            wrappedKeyB64u: wrapped,
+            recipientEncPrivKey: this.getDeviceX25519PrivKey(),
+            activePsk: this.devicePsk,
+            requireV2: Boolean(opts?.requireV2 || (this.devicePsk && this.devicePsk.byteLength === 32)),
+            userHash,
+            deviceId: dev.device_id,
+            keySlot: String(kv),
+            expectedPlaintextLength: 32,
+          });
+        } catch (primaryAppErr) {
+          if (!migratedFromUh) throw primaryAppErr;
+          let fallbackDevPsk: Uint8Array | null = null;
+          try {
+            if (
+              this.userPsk &&
+              this.userPsk.byteLength === 32 &&
+              dev.device_id &&
+              dev.platform !== 'android_tv' &&
+              this.meta.device_tier !== 'leaf'
+            ) {
+              fallbackDevPsk = await deriveDevicePsk(this.userPsk, migratedFromUh, dev.device_id);
+            }
+            unwrapped = await unwrapKeyForDeviceX25519Auto({
+              wrappedKeyB64u: wrapped,
+              recipientEncPrivKey: this.getDeviceX25519PrivKey(),
+              activePsk: fallbackDevPsk,
+              requireV2: Boolean(opts?.requireV2 || (fallbackDevPsk && fallbackDevPsk.byteLength === 32)),
+              userHash: migratedFromUh,
+              deviceId: dev.device_id,
+              keySlot: String(kv),
+              expectedPlaintextLength: 32,
+            });
+          } finally {
+            fallbackDevPsk?.fill(0);
+          }
+        }
         let transferred = false;
         try {
           if (unwrapped.plaintext.byteLength === 32 && !isAllZeroBytes(unwrapped.plaintext)) {
@@ -6243,12 +6432,15 @@ export class TelePortClientKeyring {
     kdfSaltB64u: string;
     authProofB64u: string;
     encryptedVaultEnvelopeB64u: string;
+    vaultKeyVersion: number;
   }> {
     await this.init();
     const usernameNorm = String(username || '').trim().toLowerCase();
     const live_app_keys: Record<string, string> = {};
+    let maxVaultKv = 0;
     for (const [kv, bytes] of this.liveAppKeys.entries()) {
       live_app_keys[String(kv)] = bytesToBase64Url(bytes);
+      if (kv > maxVaultKv) maxVaultKv = kv;
     }
     if (Object.keys(live_app_keys).length === 0 && !this.userPrivateKey) {
       throw new Error(
@@ -6294,6 +6486,7 @@ export class TelePortClientKeyring {
         kdfSaltB64u: bytesToBase64Url(kdfSalt),
         authProofB64u,
         encryptedVaultEnvelopeB64u,
+        vaultKeyVersion: Math.max(1, maxVaultKv),
       };
     } finally {
       vaultKek.fill(0);
@@ -6452,7 +6645,14 @@ export class TelePortClientKeyring {
           const prevUserPsk = this.userPsk;
           const prevLive = new Map(this.liveAppKeys);
 
+          const vaultPayloadUh = String(payload.user_hash || '').trim();
           this.meta.user_hash = effectiveUserHash;
+          this.meta.migrated_from_user_hash =
+            vaultPayloadUh &&
+            vaultPayloadUh !== effectiveUserHash &&
+            CONTRACT_ID_REGEX.test(vaultPayloadUh)
+              ? vaultPayloadUh
+              : undefined;
           this.meta.device_tier = serverTier;
           this.meta.is_vip = Boolean(resp?.user?.isVip || resp?.user?.isAdmin);
           this.meta.role = resp?.user?.isAdmin ? 'admin' : serverTier === 'trusted' ? 'trusted' : 'member';
@@ -6634,14 +6834,27 @@ export class TelePortClientKeyring {
       keyVersion,
       revisionId
     );
-    return decryptGcmJsonAuto<T>({
-      masterKey: userKey,
-      envelopeB64u: encryptedStateB64u,
-      aadV2,
-      aadV1,
-      bucketSize: BUCKET_SIZE_USER_STATE,
-      maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
-    });
+    try {
+      return await decryptGcmJsonAuto<T>({
+        masterKey: userKey,
+        envelopeB64u: encryptedStateB64u,
+        aadV2,
+        aadV1,
+        bucketSize: BUCKET_SIZE_USER_STATE,
+        maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+      });
+    } catch (primaryErr) {
+      const prevUh = this.getMigratedFromUserHash();
+      if (!prevUh || prevUh === this.meta.user_hash) throw primaryErr;
+      return decryptGcmJsonAuto<T>({
+        masterKey: userKey,
+        envelopeB64u: encryptedStateB64u,
+        aadV2: buildProgressAadV2(prevUh, profileId, mediaId, season, episode, keyVersion, revisionId),
+        aadV1: buildProgressAad(prevUh, profileId, mediaId, season, episode, keyVersion),
+        bucketSize: BUCKET_SIZE_USER_STATE,
+        maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+      });
+    }
   }
 
   public async encryptWatchlistPayload(
@@ -6678,14 +6891,27 @@ export class TelePortClientKeyring {
       keyVersion,
       revisionId
     );
-    return decryptGcmJsonAuto<T>({
-      masterKey: userKey,
-      envelopeB64u: encryptedItemB64u,
-      aadV2,
-      aadV1,
-      bucketSize: BUCKET_SIZE_USER_STATE,
-      maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
-    });
+    try {
+      return await decryptGcmJsonAuto<T>({
+        masterKey: userKey,
+        envelopeB64u: encryptedItemB64u,
+        aadV2,
+        aadV1,
+        bucketSize: BUCKET_SIZE_USER_STATE,
+        maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+      });
+    } catch (primaryErr) {
+      const prevUh = this.getMigratedFromUserHash();
+      if (!prevUh || prevUh === this.meta.user_hash) throw primaryErr;
+      return decryptGcmJsonAuto<T>({
+        masterKey: userKey,
+        envelopeB64u: encryptedItemB64u,
+        aadV2: buildWatchlistAadV2(prevUh, profileId, mediaId, keyVersion, revisionId),
+        aadV1: buildWatchlistAad(prevUh, profileId, mediaId, keyVersion),
+        bucketSize: BUCKET_SIZE_USER_STATE,
+        maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+      });
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -7374,10 +7600,13 @@ export class TelePortClientKeyring {
         // Only send ACK after durable persistence + read-back verification succeeded (with 1x transient retry)
         let ackSent = false;
         if (applied.readbackOk) {
+          const regMacB64u = await this.computeOptionalDeviceRegMacB64u(dev);
           const ackBodyStr = JSON.stringify({
             invite_id: inviteId,
             device_id: dev.device_id,
             claim_token_b64u: derived.claimTokenB64u,
+            active_key_version: applied.highestKeyVersion,
+            ...(regMacB64u ? { reg_mac_b64u: regMacB64u } : {}),
           });
           for (let ackAttempt = 0; ackAttempt < 2; ackAttempt++) {
             try {
@@ -7399,6 +7628,9 @@ export class TelePortClientKeyring {
               });
               if (ackRes.ok) {
                 ackSent = true;
+                if (regMacB64u) {
+                  this.deviceHasRegMacOnServer = true;
+                }
                 break;
               }
               if (ackRes.status >= 400 && ackRes.status < 500 && ackRes.status !== 429) {
@@ -8303,9 +8535,14 @@ export class TelePortClientKeyring {
     const cleanTicket = String(ticketCode || '').trim();
     const cleanDevId = String(deviceId || '').trim();
     if (!cleanTicket || !cleanDevId) return false;
+    const dev = this.deviceKeys;
+    const regMacB64u =
+      dev && dev.device_id === cleanDevId ? await this.computeOptionalDeviceRegMacB64u(dev) : '';
     const bodyStr = JSON.stringify({
       ticket_code: cleanTicket,
       device_id: cleanDevId,
+      active_key_version: Math.max(1, this.meta.highest_seen_key_version || 1),
+      ...(regMacB64u ? { reg_mac_b64u: regMacB64u } : {}),
     });
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -8330,7 +8567,12 @@ export class TelePortClientKeyring {
           headers: hdrs,
           body: bodyStr,
         });
-        if (res.ok) return true;
+        if (res.ok) {
+          if (regMacB64u) {
+            this.deviceHasRegMacOnServer = true;
+          }
+          return true;
+        }
         if (res.status >= 400 && res.status < 500 && res.status !== 429) return false;
       } catch (_ackErr) {
         // Retry once on transient network drop

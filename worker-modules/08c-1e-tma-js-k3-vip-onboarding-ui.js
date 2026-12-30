@@ -284,14 +284,28 @@
           b.addEventListener("click", onClick);
           buttons.push(b);
         };
-        const openExistingLogin = () => {
+        const clearDeadMagicIfTerminal = () => {
+          if (window.TelePortKeyring && typeof window.TelePortKeyring.clearPendingMagicLink === "function") {
+            try { window.TelePortKeyring.clearPendingMagicLink(); } catch (_cmErr) {}
+          }
+        };
+        const openTelegramLogin = () => {
+          _tpK3OnboardingState.magicDeferred = true;
+          _tpK3OnboardingState.expanded = false;
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+          if (typeof state === "object" && state) state.loginModalTab = "telegram";
+          if (typeof openAccountModal === "function") openAccountModal();
+        };
+        const openExistingLogin = (dropMagic) => {
+          if (dropMagic) clearDeadMagicIfTerminal();
           _tpK3OnboardingState.magicDeferred = true;
           _tpK3OnboardingState.expanded = false;
           if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
           if (typeof state === "object" && state) state.loginModalTab = "password";
           if (typeof openAccountModal === "function") openAccountModal();
         };
-        const openCodeSheet = (tabName) => {
+        const openCodeSheet = (tabName, dropMagic) => {
+          if (dropMagic) clearDeadMagicIfTerminal();
           _tpK3OnboardingState.magicDeferred = true;
           _tpK3OnboardingState.expanded = true;
           _tpK3OnboardingState.activeTab = tabName || "pair";
@@ -300,17 +314,44 @@
           _tpK3OnboardingState.feedbackErrorCode = "";
           if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
         };
-        if (code === "INVITE_ALREADY_USED" || code === "INVITE_ALREADY_CLAIMED" || code === "INVITE_COMPLETED") {
-          addBtn("tpK3ErrLoginBtn", "Mit bestehendem Konto anmelden", "tp-k3-primary-btn is-full", openExistingLogin);
-          addBtn("tpK3ErrPairBtn", "Zweitgerät per 6-Ziffern-Code koppeln", "tp-k3-secondary-btn", () => openCodeSheet("pair"));
-        } else if (code === "TRUSTED_INVITE_REQUIRES_LIVE_PAIRING") {
-          addBtn("tpK3ErrLivePairBtn", "Zweitgerät per Code koppeln", "tp-k3-primary-btn is-full", () => openCodeSheet("pair"));
-          addBtn("tpK3ErrLoginBtn", "Mit Konto anmelden", "tp-k3-secondary-btn", openExistingLogin);
-        } else if (code === "INVITE_EXPIRED") {
+        const closeMagicCard = () => {
+          clearDeadMagicIfTerminal();
+          _tpK3OnboardingState.magicDeferred = false;
+          _tpK3OnboardingState.feedback = "";
+          _tpK3OnboardingState.feedbackKind = "";
+          _tpK3OnboardingState.feedbackErrorCode = "";
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+        };
+        if (code === "TELEGRAM_AUTH_REQUIRED") {
+          addBtn("tpK3ErrTgLoginBtn", "Jetzt mit Telegram anmelden", "tp-k3-primary-btn is-full", openTelegramLogin);
           if (isMagicContext) {
-            addBtn("tpK3ErrCodeBtn", "Neuen Code eingeben", "tp-k3-primary-btn is-full", () => openCodeSheet("code"));
+            addBtn("tpK3ErrDismissBtn", "Einladung verwerfen", "tp-k3-secondary-btn", closeMagicCard);
           }
-          addBtn("tpK3ErrLoginBtn", "Mit bestehendem Konto anmelden", "tp-k3-secondary-btn", openExistingLogin);
+        } else if (code === "INVITE_ALREADY_USED" || code === "INVITE_ALREADY_CLAIMED" || code === "INVITE_COMPLETED" || code === "CARD_MAX_CLAIMS_REACHED") {
+          addBtn("tpK3ErrLoginBtn", "Mit bestehendem Konto anmelden", "tp-k3-primary-btn is-full", () => openExistingLogin(true));
+          addBtn("tpK3ErrPairBtn", "Zweitgerät per 6-Ziffern-Code koppeln", "tp-k3-secondary-btn", () => openCodeSheet("pair", true));
+        } else if (code === "TRUSTED_INVITE_REQUIRES_LIVE_PAIRING") {
+          addBtn("tpK3ErrLivePairBtn", "Zweitgerät per Code koppeln", "tp-k3-primary-btn is-full", () => openCodeSheet("pair", true));
+          addBtn("tpK3ErrLoginBtn", "Mit Konto anmelden", "tp-k3-secondary-btn", () => openExistingLogin(true));
+        } else if (
+          code === "INVITE_EXPIRED" ||
+          code === "INVITE_REVOKED" ||
+          code === "INVITE_BURNED" ||
+          code === "INVITE_NOT_FOUND" ||
+          code === "INVITE_STRICT_TARGET_MISMATCH" ||
+          code === "CARD_EXPIRED" ||
+          code === "CARD_REVOKED" ||
+          code === "CARD_BURNED" ||
+          code === "CARD_NOT_FOUND"
+        ) {
+          if (isMagicContext) {
+            addBtn("tpK3ErrCodeBtn", "Neuen Code eingeben", "tp-k3-primary-btn is-full", () => openCodeSheet("code", true));
+            addBtn("tpK3ErrDismissBtn", "Einladung schließen", "tp-k3-secondary-btn", closeMagicCard);
+          } else {
+            addBtn("tpK3ErrLoginBtn", "Mit bestehendem Konto anmelden", "tp-k3-secondary-btn", () => openExistingLogin(false));
+          }
+        } else if (isMagicContext) {
+          addBtn("tpK3ErrDismissBtn", "Einladung schließen", "tp-k3-secondary-btn", closeMagicCard);
         }
         if (buttons.length === 0) return null;
         return tpElClient("div", {
@@ -1140,6 +1181,7 @@
           };
           const target =
             pick("tpK3TofuConfirmBtn") ||
+            pick("tpK3MagicKeepCurrentBtn") ||
             pick("tpK3MagicStartBtn") ||
             pick("tpK3RefreshTicketBtn") ||
             (isTv
@@ -1222,52 +1264,120 @@
               ])
             );
           } else {
-            cardChildren.push(
-              tpElClient("p", { "class": "tp-k3-subtitle" }, [
-                "Starte sofort ohne Telegram — Stöbern & Sync klappen direkt. Zum Abspielen von Videos brauchst du später Telegram (oder einen Haushalts-Host im WLAN)."
-              ])
+            const isGuestSessionNow = Boolean(
+              (typeof kr.isGuestSession === "function" && kr.isGuestSession()) ||
+              (typeof state === "object" && state && state.authUser && state.authUser.isGuestPass)
             );
+            const isAlreadyAuth = Boolean(typeof state === "object" && state && state.isAuthenticated && !isGuestSessionNow);
+            const hasPermanentKeyReady = Boolean(hasKeyReady && !isGuestSessionNow);
+            const clearMagicAndCloseClient = () => {
+              if (typeof kr.clearPendingMagicLink === "function") {
+                try { kr.clearPendingMagicLink(); } catch (_cmErr) {}
+              }
+              _tpK3OnboardingState.magicDeferred = false;
+              _tpK3OnboardingState.feedback = "";
+              _tpK3OnboardingState.feedbackErrorCode = "";
+              if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+                refreshTeleportStatusAmpelBannerClient();
+              }
+            };
+            if (hasPermanentKeyReady) {
+              cardChildren.push(
+                tpElClient("p", { "class": "tp-k3-subtitle" }, [
+                  "Auf diesem Gerät ist bereits ein aktiver Film-Schlüssel eingerichtet. Möchtest du dein aktuelles Konto behalten oder es durch diese neue VIP-Einladung ersetzen?"
+                ])
+              );
+            } else if (isAlreadyAuth) {
+              cardChildren.push(
+                tpElClient("p", { "class": "tp-k3-subtitle" }, [
+                  "Du bist bereits angemeldet. Aktiviere diesen VIP-Zugang jetzt direkt für dein angemeldetes Konto."
+                ])
+              );
+            } else {
+              cardChildren.push(
+                tpElClient("p", { "class": "tp-k3-subtitle" }, [
+                  "Starte sofort ohne Telegram — Stöbern & Sync klappen direkt. Zum Abspielen von Videos brauchst du später Telegram (oder einen Haushalts-Host im WLAN)."
+                ])
+              );
+            }
             const tofuNode = buildK3TofuCompareNodeClient();
             if (tofuNode) {
               cardChildren.push(tofuNode);
+            } else if (hasPermanentKeyReady) {
+              const keepCurrentBtn = tpElClient("button", {
+                "type": "button",
+                "id": "tpK3MagicKeepCurrentBtn",
+                "class": "tp-k3-primary-btn is-full"
+              }, ["Aktuelles Konto behalten"]);
+              keepCurrentBtn.disabled = Boolean(_tpK3OnboardingState.busy);
+              keepCurrentBtn.addEventListener("click", clearMagicAndCloseClient);
+
+              const replaceBtn = tpElClient("button", {
+                "type": "button",
+                "id": "tpK3MagicStartBtn",
+                "class": "tp-k3-secondary-btn is-full"
+              }, [_tpK3OnboardingState.busy ? "Aktiviere neuen VIP-Zugang…" : "Trotzdem einlösen & Konto ersetzen"]);
+              replaceBtn.disabled = Boolean(_tpK3OnboardingState.busy);
+              replaceBtn.addEventListener("click", () => {
+                void runK3MagicLinkStartClient(false);
+              });
+              cardChildren.push(
+                tpElClient("div", { "style": "display:flex;flex-direction:column;gap:8px" }, [
+                  keepCurrentBtn,
+                  replaceBtn
+                ])
+              );
             } else {
+              const primaryLabel = _tpK3OnboardingState.busy
+                ? "Aktiviere dein VIP-Kino…"
+                : (isAlreadyAuth ? "✨ VIP-Zugang für mein Konto aktivieren" : "Ohne Telegram weiter · VIP starten");
               const startBtn = tpElClient("button", {
                 "type": "button",
                 "id": "tpK3MagicStartBtn",
                 "class": "tp-k3-primary-btn is-full"
-              }, [_tpK3OnboardingState.busy ? "Aktiviere dein VIP-Kino…" : "Ohne Telegram weiter · VIP starten"]);
+              }, [primaryLabel]);
               startBtn.disabled = Boolean(_tpK3OnboardingState.busy);
               startBtn.addEventListener("click", () => {
                 void runK3MagicLinkStartClient(false);
               });
               cardChildren.push(startBtn);
               const altRowChildren = [];
-              if (!isTv && !(typeof state === "object" && state && state.isAuthenticated)) {
-                const tgStartBtn = tpElClient("button", {
+              if (isAlreadyAuth) {
+                const cancelMagicBtn = tpElClient("button", {
                   "type": "button",
-                  "id": "tpK3MagicTgStartBtn",
+                  "id": "tpK3MagicCancelBtn",
                   "class": "tp-k3-footer-link"
-                }, ["Mit Telegram starten"]);
-                tgStartBtn.addEventListener("click", () => {
+                }, ["Einladung verwerfen"]);
+                cancelMagicBtn.addEventListener("click", clearMagicAndCloseClient);
+                altRowChildren.push(cancelMagicBtn);
+              } else {
+                if (!isTv) {
+                  const tgStartBtn = tpElClient("button", {
+                    "type": "button",
+                    "id": "tpK3MagicTgStartBtn",
+                    "class": "tp-k3-footer-link"
+                  }, ["Mit Telegram starten"]);
+                  tgStartBtn.addEventListener("click", () => {
+                    _tpK3OnboardingState.magicDeferred = true;
+                    if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+                    if (typeof state === "object" && state) state.loginModalTab = "telegram";
+                    if (typeof openAccountModal === "function") openAccountModal();
+                  });
+                  altRowChildren.push(tgStartBtn);
+                }
+                const haveAccBtn = tpElClient("button", {
+                  "type": "button",
+                  "id": "tpK3MagicHaveAccountBtn",
+                  "class": "tp-k3-footer-link"
+                }, ["Ich habe schon ein Konto"]);
+                haveAccBtn.addEventListener("click", () => {
                   _tpK3OnboardingState.magicDeferred = true;
                   if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
-                  if (typeof state === "object" && state) state.loginModalTab = "telegram";
+                  if (typeof state === "object" && state) state.loginModalTab = "password";
                   if (typeof openAccountModal === "function") openAccountModal();
                 });
-                altRowChildren.push(tgStartBtn);
+                altRowChildren.push(haveAccBtn);
               }
-              const haveAccBtn = tpElClient("button", {
-                "type": "button",
-                "id": "tpK3MagicHaveAccountBtn",
-                "class": "tp-k3-footer-link"
-              }, ["Ich habe schon ein Konto"]);
-              haveAccBtn.addEventListener("click", () => {
-                _tpK3OnboardingState.magicDeferred = true;
-                if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
-                if (typeof state === "object" && state) state.loginModalTab = "password";
-                if (typeof openAccountModal === "function") openAccountModal();
-              });
-              altRowChildren.push(haveAccBtn);
               cardChildren.push(
                 tpElClient("div", {
                   "class": "tp-k3-sheet-footer",

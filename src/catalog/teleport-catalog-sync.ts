@@ -165,6 +165,8 @@ export class TelePortCatalogSyncEngine {
     }>
   >();
 
+  private migratedFromUserHash = '';
+
   constructor(keyring: TelePortClientKeyring = TelePortKeyring) {
     this.keyring = keyring;
     if (typeof this.keyring.onLiveAppKeyAvailable === 'function') {
@@ -176,6 +178,7 @@ export class TelePortCatalogSyncEngine {
       window.addEventListener('tp:v1-account-switched', (ev: Event) => {
         const detail = (ev as CustomEvent<{ nextUserHash?: string }>)?.detail;
         const nextUh = String(detail?.nextUserHash || '').trim();
+        this.migratedFromUserHash = '';
         void this.clearUserSessionState()
           .then(() => {
             this.cachedUserStateUserHash = nextUh;
@@ -183,6 +186,16 @@ export class TelePortCatalogSyncEngine {
             return null;
           })
           .catch(() => null);
+      });
+      window.addEventListener('tp:account-linked-telegram', (ev: Event) => {
+        const detail = (
+          ev as CustomEvent<{ previous_user_hash?: string; user_hash?: string }>
+        )?.detail;
+        const prevUh = String(detail?.previous_user_hash || '').trim();
+        const nextUh = String(detail?.user_hash || '').trim();
+        if (prevUh && nextUh && prevUh !== nextUh) {
+          void this.handleAccountLinkedTelegramMigration(prevUh, nextUh).catch(() => null);
+        }
       });
       window.addEventListener('tp:v1-db-epoch-changed', (ev: Event) => {
         const detail = (ev as CustomEvent<{ newEpoch?: string; previousEpoch?: string }>)?.detail;
@@ -656,10 +669,16 @@ export class TelePortCatalogSyncEngine {
     this.cachedDbEpochId = String(savedDbEpochId || '').trim();
 
     const activeKeyringUh = String(this.keyring.getMeta().user_hash || '').trim();
+    const migratedFromUh = this.getEffectiveMigratedFromUserHash(activeKeyringUh);
+    const savedUhTrimmed = String(savedUserStateUserHash || '').trim();
+    const isMigratedOwner = Boolean(
+      activeKeyringUh && savedUhTrimmed && migratedFromUh && savedUhTrimmed === migratedFromUh
+    );
     const userStateMatchesActive =
       !activeKeyringUh ||
-      !savedUserStateUserHash ||
-      String(savedUserStateUserHash).trim() === activeKeyringUh;
+      !savedUhTrimmed ||
+      savedUhTrimmed === activeKeyringUh ||
+      isMigratedOwner;
     this.profileHeadRevisionMap.clear();
     this.authoritativeProfileHeadSet.clear();
     if (userStateMatchesActive && savedProfileHeadRevsJson) {
@@ -1052,13 +1071,216 @@ export class TelePortCatalogSyncEngine {
     return JSON.stringify(obj);
   }
 
+  private getEffectiveMigratedFromUserHash(currentUserHash?: string): string {
+    const activeUh = String(currentUserHash ?? this.keyring.getMeta().user_hash ?? '').trim();
+    const fromKeyring =
+      typeof this.keyring.getMigratedFromUserHash === 'function'
+        ? String(this.keyring.getMigratedFromUserHash() || '').trim()
+        : String(this.keyring.getMeta().migrated_from_user_hash || '').trim();
+    const candidate = String(this.migratedFromUserHash || fromKeyring || '').trim();
+    if (!candidate || (activeUh && candidate === activeUh)) return '';
+    return candidate;
+  }
+
+  private async markAllLocalUserStateDirtyForAadRebind(): Promise<number> {
+    let marked = 0;
+    for (const rec of this.progressMap.values()) {
+      rec.dirty = true;
+      rec.pending_encrypted_b64u = undefined;
+      rec.pending_key_version = undefined;
+      rec.pending_revision_id = undefined;
+      if (!rec.idempotency_key) {
+        rec.idempotency_key = generateIdempotencyKey();
+      }
+      await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, rec);
+      marked++;
+    }
+    for (const rec of this.watchlistMap.values()) {
+      rec.dirty = true;
+      rec.pending_encrypted_b64u = undefined;
+      rec.pending_key_version = undefined;
+      rec.pending_revision_id = undefined;
+      if (!rec.idempotency_key) {
+        rec.idempotency_key = generateIdempotencyKey();
+      }
+      await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, rec);
+      marked++;
+    }
+    return marked;
+  }
+
+  private async flushDirtyUserState(): Promise<void> {
+    await this.flushDirtyWatchProgress({ keepalive: false });
+    if (this.workerReachable === false || this.isLocalZeroWorkerEnvironment()) return;
+    if (!this.keyring.hasUserPrivateKey() || !this.keyring.getMeta().user_hash) return;
+    const dirtyWatchlist = Array.from(this.watchlistMap.values()).filter((r) => r.dirty);
+    for (const wl of dirtyWatchlist) {
+      await this.syncSingleWatchlistRecord(wl, { keepalive: false }).catch(() => {});
+    }
+  }
+
+  private async handleAccountLinkedTelegramMigration(
+    previousUserHash: string,
+    nextUserHash: string
+  ): Promise<void> {
+    this.migratedFromUserHash = previousUserHash;
+    const savedUh = String(await this.getMetaValue<string>('user_state_user_hash', '')).trim();
+    if (!savedUh || savedUh === previousUserHash || savedUh === nextUserHash) {
+      this.cachedUserStateUserHash = nextUserHash;
+      await this.setMetaValuesAtomic([
+        ['user_state_user_hash', nextUserHash],
+        ['user_state_cursor_rev', 0],
+        ['user_state_etag', ''],
+      ]);
+      const marked = await this.markAllLocalUserStateDirtyForAadRebind();
+      if (marked > 0 && this.keyring.hasUserPrivateKey()) {
+        void this.flushDirtyUserState().catch(() => null);
+      }
+    }
+  }
+
+  private async decryptWatchProgressEnvelopeWithMigrationFallback(params: {
+    userKey: Uint8Array;
+    envelopeB64u: string;
+    userHash: string;
+    profileId: string;
+    rawMediaId: string;
+    season: number;
+    episode: number;
+    keyVersion: number;
+    revisionId: number;
+  }): Promise<{ payload: WatchProgressPayload; usedMigratedAad: boolean }> {
+    const aadV1 = buildProgressAad(
+      params.userHash,
+      params.profileId,
+      params.rawMediaId,
+      params.season,
+      params.episode,
+      params.keyVersion
+    );
+    const aadV2 = buildProgressAadV2(
+      params.userHash,
+      params.profileId,
+      params.rawMediaId,
+      params.season,
+      params.episode,
+      params.keyVersion,
+      params.revisionId
+    );
+    try {
+      const payload = await decryptGcmJsonAuto<WatchProgressPayload>({
+        masterKey: params.userKey,
+        envelopeB64u: params.envelopeB64u,
+        aadV2,
+        aadV1,
+        bucketSize: BUCKET_SIZE_USER_STATE,
+        maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+      });
+      return { payload, usedMigratedAad: false };
+    } catch (primaryErr) {
+      const prevUh = this.getEffectiveMigratedFromUserHash(params.userHash);
+      if (!prevUh) throw primaryErr;
+      const prevAadV1 = buildProgressAad(
+        prevUh,
+        params.profileId,
+        params.rawMediaId,
+        params.season,
+        params.episode,
+        params.keyVersion
+      );
+      const prevAadV2 = buildProgressAadV2(
+        prevUh,
+        params.profileId,
+        params.rawMediaId,
+        params.season,
+        params.episode,
+        params.keyVersion,
+        params.revisionId
+      );
+      const payload = await decryptGcmJsonAuto<WatchProgressPayload>({
+        masterKey: params.userKey,
+        envelopeB64u: params.envelopeB64u,
+        aadV2: prevAadV2,
+        aadV1: prevAadV1,
+        bucketSize: BUCKET_SIZE_USER_STATE,
+        maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+      });
+      return { payload, usedMigratedAad: true };
+    }
+  }
+
+  private async decryptWatchlistEnvelopeWithMigrationFallback(params: {
+    userKey: Uint8Array;
+    envelopeB64u: string;
+    userHash: string;
+    profileId: string;
+    rawMediaId: string;
+    keyVersion: number;
+    revisionId: number;
+  }): Promise<{ payload: WatchlistItemPayload; usedMigratedAad: boolean }> {
+    const aadV1 = buildWatchlistAad(
+      params.userHash,
+      params.profileId,
+      params.rawMediaId,
+      params.keyVersion
+    );
+    const aadV2 = buildWatchlistAadV2(
+      params.userHash,
+      params.profileId,
+      params.rawMediaId,
+      params.keyVersion,
+      params.revisionId
+    );
+    try {
+      const payload = await decryptGcmJsonAuto<WatchlistItemPayload>({
+        masterKey: params.userKey,
+        envelopeB64u: params.envelopeB64u,
+        aadV2,
+        aadV1,
+        bucketSize: BUCKET_SIZE_USER_STATE,
+        maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+      });
+      return { payload, usedMigratedAad: false };
+    } catch (primaryErr) {
+      const prevUh = this.getEffectiveMigratedFromUserHash(params.userHash);
+      if (!prevUh) throw primaryErr;
+      const prevAadV1 = buildWatchlistAad(
+        prevUh,
+        params.profileId,
+        params.rawMediaId,
+        params.keyVersion
+      );
+      const prevAadV2 = buildWatchlistAadV2(
+        prevUh,
+        params.profileId,
+        params.rawMediaId,
+        params.keyVersion,
+        params.revisionId
+      );
+      const payload = await decryptGcmJsonAuto<WatchlistItemPayload>({
+        masterKey: params.userKey,
+        envelopeB64u: params.envelopeB64u,
+        aadV2: prevAadV2,
+        aadV1: prevAadV1,
+        bucketSize: BUCKET_SIZE_USER_STATE,
+        maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+      });
+      return { payload, usedMigratedAad: true };
+    }
+  }
+
   private async persistProfileHeadRevisions(expectedUserHash?: string): Promise<boolean> {
     try {
       const activeUh = String(this.keyring.getMeta().user_hash || '').trim();
       const targetUh = String(expectedUserHash || activeUh).trim();
       if (!targetUh || !activeUh || activeUh !== targetUh) return false;
       const savedUh = String(await this.getMetaValue<string>('user_state_user_hash', '')).trim();
-      if (savedUh && savedUh !== targetUh) return false;
+      const migratedFromUh = this.getEffectiveMigratedFromUserHash(targetUh);
+      if (savedUh && savedUh !== targetUh && savedUh !== migratedFromUh) return false;
+      if (savedUh && savedUh === migratedFromUh) {
+        this.cachedUserStateUserHash = targetUh;
+        await this.setMetaValue('user_state_user_hash', targetUh);
+      }
       await this.setMetaValue('user_state_head_revisions', this.serializeProfileHeadRevisions());
       return true;
     } catch (_e) {
@@ -4086,7 +4308,15 @@ export class TelePortCatalogSyncEngine {
     const userHash = this.keyring.getMeta().user_hash;
     if (!userHash || !this.keyring.hasUserPrivateKey()) return false;
     const ownerUhProg = String(await this.getMetaValue<string>('user_state_user_hash', '')).trim();
-    if (ownerUhProg && ownerUhProg !== userHash) return false;
+    const migratedFromProg = this.getEffectiveMigratedFromUserHash(userHash);
+    if (ownerUhProg && ownerUhProg !== userHash) {
+      if (migratedFromProg && ownerUhProg === migratedFromProg) {
+        this.cachedUserStateUserHash = userHash;
+        await this.setMetaValue('user_state_user_hash', userHash);
+      } else {
+        return false;
+      }
+    }
 
     const currentRecord = this.progressMap.get(record.progress_key) || record;
     const sentUpdatedAt = Number(currentRecord.updated_at || currentRecord.state.updated_at || 0);
@@ -4290,31 +4520,18 @@ export class TelePortCatalogSyncEngine {
         try {
           const srvKv = Number(serverRow.key_version || 1);
           const srvRev = Number(serverRow.revision_id || 0);
-          const srvAadV1 = buildProgressAad(
-            userHash,
-            latest.profile_id,
-            latest.media_id,
-            latest.season,
-            latest.episode,
-            srvKv
-          );
-          const srvAadV2 = buildProgressAadV2(
-            userHash,
-            latest.profile_id,
-            latest.media_id,
-            latest.season,
-            latest.episode,
-            srvKv,
-            srvRev
-          );
-          const serverState = await decryptGcmJsonAuto<WatchProgressPayload>({
-            masterKey: userKey,
-            envelopeB64u: serverRow.encrypted_state_b64u,
-            aadV2: srvAadV2,
-            aadV1: srvAadV1,
-            bucketSize: BUCKET_SIZE_USER_STATE,
-            maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
-          });
+          const { payload: serverState, usedMigratedAad } =
+            await this.decryptWatchProgressEnvelopeWithMigrationFallback({
+              userKey,
+              envelopeB64u: serverRow.encrypted_state_b64u,
+              userHash,
+              profileId: latest.profile_id,
+              rawMediaId: latest.media_id,
+              season: latest.season,
+              episode: latest.episode,
+              keyVersion: srvKv,
+              revisionId: srvRev,
+            });
           const serverTs = Number(serverState.updated_at || serverRow.updated_at || 0);
           const latestAfterDecrypt = this.progressMap.get(currentRecord.progress_key) || latest;
           const localTs = Math.max(
@@ -4322,7 +4539,7 @@ export class TelePortCatalogSyncEngine {
             Number(latestAfterDecrypt.state.updated_at || latestAfterDecrypt.updated_at || 0)
           );
 
-          if (serverTs >= localTs) {
+          if (serverTs >= localTs && !usedMigratedAad) {
             // Server wins LWW (auch gegenüber eventuellen lokalen Updates während des Requests)
             latestAfterDecrypt.state = serverState;
             latestAfterDecrypt.updated_at = serverTs;
@@ -4644,7 +4861,15 @@ export class TelePortCatalogSyncEngine {
     const userHash = this.keyring.getMeta().user_hash;
     if (!userHash || !this.keyring.hasUserPrivateKey()) return false;
     const ownerUhWl = String(await this.getMetaValue<string>('user_state_user_hash', '')).trim();
-    if (ownerUhWl && ownerUhWl !== userHash) return false;
+    const migratedFromWl = this.getEffectiveMigratedFromUserHash(userHash);
+    if (ownerUhWl && ownerUhWl !== userHash) {
+      if (migratedFromWl && ownerUhWl === migratedFromWl) {
+        this.cachedUserStateUserHash = userHash;
+        await this.setMetaValue('user_state_user_hash', userHash);
+      } else {
+        return false;
+      }
+    }
 
     const currentRecord = this.watchlistMap.get(record.watchlist_key) || record;
     const sentUpdatedAt = Number(currentRecord.updated_at || currentRecord.item.updated_at || 0);
@@ -4847,27 +5072,16 @@ export class TelePortCatalogSyncEngine {
         try {
           const srvKv = Number(serverRow.key_version || 1);
           const srvRev = Number(serverRow.revision_id || 0);
-          const srvAadV1 = buildWatchlistAad(
-            userHash,
-            latest.profile_id,
-            latest.media_id,
-            srvKv
-          );
-          const srvAadV2 = buildWatchlistAadV2(
-            userHash,
-            latest.profile_id,
-            latest.media_id,
-            srvKv,
-            srvRev
-          );
-          const serverItem = await decryptGcmJsonAuto<WatchlistItemPayload>({
-            masterKey: userKey,
-            envelopeB64u: serverRow.encrypted_item_b64u,
-            aadV2: srvAadV2,
-            aadV1: srvAadV1,
-            bucketSize: BUCKET_SIZE_USER_STATE,
-            maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
-          });
+          const { payload: serverItem, usedMigratedAad } =
+            await this.decryptWatchlistEnvelopeWithMigrationFallback({
+              userKey,
+              envelopeB64u: serverRow.encrypted_item_b64u,
+              userHash,
+              profileId: latest.profile_id,
+              rawMediaId: latest.media_id,
+              keyVersion: srvKv,
+              revisionId: srvRev,
+            });
           const serverTs = Number(serverItem.updated_at || serverRow.updated_at || 0);
           const latestAfterDecrypt = this.watchlistMap.get(currentRecord.watchlist_key) || latest;
           const localTs = Math.max(
@@ -4875,7 +5089,7 @@ export class TelePortCatalogSyncEngine {
             Number(latestAfterDecrypt.item.updated_at || latestAfterDecrypt.updated_at || 0)
           );
 
-          if (serverTs >= localTs) {
+          if (serverTs >= localTs && !usedMigratedAad) {
             latestAfterDecrypt.item = serverItem;
             latestAfterDecrypt.is_deleted = Number(serverRow.is_deleted) === 1 || serverRow.is_deleted === true ? 1 : 0;
             latestAfterDecrypt.updated_at = serverTs;
@@ -4989,23 +5203,41 @@ export class TelePortCatalogSyncEngine {
     let savedEtag = String(await this.getMetaValue<string>('user_state_etag', ''));
 
     // Account switch guard: never bleed watch_progress/watchlist or cursors across different user_hash accounts.
+    // Exception: atomic br_... -> Telegram migration preserves the user's own local state and re-binds AAD to tgUserHash.
+    const migratedFromUh = this.getEffectiveMigratedFromUserHash(userHash);
+    let needsPostPullAadFlush = false;
     if (savedStateUserHash && savedStateUserHash !== userHash) {
-      this.progressMap.clear();
-      this.watchlistMap.clear();
-      this.lastLocalProgressWriteMs.clear();
-      this.profileHeadRevisionMap.clear();
-      this.authoritativeProfileHeadSet.clear();
-      await this.storage.clearUserStateOnly();
-      cursorRev = 0;
-      savedEtag = '';
-      await this.setMetaValuesAtomic([
-        ['user_state_cursor_rev', 0],
-        ['user_state_etag', ''],
-        ['user_state_user_hash', userHash],
-        ['user_state_head_revisions', ''],
-      ]);
-      this.emitProgressUpdatedEvent();
-      this.emitWatchlistUpdatedEvent();
+      if (migratedFromUh && savedStateUserHash === migratedFromUh) {
+        this.cachedUserStateUserHash = userHash;
+        cursorRev = 0;
+        savedEtag = '';
+        await this.setMetaValuesAtomic([
+          ['user_state_cursor_rev', 0],
+          ['user_state_etag', ''],
+          ['user_state_user_hash', userHash],
+        ]);
+        const markedCount = await this.markAllLocalUserStateDirtyForAadRebind();
+        if (markedCount > 0) {
+          needsPostPullAadFlush = true;
+        }
+      } else {
+        this.progressMap.clear();
+        this.watchlistMap.clear();
+        this.lastLocalProgressWriteMs.clear();
+        this.profileHeadRevisionMap.clear();
+        this.authoritativeProfileHeadSet.clear();
+        await this.storage.clearUserStateOnly();
+        cursorRev = 0;
+        savedEtag = '';
+        await this.setMetaValuesAtomic([
+          ['user_state_cursor_rev', 0],
+          ['user_state_etag', ''],
+          ['user_state_user_hash', userHash],
+          ['user_state_head_revisions', ''],
+        ]);
+        this.emitProgressUpdatedEvent();
+        this.emitWatchlistUpdatedEvent();
+      }
     } else if (!savedStateUserHash) {
       await this.setMetaValue('user_state_user_hash', userHash);
     }
@@ -5162,25 +5394,19 @@ export class TelePortCatalogSyncEngine {
         const revId = Number(row.revision_id || 0);
 
         try {
-          // AAD strictly uses raw row.media_id (preserves legacy s_* decryptability)
-          const aadV1 = buildProgressAad(userHash, profileId, rawMediaId, season, episode, kv);
-          const aadV2 = buildProgressAadV2(
-            userHash,
-            profileId,
-            rawMediaId,
-            season,
-            episode,
-            kv,
-            revId
-          );
-          const decrypted = await decryptGcmJsonAuto<WatchProgressPayload>({
-            masterKey: userKey,
-            envelopeB64u: row.encrypted_state_b64u,
-            aadV2,
-            aadV1,
-            bucketSize: BUCKET_SIZE_USER_STATE,
-            maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
-          });
+          // AAD strictly uses raw row.media_id (preserves legacy s_* decryptability) and supports br_ -> Telegram migration fallback
+          const { payload: decrypted, usedMigratedAad: progMigratedAad } =
+            await this.decryptWatchProgressEnvelopeWithMigrationFallback({
+              userKey,
+              envelopeB64u: row.encrypted_state_b64u,
+              userHash,
+              profileId,
+              rawMediaId,
+              season,
+              episode,
+              keyVersion: kv,
+              revisionId: revId,
+            });
           if (revId > maxRev) maxRev = revId;
           this.recordProfileHeadRevision(profileId, revId);
           // Canonicalize Map & IDB key to tv_* (eliminating s_* / tv_* Split-Brain)
@@ -5214,9 +5440,12 @@ export class TelePortCatalogSyncEngine {
               key_version: kv,
               updated_at: srvTs,
               state: decrypted,
-              dirty: false,
-              idempotency_key: '',
+              dirty: progMigratedAad,
+              idempotency_key: progMigratedAad ? generateIdempotencyKey() : '',
             };
+            if (progMigratedAad) {
+              needsPostPullAadFlush = true;
+            }
             this.progressMap.set(key, merged);
             await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, merged);
             if (legacyKey && legacyKey !== key && this.progressMap.has(legacyKey)) {
@@ -5253,18 +5482,20 @@ export class TelePortCatalogSyncEngine {
           const preLocal =
             this.watchlistMap.get(key) || (legacyKey && legacyKey !== key ? this.watchlistMap.get(legacyKey) : undefined);
           let decrypted: WatchlistItemPayload;
+          let wlMigratedAad = false;
           if (row.encrypted_item_b64u) {
-            // AAD strictly uses raw row.media_id (preserves legacy s_* decryptability)
-            const aadV1 = buildWatchlistAad(userHash, profileId, rawMediaId, kv);
-            const aadV2 = buildWatchlistAadV2(userHash, profileId, rawMediaId, kv, revId);
-            decrypted = await decryptGcmJsonAuto<WatchlistItemPayload>({
-              masterKey: userKey,
+            // AAD strictly uses raw row.media_id (preserves legacy s_* decryptability) and supports br_ -> Telegram migration fallback
+            const decWl = await this.decryptWatchlistEnvelopeWithMigrationFallback({
+              userKey,
               envelopeB64u: row.encrypted_item_b64u,
-              aadV2,
-              aadV1,
-              bucketSize: BUCKET_SIZE_USER_STATE,
-              maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+              userHash,
+              profileId,
+              rawMediaId,
+              keyVersion: kv,
+              revisionId: revId,
             });
+            decrypted = decWl.payload;
+            wlMigratedAad = decWl.usedMigratedAad;
           } else {
             const fallbackTs = Number(row.updated_at || Date.now());
             const parsedTmdbId = Number(canonicalMediaId.replace(/^(?:m|s|tv)_/i, '') || 0);
@@ -5310,9 +5541,12 @@ export class TelePortCatalogSyncEngine {
               is_deleted: isDel,
               updated_at: srvTs,
               item: decrypted,
-              dirty: false,
-              idempotency_key: '',
+              dirty: wlMigratedAad,
+              idempotency_key: wlMigratedAad ? generateIdempotencyKey() : '',
             };
+            if (wlMigratedAad) {
+              needsPostPullAadFlush = true;
+            }
             this.watchlistMap.set(key, merged);
             await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, merged);
             if (legacyKey && legacyKey !== key && this.watchlistMap.has(legacyKey)) {
@@ -5450,6 +5684,9 @@ export class TelePortCatalogSyncEngine {
     }
     if (watchlistMerged > 0) {
       this.emitWatchlistUpdatedEvent();
+    }
+    if (needsPostPullAadFlush) {
+      void this.flushDirtyUserState().catch(() => null);
     }
     return { ok: completedAllPages && decryptFailureCount === 0, progressMerged, watchlistMerged };
   }

@@ -431,19 +431,28 @@ class ImportR2Mixin:
         fallback_rev: int = 1,
         fallback_kv: int = 1,
     ) -> Tuple[int, int]:
-        """Auto-fetches (next_start_rev, key_version) from remote D1; falls back cleanly to pre-captured UI values."""
-        sql = "SELECT catalog_revision_id, current_key_version FROM system_meta WHERE id = 1"
+        """Auto-fetches read-only (next_start_rev, key_version) from remote D1 including any unfinalized partial chunk rows; falls back cleanly to pre-captured UI values."""
+        sql = (
+            "SELECT MAX(COALESCE(catalog_revision_id, 0), "
+            "COALESCE((SELECT MAX(revision_id) FROM media_catalog), 0), "
+            "COALESCE((SELECT MAX(revision_id) FROM media_sources), 0)) AS effective_head_rev, "
+            "catalog_revision_id, current_key_version FROM system_meta WHERE id = 1"
+        )
         rc, out = self._exec_sync_host(["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--json", "--command", sql], repo_dir)
         if rc == 0 and "[" in out:
             try:
                 row = extract_json_array_from_output(out)[0]["results"][0]
-                next_rev = int(row.get("catalog_revision_id", 0)) + 1
+                meta_rev = int(row.get("catalog_revision_id", 0) or 0)
+                eff_rev = max(meta_rev, int(row.get("effective_head_rev", meta_rev) or 0))
+                self._last_d1_head_gap = (meta_rev, eff_rev)
+                next_rev = eff_rev + 1
                 kv = max(1, int(row.get("current_key_version", 1)))
                 GLib.idle_add(self.start_rev_row.set_value, next_rev)
                 GLib.idle_add(self.key_version_row.set_value, kv)
                 return next_rev, kv
             except Exception:
                 pass
+        self._last_d1_head_gap = (0, 0)
         return max(1, int(fallback_rev)), max(1, int(fallback_kv))
 
     def _collect_encrypt_opts(self) -> Dict[str, Any]:
@@ -637,6 +646,11 @@ class ImportR2Mixin:
                 "ak": self.app_key_file_row.get_text().strip(),
                 "chunks_dir": self.chunks_dir_row.get_text().strip(),
                 "backup_dir": self.backup_dir_row.get_text().strip(),
+                "vault_dir": (
+                    self.vault_dir_row.get_text().strip()
+                    if hasattr(self, "vault_dir_row")
+                    else str(self.cfg.get("vault_dir", ""))
+                ),
                 "state_file": self.cfg.get("state_file", ""),
                 "delta_mode": bool(self.delta_mode_switch.get_active()),
                 "pack_seasons": bool(
@@ -657,6 +671,7 @@ class ImportR2Mixin:
         ak = str(snap["ak"])
         chunks_dir = str(snap["chunks_dir"])
         backup_dir = str(snap["backup_dir"])
+        vault_dir = str(snap.get("vault_dir") or self.cfg.get("vault_dir", "")).strip()
         state_file = str(snap["state_file"])
         if not repo_dir or not os.path.isdir(repo_dir):
             return False
@@ -678,6 +693,8 @@ class ImportR2Mixin:
             "--chunks-dir", chunks_dir,
             "--backup-dir", backup_dir,
         ]
+        if vault_dir:
+            argv.extend(["--vault-dir", vault_dir])
         if state_file:
             argv.extend(["--state-file", state_file])
         if not snap["delta_mode"]:
@@ -733,6 +750,11 @@ class ImportR2Mixin:
             "ak": self.app_key_file_row.get_text().strip(),
             "chunks_dir": self.chunks_dir_row.get_text().strip(),
             "backup_dir": self.backup_dir_row.get_text().strip(),
+            "vault_dir": (
+                self.vault_dir_row.get_text().strip()
+                if hasattr(self, "vault_dir_row")
+                else str(self.cfg.get("vault_dir", ""))
+            ),
             "state_file": self.cfg.get("state_file", ""),
             "delta_mode": bool(self.delta_mode_switch.get_active()),
             "has_pack_seasons": bool(getattr(self, "pack_seasons_switch", None)),
@@ -1699,8 +1721,12 @@ class ImportR2Mixin:
                                         )
                             self._set_status("1/3: Hole aktuellen Stand aus der Cloud…", 0.05)
                             start_rev, kv = self._fetch_d1_head_sync(
-                                repo_dir, db_name, enc_opts["fallback_rev"], enc_opts["fallback_kv"]
+                                repo_dir,
+                                db_name,
+                                enc_opts["fallback_rev"],
+                                enc_opts["fallback_kv"],
                             )
+                            head_meta_rev, head_eff_rev = getattr(self, "_last_d1_head_gap", (0, 0))
 
                             self._set_status("2/3: Verschlüssele neue Einträge lokal…", 0.15)
                             enc_argv = self._build_encrypt_argv(False, start_rev, kv, enc_opts)
@@ -1720,6 +1746,13 @@ class ImportR2Mixin:
                             try:
                                 summary = extract_json_object_from_output(out_e)["summary"]
                                 if int(summary.get("chunkCount", 0)) == 0:
+                                    if head_eff_rev > head_meta_rev:
+                                        now_ms_heal = int(time.time() * 1000)
+                                        heal_sql = f"UPDATE system_meta SET catalog_revision_id = MAX(catalog_revision_id, {int(head_eff_rev)}), updated_at = {now_ms_heal} WHERE id = 1;"
+                                        self._exec_sync_host(
+                                            ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", heal_sql],
+                                            repo_dir,
+                                        )
                                     if enc_opts["delta_mode"]:
                                         pending_loaded = self._read_owned_regular_file_nofollow(
                                             pending_state, "pendingDeltaState"

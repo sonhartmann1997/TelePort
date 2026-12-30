@@ -133,6 +133,7 @@ function parseArgs(argv) {
     chunksDir: path.join(defaultBaseDir, 'chunks'),
     backupDir: path.join(defaultBaseDir, 'backups'),
     stateFile: '',
+    vaultDir: '',
     deltaMode: true,
     packSeasons: true,
     pruneMissing: false,
@@ -148,6 +149,7 @@ function parseArgs(argv) {
     else if (a === '--chunks-dir') opts.chunksDir = argv[++i] || opts.chunksDir;
     else if (a === '--backup-dir') opts.backupDir = argv[++i] || opts.backupDir;
     else if (a === '--state-file') opts.stateFile = argv[++i] || '';
+    else if (a === '--vault-dir') opts.vaultDir = argv[++i] || '';
     else if (a === '--no-delta') opts.deltaMode = false;
     else if (a === '--no-pack-seasons') opts.packSeasons = false;
     else if (a === '--prune-missing') opts.pruneMissing = true;
@@ -166,29 +168,43 @@ function run(cmd, args, cwd, extraEnv = null) {
   return res.status ?? 1;
 }
 
-function resolveUserIdPepperEnv(appKeyFile) {
+function resolveUserIdPepperEnv(appKeyFile, vaultDir = '') {
   const fromEnv = String(process.env.USER_ID_PEPPER || process.env.USER_HASH_PEPPER || '').trim();
   if (fromEnv) {
     return { USER_ID_PEPPER: fromEnv };
   }
-  if (!appKeyFile) return null;
-  const secPath = path.join(path.dirname(path.resolve(appKeyFile)), 'cloudflare-worker-secrets.json');
-  try {
-    assertNotSymlinkOrForeignFile(secPath, 'cloudflare-worker-secrets.json');
-    const fd = fs.openSync(secPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-    try {
-      const st = fs.fstatSync(fd);
-      if (!st.isFile()) return null;
-      const raw = fs.readFileSync(fd, 'utf8');
-      const sec = JSON.parse(raw);
-      const pepper = String(sec?.USER_ID_PEPPER || sec?.USER_HASH_PEPPER || '').trim();
-      return pepper ? { USER_ID_PEPPER: pepper } : null;
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch {
-    return null;
+  const candidateDirs = [];
+  if (vaultDir && String(vaultDir).trim()) {
+    candidateDirs.push(path.resolve(String(vaultDir).trim()));
   }
+  if (appKeyFile && String(appKeyFile).trim()) {
+    const akDir = path.dirname(path.resolve(String(appKeyFile).trim()));
+    if (!candidateDirs.includes(akDir)) {
+      candidateDirs.push(akDir);
+    }
+  }
+  for (const dir of candidateDirs) {
+    const secPath = path.join(dir, 'cloudflare-worker-secrets.json');
+    try {
+      assertNotSymlinkOrForeignFile(secPath, 'cloudflare-worker-secrets.json');
+      const fd = fs.openSync(secPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      try {
+        const st = fs.fstatSync(fd);
+        if (!st.isFile()) continue;
+        const raw = fs.readFileSync(fd, 'utf8');
+        const sec = JSON.parse(raw);
+        const pepper = String(sec?.USER_ID_PEPPER || sec?.USER_HASH_PEPPER || '').trim();
+        if (pepper) {
+          return { USER_ID_PEPPER: pepper };
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      // Try next candidate directory
+    }
+  }
+  return null;
 }
 
 function stripAnsi(s) {
@@ -199,7 +215,8 @@ function fetchD1Head(dbName, cwd) {
   if (!/^[a-zA-Z0-9_-]{1,64}$/.test(String(dbName || ''))) {
     throw new Error(`INVALID_DB_NAME: '${dbName}'`);
   }
-  const sql = 'SELECT catalog_revision_id, current_key_version FROM system_meta WHERE id = 1;';
+  const sql =
+    'SELECT MAX(COALESCE(catalog_revision_id, 0), COALESCE((SELECT MAX(revision_id) FROM media_catalog), 0), COALESCE((SELECT MAX(revision_id) FROM media_sources), 0)) AS effective_head_rev, catalog_revision_id, current_key_version FROM system_meta WHERE id = 1;';
   const res = spawnSync('npx', ['-y', 'wrangler', 'd1', 'execute', dbName, '--remote', '--json', '--command', sql], {
     cwd,
     encoding: 'utf8',
@@ -231,9 +248,13 @@ function fetchD1Head(dbName, cwd) {
   if (!row || typeof row !== 'object') {
     throw new Error('D1_HEAD_MISSING_SYSTEM_META: system_meta row id=1 not found');
   }
+  const metaRev = Number(row.catalog_revision_id || 0);
+  const effectiveRev = Math.max(metaRev, Number(row.effective_head_rev ?? metaRev) || 0);
   return {
-    startRev: Math.max(1, Number(row.catalog_revision_id || 0) + 1),
+    startRev: Math.max(1, Math.floor(effectiveRev) + 1),
     keyVersion: Math.max(1, Number(row.current_key_version || 1)),
+    metaRev: Math.floor(metaRev),
+    effectiveRev: Math.floor(effectiveRev),
   };
 }
 
@@ -260,13 +281,15 @@ process.on('SIGINT', () => onSignal('SIGINT'));
 process.on('SIGTERM', () => onSignal('SIGTERM'));
 
 let exitCode = 0;
+let fetchedHeadInfo = null;
 try {
   if (!(fs.existsSync(ckptPath) && fs.existsSync(manifestPath))) {
     if (!opts.inputFile || !fs.existsSync(opts.inputFile)) {
       console.error(`[scheduled-catalog-upload] Input file missing: ${opts.inputFile}`);
       exitCode = 1;
     } else {
-      const { startRev, keyVersion } = fetchD1Head(opts.dbName, opts.repoDir);
+      fetchedHeadInfo = fetchD1Head(opts.dbName, opts.repoDir);
+      const { startRev, keyVersion } = fetchedHeadInfo;
       const encArgs = [
         'tsx',
         'scripts/import-catalog-bulk.ts',
@@ -288,7 +311,7 @@ try {
       if (opts.packSeasons) encArgs.push('--pack-seasons');
       if (opts.mapInvalidIds) encArgs.push('--map-invalid-ids');
 
-      const pepperEnv = resolveUserIdPepperEnv(opts.appKeyFile);
+      const pepperEnv = resolveUserIdPepperEnv(opts.appKeyFile, opts.vaultDir);
       const rcEnc = run('npx', encArgs, opts.repoDir, pepperEnv);
       if (rcEnc !== 0) exitCode = rcEnc;
     }
@@ -312,6 +335,14 @@ try {
       } catch (err) {
         console.error(`[scheduled-catalog-upload] Invalid manifest.json: ${err.message}`);
         exitCode = 1;
+      }
+
+      if (exitCode === 0 && !hasChunks && fetchedHeadInfo && fetchedHeadInfo.effectiveRev > fetchedHeadInfo.metaRev) {
+        const healSql = `UPDATE system_meta SET catalog_revision_id = MAX(catalog_revision_id, ${fetchedHeadInfo.effectiveRev}), updated_at = ${Date.now()} WHERE id = 1;`;
+        spawnSync('npx', ['-y', 'wrangler', 'd1', 'execute', opts.dbName, '--remote', '--command', healSql], {
+          cwd: opts.repoDir,
+          encoding: 'utf8',
+        });
       }
 
       if (exitCode === 0 && hasChunks) {

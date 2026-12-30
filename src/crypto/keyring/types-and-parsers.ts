@@ -56,6 +56,7 @@ export interface TeleportKeyringMeta {
   user_key_version: number;
   pinned_admin_ed25519_pubkey: string;
   user_hash: string;
+  migrated_from_user_hash?: string;
   role: UserRole;
   is_vip?: boolean;
   device_tier?: WelcomeDeviceTier;

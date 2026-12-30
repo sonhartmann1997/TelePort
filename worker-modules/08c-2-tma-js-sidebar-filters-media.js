@@ -2796,6 +2796,17 @@
               window._tpStatusBannerDismissed = false;
               if (v1Res && v1Res.ok && v1Res.bootstrapped_tag0) {
                 showHudToast("✅ Einladungs-Schlüssel (TPKEY1) automatisch mit deinem Konto verknüpft!");
+              } else if (v1Res && !v1Res.ok && v1Res.bootstrap_error_code) {
+                const ec = String(v1Res.bootstrap_error_code).toUpperCase();
+                if (ec === "TARGET_ACCOUNT_ALREADY_INITIALIZED") {
+                  showHudToast("⚠️ Dein Telegram-Konto ist bereits auf einem anderen Gerät eingerichtet. Bitte kopple dieses Gerät über dein Hauptgerät (QR / 6-Ziffern-Code).");
+                } else if (ec === "SHARED_PLACEHOLDER_ACCOUNT") {
+                  showHudToast("⚠️ Geteilte Multi-Geräte-Clubkarte kann nicht auf ein persönliches Telegram-Konto übertragen werden.");
+                } else if (ec === "MAX_ACTIVE_DEVICES_REACHED") {
+                  showHudToast("⚠️ Gerätelimit (4/4) auf deinem Telegram-Konto erreicht — lokale Verknüpfung abgebrochen.");
+                } else if (ec === "LINK_TELEGRAM_FAILED") {
+                  showHudToast("⚠️ Lokales Browser-Konto konnte nicht mit Telegram zusammengeführt werden.");
+                }
               }
               if (typeof syncDeviceOnboardingAutoCheckClient === "function") {
                 try { syncDeviceOnboardingAutoCheckClient(); } catch (_ac) {}
@@ -3105,6 +3116,17 @@
                 window._tpStatusBannerDismissed = false;
                 if (v1Res && v1Res.ok && v1Res.bootstrapped_tag0) {
                   showHudToast("✅ Einladungs-Schlüssel (TPKEY1) automatisch mit deinem Konto verknüpft!");
+                } else if (v1Res && !v1Res.ok && v1Res.bootstrap_error_code) {
+                  const ec = String(v1Res.bootstrap_error_code).toUpperCase();
+                  if (ec === "TARGET_ACCOUNT_ALREADY_INITIALIZED") {
+                    showHudToast("⚠️ Dein Telegram-Konto ist bereits auf einem anderen Gerät eingerichtet. Bitte kopple dieses Gerät über dein Hauptgerät (QR / 6-Ziffern-Code).");
+                  } else if (ec === "SHARED_PLACEHOLDER_ACCOUNT") {
+                    showHudToast("⚠️ Geteilte Multi-Geräte-Clubkarte kann nicht auf ein persönliches Telegram-Konto übertragen werden.");
+                  } else if (ec === "MAX_ACTIVE_DEVICES_REACHED") {
+                    showHudToast("⚠️ Gerätelimit (4/4) auf deinem Telegram-Konto erreicht — lokale Verknüpfung abgebrochen.");
+                  } else if (ec === "LINK_TELEGRAM_FAILED") {
+                    showHudToast("⚠️ Lokales Browser-Konto konnte nicht mit Telegram zusammengeführt werden.");
+                  }
                 }
                 if (typeof syncDeviceOnboardingAutoCheckClient === "function") {
                   try { syncDeviceOnboardingAutoCheckClient(); } catch (_ac) {}
@@ -3239,6 +3261,17 @@
               window._tpStatusBannerDismissed = false;
               if (v1Res && v1Res.ok && v1Res.bootstrapped_tag0) {
                 showHudToast("✅ Einladungs-Schlüssel (TPKEY1) automatisch mit deinem Konto verknüpft!");
+              } else if (v1Res && !v1Res.ok && v1Res.bootstrap_error_code) {
+                const ec = String(v1Res.bootstrap_error_code).toUpperCase();
+                if (ec === "TARGET_ACCOUNT_ALREADY_INITIALIZED") {
+                  showHudToast("⚠️ Dein Telegram-Konto ist bereits auf einem anderen Gerät eingerichtet. Bitte kopple dieses Gerät über dein Hauptgerät (QR / 6-Ziffern-Code).");
+                } else if (ec === "SHARED_PLACEHOLDER_ACCOUNT") {
+                  showHudToast("⚠️ Geteilte Multi-Geräte-Clubkarte kann nicht auf ein persönliches Telegram-Konto übertragen werden.");
+                } else if (ec === "MAX_ACTIVE_DEVICES_REACHED") {
+                  showHudToast("⚠️ Gerätelimit (4/4) auf deinem Telegram-Konto erreicht — lokale Verknüpfung abgebrochen.");
+                } else if (ec === "LINK_TELEGRAM_FAILED") {
+                  showHudToast("⚠️ Lokales Browser-Konto konnte nicht mit Telegram zusammengeführt werden.");
+                }
               }
               if (typeof syncDeviceOnboardingAutoCheckClient === "function") {
                 try { syncDeviceOnboardingAutoCheckClient(); } catch (_ac) {}
@@ -3363,6 +3396,11 @@
         if (typeof window._tpResetK3MagicDeferredClient === "function") {
           const accSysNow = typeof getTeleportSystemStatusClient === "function" ? getTeleportSystemStatusClient() : null;
           if (!accSysNow || !accSysNow.keyReady) {
+            window._tpResetK3MagicDeferredClient();
+          } else {
+            if (window.TelePortKeyring && typeof window.TelePortKeyring.clearPendingMagicLink === "function") {
+              try { window.TelePortKeyring.clearPendingMagicLink(); } catch (_cmErr) {}
+            }
             window._tpResetK3MagicDeferredClient();
           }
         }

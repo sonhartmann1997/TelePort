@@ -521,7 +521,8 @@ function buildCatalogMultiUpsertSql(tuples: string[]): string {
     `ON CONFLICT(media_id) DO UPDATE SET ` +
     `tmdb_id = excluded.tmdb_id, media_type = excluded.media_type, revision_id = excluded.revision_id, ` +
     `key_version = excluded.key_version, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, ` +
-    `encrypted_meta_b64u = excluded.encrypted_meta_b64u, updated_at = excluded.updated_at;`
+    `encrypted_meta_b64u = excluded.encrypted_meta_b64u, updated_at = excluded.updated_at ` +
+    `WHERE excluded.revision_id >= media_catalog.revision_id;`
   );
 }
 
@@ -548,7 +549,8 @@ function buildSourcesMultiUpsertSql(tuples: string[]): string {
     `ON CONFLICT(media_id, season, episode) DO UPDATE SET ` +
     `tmdb_id = excluded.tmdb_id, revision_id = excluded.revision_id, key_version = excluded.key_version, ` +
     `is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, ` +
-    `encrypted_sources_b64u = excluded.encrypted_sources_b64u, updated_at = excluded.updated_at;`
+    `encrypted_sources_b64u = excluded.encrypted_sources_b64u, updated_at = excluded.updated_at ` +
+    `WHERE excluded.revision_id >= media_sources.revision_id;`
   );
 }
 
@@ -567,13 +569,14 @@ function buildCatalogTombstoneSql(
   encryptedMetaB64u: string
 ): string {
   assertValidContractId(mediaId, 'media_id');
+  const safeRev = sqlSafeInt(revisionId, 'revision_id');
   return (
-    `UPDATE media_catalog SET revision_id = ${sqlSafeInt(revisionId, 'revision_id')}, ` +
+    `UPDATE media_catalog SET revision_id = ${safeRev}, ` +
     `key_version = ${sqlSafeInt(keyVersion, 'key_version')}, is_deleted = 1, ` +
     `deleted_at = ${sqlSafeInt(deletedAtMs, 'deleted_at')}, ` +
     `encrypted_meta_b64u = ${sqlSafeB64u(encryptedMetaB64u, 'encrypted_meta_b64u')}, ` +
     `updated_at = ${sqlSafeInt(deletedAtMs, 'updated_at')} ` +
-    `WHERE media_id = ${sqlQuoteString(mediaId)};`
+    `WHERE media_id = ${sqlQuoteString(mediaId)} AND revision_id <= ${safeRev};`
   );
 }
 
@@ -587,13 +590,14 @@ function buildSourcesTombstoneSql(
   encryptedSourcesB64u: string
 ): string {
   assertValidContractId(mediaId, 'media_id');
+  const safeRev = sqlSafeInt(revisionId, 'revision_id');
   return (
-    `UPDATE media_sources SET revision_id = ${sqlSafeInt(revisionId, 'revision_id')}, ` +
+    `UPDATE media_sources SET revision_id = ${safeRev}, ` +
     `key_version = ${sqlSafeInt(keyVersion, 'key_version')}, is_deleted = 1, ` +
     `deleted_at = ${sqlSafeInt(deletedAtMs, 'deleted_at')}, ` +
     `encrypted_sources_b64u = ${sqlSafeB64u(encryptedSourcesB64u, 'encrypted_sources_b64u')}, ` +
     `updated_at = ${sqlSafeInt(deletedAtMs, 'updated_at')} ` +
-    `WHERE media_id = ${sqlQuoteString(mediaId)} AND season = ${sqlSafeInt(season, 'season')} AND episode = ${sqlSafeInt(episode, 'episode')};`
+    `WHERE media_id = ${sqlQuoteString(mediaId)} AND season = ${sqlSafeInt(season, 'season')} AND episode = ${sqlSafeInt(episode, 'episode')} AND revision_id <= ${safeRev};`
   );
 }
 

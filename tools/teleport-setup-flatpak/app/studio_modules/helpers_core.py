@@ -1955,7 +1955,7 @@ def sync_wrangler_github_apk_vars(repo_dir: str, github_repo: str) -> bool:
     clean = normalize_github_repo(github_repo)
     if not is_valid_github_repo(clean):
         return False
-    dl_url = f"https://github.com/{clean}/releases/latest/download/TelePort-Universal.apk"
+    dl_url = f"https://github.com/{clean}/releases/download/latest-apk/TelePort-Universal.apk"
     return sync_wrangler_vars(
         repo_dir,
         {

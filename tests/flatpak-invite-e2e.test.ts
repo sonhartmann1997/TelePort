@@ -17,8 +17,10 @@ import {
   pruneExpiredLocalVaultStores,
   publishTrustedWelcomeInviteWithPrePersist,
   saveUserPskStore,
+  syncPendingTrustedClubCardPsks,
   syncPendingTrustedInvitePsks,
   validateTrustedInvitePolicy,
+  verifyAndBindDirectory,
   withUserPskFileLock,
   type VerifiedDirectoryDevice,
 } from '../scripts/admin-ops';
@@ -30,6 +32,7 @@ import {
 } from '../src/crypto/keyring/types-and-parsers';
 import {
   bytesToBase64Url,
+  computeInviteRegMacB64u,
   deriveEd25519PublicKeyRaw,
   deriveWelcomeEnvelopeKeys,
   deriveX25519PublicKeyRaw,
@@ -1152,6 +1155,347 @@ async function runTests(): Promise<void> {
     }
   }
   console.log('[PASS] 6. Hardened user-psks.json (at-rest AES-256-GCM + lock + persist-before-POST rollback), paginated sync & orphan _fb visibility verified');
+
+  // =========================================================================
+  // 7. Post-Audit Edge Cases:
+  //    - br_... -> Telegram PSK reconciliation (invite, club card & reg_mac_b64u fallback)
+  //    - Control Panel onboarded_key_version -> has_current_key_envelope (Aktiv vs Wartet on rotation)
+  //    - Monotonic revision_id SQL guards & Flatpak partial-head / --vault-dir contracts
+  // =========================================================================
+  {
+    const tmpAudit = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-audit-edge-'));
+    try {
+      const vaultDir = path.join(tmpAudit, 'vault');
+      await generateInitialVault(vaultDir, true);
+
+      // 7a. Welcome Invite claimed as br_... -> synced -> later linked to Telegram (tgUh7a)
+      const invId7a = `inv_${crypto.randomBytes(6).toString('hex')}`;
+      const psk7a = new Uint8Array(crypto.randomBytes(32));
+      const psk7aB64u = bytesToBase64Url(psk7a);
+      const brUh7a = `br_${crypto.randomBytes(14).toString('hex')}`;
+      const tgUh7a = 'uh_telegram_linked_7a_0001';
+
+      persistPendingTrustedInvitePsk(
+        vaultDir,
+        invId7a,
+        psk7a,
+        'Max_BrToTg',
+        Date.now() + 3600_000
+      );
+
+      // Step 1: Studio syncs while user is still br_... -> binds brUh7a and cleans up pending_invites
+      const syncBrRes = syncPendingTrustedInvitePsks({
+        vaultDir,
+        serverInvites: [{ invite_id: invId7a, status: 'completed', target_user_hash: brUh7a }],
+      });
+      assert.equal(syncBrRes.boundUsers.length, 1);
+      assert.equal(loadUserPskStore(vaultDir).users[brUh7a]?.user_psk_b64u, psk7aB64u);
+      assert.equal(loadUserPskStore(vaultDir).pending_invites[invId7a], undefined);
+
+      // Step 2: User subsequently links Telegram -> store.users[br_...] (via source vip_welcome_trusted:<id>)
+      // reconciles to store.users[tgUh7a] automatically!
+      const syncTgRes = syncPendingTrustedInvitePsks({
+        vaultDir,
+        serverInvites: [{ invite_id: invId7a, status: 'completed', target_user_hash: tgUh7a }],
+      });
+      assert.equal(syncTgRes.boundUsers.length, 1);
+      assert.equal(syncTgRes.boundUsers[0]?.user_hash, tgUh7a);
+      assert.equal(loadUserPskStore(vaultDir).users[tgUh7a]?.user_psk_b64u, psk7aB64u);
+
+      // 7b. Club Card retroactive br_... -> Telegram PSK migration + verifyAndBindDirectory reg_mac_b64u fallback
+      const cardId7b = 'cc_br_to_tg_01';
+      const brUh7b = `br_${crypto.randomBytes(14).toString('hex')}`;
+      const tgUh7b = 'uh_telegram_linked_7b_0002';
+      const psk7b = new Uint8Array(crypto.randomBytes(32));
+      const psk7bB64u = bytesToBase64Url(psk7b);
+      const st7b = loadUserPskStore(vaultDir);
+      st7b.users[brUh7b] = {
+        user_psk_b64u: psk7bB64u,
+        label: 'ClubCardMigrated',
+        bound_at: Date.now(),
+        source: `vip_club_card_trusted:${cardId7b}`,
+      };
+      saveUserPskStore(vaultDir, st7b);
+
+      const syncCardTg = syncPendingTrustedClubCardPsks({
+        vaultDir,
+        serverCards: [{ card_id: cardId7b, status: 'active', user_hash: tgUh7b, claims_count: 1 }],
+      });
+      assert.equal(syncCardTg.boundUsers.length, 1);
+      assert.equal(loadUserPskStore(vaultDir).users[tgUh7b]?.user_psk_b64u, psk7bB64u);
+
+      // Live-Pairing br_... -> Telegram migration matched cryptographically via reg_mac_b64u
+      const brUhLive = `br_${crypto.randomBytes(14).toString('hex')}`;
+      const tgUhLive = 'uh_telegram_livepair_7b_0003';
+      const pskLive = new Uint8Array(crypto.randomBytes(32));
+      const pskLiveB64u = bytesToBase64Url(pskLive);
+      const stLive = loadUserPskStore(vaultDir);
+      stLive.users[brUhLive] = {
+        user_psk_b64u: pskLiveB64u,
+        label: 'LivePairMigrated',
+        bound_at: Date.now(),
+        source: 'live_pairing_trusted',
+      };
+      saveUserPskStore(vaultDir, stLive);
+
+      const devLive = genClientDeviceKeys('dev_live_mig_01');
+      const regMacLive = await computeInviteRegMacB64u({
+        userPsk32: pskLive,
+        deviceId: devLive.deviceId,
+        devicePubKeyB64u: devLive.edPubB64u,
+        deviceEncPubKeyB64u: devLive.xPubB64u,
+        adminEd25519PubKeyB64u: adminPubB64u,
+      });
+      const bindDirRes = await verifyAndBindDirectory({
+        vaultDir,
+        adminPubKeyB64u: adminPubB64u,
+        rawDirectory: {
+          current_key_version: 1,
+          users: [
+            {
+              user_hash: tgUhLive,
+              role: 'trusted',
+              status: 'active',
+              devices: [
+                {
+                  device_id: devLive.deviceId,
+                  platform: 'web',
+                  device_name: 'MigratedBrowser',
+                  device_tier: 'trusted',
+                  device_pubkey_b64u: devLive.edPubB64u,
+                  enc_pub_key: devLive.xPubB64u,
+                  enc_key_sig_b64u: devLive.encKeySigB64u,
+                  reg_mac_b64u: regMacLive,
+                  is_revoked: false,
+                },
+              ],
+            },
+          ],
+        },
+      });
+      assert.ok(bindDirRes.newlyBoundUsers.includes(tgUhLive));
+      assert.equal(loadUserPskStore(vaultDir).users[tgUhLive]?.user_psk_b64u, pskLiveB64u);
+
+      // 7c. Control Panel status pill truth: VIP-invite device gets onboarded_key_version -> has_current_key_envelope=true,
+      //     and flips to false ("Wartet") when current_key_version rotates until new envelope is granted
+      const invId7c = `inv_${crypto.randomBytes(6).toString('hex')}`;
+      const code7c = generateVipInviteCode16();
+      const psk7c = new Uint8Array(crypto.randomBytes(32));
+      const sealed7c = await sealWelcomeEnvelopeV1({
+        inviteId: invId7c,
+        code16: code7c,
+        payload: {
+          schema: 1,
+          role: 'vip',
+          device_tier: 'trusted',
+          app_keys: { '1': liveAppKeyB64u },
+          active_app_key_version: 1,
+          user_key_b64u: bytesToBase64Url(new Uint8Array(crypto.randomBytes(32))),
+          user_psk_b64u: bytesToBase64Url(psk7c),
+          admin_ed25519_pubkey: adminPubB64u,
+        },
+      });
+      const create7c = await callWorker('POST', '/api/v1/admin/welcome-invites', {
+        adminSign: true,
+        body: {
+          invite_id: invId7c,
+          claim_token_hash_b64u: sealed7c.claimTokenHashB64u,
+          envelope_b64u: sealed7c.envelopeB64u,
+          role: 'vip',
+          device_tier: 'trusted',
+          expires_in_hours: 24,
+        },
+      });
+      assert.equal(create7c.status, 200);
+
+      const dev7c = genClientDeviceKeys('dev_cockpit_pill_7c');
+      const derived7c = await deriveWelcomeEnvelopeKeys(normalizeVipInviteCode16(code7c), invId7c);
+      const claim7c = await callWorker('POST', '/api/v1/welcome/claim', {
+        body: {
+          invite_id: invId7c,
+          claim_token_b64u: derived7c.claimTokenB64u,
+          device_id: dev7c.deviceId,
+          device_pubkey_b64u: dev7c.edPubB64u,
+          enc_pub_key: dev7c.xPubB64u,
+          enc_key_sig_b64u: dev7c.encKeySigB64u,
+          platform: 'web',
+          device_name: 'CockpitPillBrowser',
+        },
+      });
+      assert.equal(claim7c.status, 200);
+      const regMac7c = await computeInviteRegMacB64u({
+        userPsk32: psk7c,
+        deviceId: dev7c.deviceId,
+        devicePubKeyB64u: dev7c.edPubB64u,
+        deviceEncPubKeyB64u: dev7c.xPubB64u,
+        adminEd25519PubKeyB64u: adminPubB64u,
+      });
+      const ack7c = await callWorker('POST', '/api/v1/welcome/ack', {
+        headers: { Authorization: `Bearer ${claim7c.json.session_token}` },
+        body: {
+          invite_id: invId7c,
+          device_id: dev7c.deviceId,
+          claim_token_b64u: derived7c.claimTokenB64u,
+          active_key_version: 1,
+          reg_mac_b64u: regMac7c,
+        },
+      });
+      assert.equal(ack7c.status, 200);
+
+      const dirV1 = await callWorker('GET', '/api/v1/admin/devices-directory?include_all=1', { adminSign: true });
+      assert.equal(dirV1.status, 200);
+      const u7cV1 = (dirV1.json.users as any[]).find((u) => u.user_hash === claim7c.json.user_hash);
+      assert.ok(u7cV1, 'Claimed user must appear in devices-directory');
+      const d7cV1 = u7cV1.devices.find((d: any) => d.device_id === dev7c.deviceId);
+      assert.equal(d7cV1.has_current_key_envelope, true, 'Fresh VIP-invite device MUST show active (has_current_key_envelope=true)');
+      assert.equal(d7cV1.reg_mac_b64u, regMac7c, 'welcome/ack must persist reg_mac_b64u for trusted device');
+
+      // Bump system_meta.current_key_version to 2 -> device must flip to waiting (has_current_key_envelope=false)
+      sqlite.prepare('UPDATE system_meta SET current_key_version = 2 WHERE id = 1').run();
+      const dirV2 = await callWorker('GET', '/api/v1/admin/devices-directory?include_all=1', { adminSign: true });
+      const u7cV2 = (dirV2.json.users as any[]).find((u) => u.user_hash === claim7c.json.user_hash);
+      const d7cV2 = u7cV2.devices.find((d: any) => d.device_id === dev7c.deviceId);
+      assert.equal(d7cV2.has_current_key_envelope, false, 'After key rotation to v2 without v2 envelope, device must flip to waiting');
+
+      // 7c-2 (L1): An OLD v1 invite created before rotation to v2 MUST record onboarded_key_version=1 when claimed during v2
+      //            so Control Panel truthfully shows "Wartet" (NOT fake "Aktiv"!)
+      const invOldV1Id = `inv_${crypto.randomBytes(6).toString('hex')}`;
+      const codeOldV1 = generateVipInviteCode16();
+      const sealedOldV1 = await sealWelcomeEnvelopeV1({
+        inviteId: invOldV1Id,
+        code16: codeOldV1,
+        payload: {
+          schema: 1,
+          role: 'vip',
+          device_tier: 'leaf',
+          app_keys: { '1': liveAppKeyB64u },
+          active_app_key_version: 1,
+          user_key_b64u: bytesToBase64Url(new Uint8Array(crypto.randomBytes(32))),
+          admin_ed25519_pubkey: adminPubB64u,
+        },
+      });
+      const createOldV1 = await callWorker('POST', '/api/v1/admin/welcome-invites', {
+        adminSign: true,
+        body: {
+          invite_id: invOldV1Id,
+          claim_token_hash_b64u: sealedOldV1.claimTokenHashB64u,
+          envelope_b64u: sealedOldV1.envelopeB64u,
+          role: 'vip',
+          device_tier: 'leaf',
+          key_version: 1,
+          expires_in_hours: 24,
+        },
+      });
+      assert.equal(createOldV1.status, 200);
+      const devOldV1 = genClientDeviceKeys('dev_old_v1_during_v2');
+      const derivedOldV1 = await deriveWelcomeEnvelopeKeys(normalizeVipInviteCode16(codeOldV1), invOldV1Id);
+      const claimOldV1 = await callWorker('POST', '/api/v1/welcome/claim', {
+        body: {
+          invite_id: invOldV1Id,
+          claim_token_b64u: derivedOldV1.claimTokenB64u,
+          device_id: devOldV1.deviceId,
+          device_pubkey_b64u: devOldV1.edPubB64u,
+          enc_pub_key: devOldV1.xPubB64u,
+          enc_key_sig_b64u: devOldV1.encKeySigB64u,
+          platform: 'web',
+          device_name: 'OldV1InviteBrowser',
+        },
+      });
+      assert.equal(claimOldV1.status, 200);
+      const dirOldV1 = await callWorker('GET', '/api/v1/admin/devices-directory?include_all=1', { adminSign: true });
+      const uOldV1 = (dirOldV1.json.users as any[]).find((u) => u.user_hash === claimOldV1.json.user_hash);
+      const dOldV1 = uOldV1.devices.find((d: any) => d.device_id === devOldV1.deviceId);
+      assert.equal(dOldV1.onboarded_key_version, 1, 'Claiming a v1 invite during v2 must record onboarded_key_version=1');
+      assert.equal(dOldV1.has_current_key_envelope, false, 'Device with only v1 key during v2 MUST show waiting, never fake active');
+      sqlite.prepare('UPDATE system_meta SET current_key_version = 1 WHERE id = 1').run();
+
+      // 7c-3 (L2): POST /api/v1/account/link-telegram onto an ALREADY-INITIALIZED Telegram account (existing device)
+      //            MUST return 409 TARGET_ACCOUNT_ALREADY_INITIALIZED to prevent cryptographic Split-Brain!
+      const initTgId = '998877661';
+      const computeUhFn = evalInSandbox<(e: any, tgId: string) => Promise<string>>('tpV1ComputeUserHash');
+      const initTgUh = await computeUhFn(env, initTgId);
+      const nowLink = Date.now();
+      const existingTgDev = genClientDeviceKeys('dev_tg_already_init_01');
+      sqlite
+        .prepare(
+          "INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?, 'trusted', 'active', 1, ?, ?)"
+        )
+        .run(initTgUh, nowLink, nowLink);
+      sqlite
+        .prepare(
+          "INSERT OR REPLACE INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, device_tier, onboarded_key_version, revoked_by_admin, revoked_at, last_seen_at, created_at) VALUES (?, ?, 'web', 'ExistingPhone', ?, ?, ?, '', 'trusted', 1, 0, NULL, ?, ?)"
+        )
+        .run(
+          initTgUh,
+          existingTgDev.deviceId,
+          existingTgDev.edPubB64u,
+          existingTgDev.xPubB64u,
+          existingTgDev.encKeySigB64u,
+          nowLink,
+          nowLink
+        );
+      const signTmaTokFn = evalInSandbox<(e: any, kind: string, payload: any) => Promise<string>>('tpV1SignToken');
+      const existingTgSessTok = await signTmaTokFn(env, 'tp1s', {
+        uh: initTgUh,
+        role: 'trusted',
+        vip: 1,
+        did: existingTgDev.deviceId,
+        tma: 1,
+        exp: nowLink + 3600_000,
+      });
+      const linkConflictBody = { session_token: existingTgSessTok };
+      const linkConflictRaw = JSON.stringify(linkConflictBody);
+      const linkConflictTs = String(Date.now());
+      const linkConflictSig = bytesToBase64Url(
+        ed25519SignRaw(
+          dev7c.edSeed,
+          new TextEncoder().encode(
+            `TP_DEV_AUTH_V2\nPOST\n/api/v1/account/link-telegram\n${dev7c.deviceId}\n${linkConflictTs}\n${sha256HexSync(linkConflictRaw)}`
+          )
+        )
+      );
+      const linkConflictRes = await callWorker('POST', '/api/v1/account/link-telegram', {
+        headers: {
+          'X-Device-Id': dev7c.deviceId,
+          'X-TP-Device-Id': dev7c.deviceId,
+          'X-TP-Timestamp': linkConflictTs,
+          'X-TP-Signature': linkConflictSig,
+          'X-TP-Body-SHA256': sha256HexSync(linkConflictRaw),
+          Authorization: `Bearer ${existingTgSessTok}`,
+          'X-Teleport-Session': existingTgSessTok,
+        },
+        body: linkConflictBody,
+      });
+      assert.equal(
+        linkConflictRes.status,
+        409,
+        `link-telegram onto already-initialized TG account must return 409, got ${linkConflictRes.status}: ${linkConflictRes.text}`
+      );
+      assert.equal(linkConflictRes.json.error, 'TARGET_ACCOUNT_ALREADY_INITIALIZED');
+      assert.equal(linkConflictRes.json.requires_live_pairing, true);
+
+      // 7d. Verify Flatpak partial-update SQL monotonicity & --vault-dir contracts
+      const importBulkSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'import-catalog-bulk.ts'), 'utf8');
+      assert.ok(
+        importBulkSrc.includes('WHERE excluded.revision_id >= media_catalog.revision_id'),
+        'import-catalog-bulk.ts must guard media_catalog upserts with monotonic revision_id check'
+      );
+      assert.ok(
+        importBulkSrc.includes('WHERE excluded.revision_id >= media_sources.revision_id'),
+        'import-catalog-bulk.ts must guard media_sources upserts with monotonic revision_id check'
+      );
+      const schedUploadSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'scheduled-catalog-upload.mjs'), 'utf8');
+      const mixinImportSrc = fs.readFileSync(
+        path.join(REPO_ROOT, 'tools', 'teleport-setup-flatpak', 'app', 'studio_modules', 'mixin_import_r2.py'),
+        'utf8'
+      );
+      assert.ok(schedUploadSrc.includes("'--vault-dir'") && schedUploadSrc.includes('effective_head_rev'));
+      assert.ok(mixinImportSrc.includes('"--vault-dir"') && mixinImportSrc.includes('effective_head_rev'));
+    } finally {
+      fs.rmSync(tmpAudit, { recursive: true, force: true });
+    }
+  }
+  console.log('[PASS] 7. Post-audit br_->Telegram PSK reconciliation, Control Panel onboarded_key_version & partial-update SQL guards verified');
 }
 
 runTests().catch((err) => {

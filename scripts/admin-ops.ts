@@ -1292,6 +1292,35 @@ export function syncPendingTrustedInvitePsks(opts: {
       }
     }
 
+    // Reconcile already-bound br_... user PSKs whose completed welcome_envelopes row subsequently linked to Telegram
+    for (const [oldUh, userRec] of Object.entries(store.users)) {
+      if (!/^br_[0-9a-f]{24,32}$/i.test(oldUh)) continue;
+      const src = String(userRec?.source || '').trim();
+      if (!src.startsWith('vip_welcome_trusted:')) continue;
+      const invId = src.slice('vip_welcome_trusted:'.length).trim();
+      if (!invId) continue;
+      const srv = byId.get(invId);
+      if (!srv) continue;
+      const st = String(srv.status || '').trim().toLowerCase();
+      const claimedUh = String(srv.target_user_hash || '').trim();
+      if (st === 'completed' && claimedUh && claimedUh !== oldUh && !/^br_[0-9a-f]{24,32}$/i.test(claimedUh)) {
+        const existingTarget = store.users[claimedUh];
+        if (!existingTarget || !String(existingTarget.user_psk_b64u || '').trim()) {
+          store.users[claimedUh] = {
+            user_psk_b64u: userRec.user_psk_b64u,
+            label: userRec.label || '',
+            bound_at: nowMs,
+            source: src,
+          };
+          if (userRec.label) {
+            saveAdminContactLabel(opts.vaultDir, claimedUh, userRec.label);
+          }
+          boundUsers.push({ invite_id: invId, user_hash: claimedUh });
+          changed = true;
+        }
+      }
+    }
+
     if (changed) {
       saveUserPskStore(opts.vaultDir, store);
     }
@@ -1381,6 +1410,38 @@ export function syncPendingTrustedClubCardPsks(opts: {
         delete store.pending_invites[key];
         prunedCards.push(cid);
         changed = true;
+      }
+    }
+
+    // Reconcile already-bound br_... user PSKs whose club_cards row subsequently linked to Telegram
+    for (const [oldUh, userRec] of Object.entries(store.users)) {
+      if (!/^br_[0-9a-f]{24,32}$/i.test(oldUh)) continue;
+      const src = String(userRec?.source || '').trim();
+      if (!src.startsWith('vip_club_card_trusted:')) continue;
+      const cid = src.slice('vip_club_card_trusted:'.length).trim();
+      if (!cid) continue;
+      const srv = byId.get(cid);
+      if (!srv) continue;
+      const pairedId = String(srv.paired_card_id || '').trim();
+      const siblingSrv =
+        (pairedId ? byId.get(pairedId) : undefined) ||
+        opts.serverCards.find((r) => String(r?.paired_card_id || '').trim() === cid);
+      const cardUh = String(srv.user_hash || siblingSrv?.user_hash || '').trim();
+      if (cardUh && cardUh !== oldUh && !/^br_[0-9a-f]{24,32}$/i.test(cardUh)) {
+        const existingTarget = store.users[cardUh];
+        if (!existingTarget || !String(existingTarget.user_psk_b64u || '').trim()) {
+          store.users[cardUh] = {
+            user_psk_b64u: userRec.user_psk_b64u,
+            label: userRec.label || '',
+            bound_at: nowMs,
+            source: src,
+          };
+          if (userRec.label) {
+            saveAdminContactLabel(opts.vaultDir, cardUh, userRec.label);
+          }
+          boundUsers.push({ card_id: cid, user_hash: cardUh });
+          changed = true;
+        }
       }
     }
 
@@ -2938,6 +2999,45 @@ export async function verifyAndBindDirectory(opts: {
           }
           if (matched) break;
 
+          // Reconcile br_... -> Telegram account link via constant-time reg_mac_b64u verification (covers live_pairing_trusted too)
+          if (!store.users[uh] && !/^br_[0-9a-f]{24,32}$/i.test(uh)) {
+            for (const [oldBrUh, oldBrRec] of Object.entries(store.users)) {
+              if (!/^br_[0-9a-f]{24,32}$/i.test(oldBrUh)) continue;
+              const rawBrPsk = String(oldBrRec?.user_psk_b64u || '').trim();
+              if (!rawBrPsk) continue;
+              const candBrPsk = base64UrlToBytes(rawBrPsk);
+              try {
+                const okBr = await verifyInviteRegMacB64u({
+                  regMacB64u: regMac,
+                  userPsk32: candBrPsk,
+                  deviceId: d.device_id,
+                  devicePubKeyB64u: d.device_pubkey_b64u,
+                  deviceEncPubKeyB64u: d.enc_pub_key,
+                  adminEd25519PubKeyB64u: opts.adminPubKeyB64u,
+                });
+                if (okBr) {
+                  store.users[uh] = {
+                    user_psk_b64u: rawBrPsk,
+                    label: oldBrRec.label || '',
+                    bound_at: Date.now(),
+                    source: `migrated_br_mac_match:${oldBrUh.slice(0, 15)}`,
+                  };
+                  if (oldBrRec.label) {
+                    saveAdminContactLabel(opts.vaultDir, uh, oldBrRec.label);
+                    contacts[uh] = { tg_id: contacts[uh]?.tg_id || '', label: contacts[uh]?.label || oldBrRec.label };
+                  }
+                  storeChanged = true;
+                  newlyBoundUsers.push(uh);
+                  matched = true;
+                  break;
+                }
+              } finally {
+                candBrPsk.fill(0);
+              }
+            }
+            if (matched) break;
+          }
+
           if (!store.users[uh] && legacyPsk) {
             const okLegacy = await verifyInviteRegMacB64u({
               regMacB64u: regMac,
@@ -4346,6 +4446,7 @@ async function main() {
                 envelope_b64u: sealed.envelopeB64u,
                 role: 'vip',
                 device_tier: deviceTierArg,
+                key_version: keyringBundle.active_app_key_version,
                 label_hint_enc: labelHintEnc,
                 ...(resolvedTargetUh ? { target_user_hash: resolvedTargetUh } : {}),
                 ...(effectiveStrictTarget ? { strict_target: true } : {}),
@@ -4727,6 +4828,7 @@ async function main() {
             wrapped_welcome_b64u: wrappedWelcome,
             role: 'vip',
             device_tier: effectiveDeviceTier,
+            key_version: keyringBundle.active_app_key_version,
             ...(Object.keys(wrappedAppKeysForD1).length > 0
               ? { wrapped_app_keys: wrappedAppKeysForD1 }
               : {}),
@@ -5035,6 +5137,7 @@ async function main() {
               claim_token_hash_b64u: sealedPrimary.claimTokenHashB64u,
               envelope_b64u: sealedPrimary.envelopeB64u,
               device_tier: deviceTierArg,
+              key_version: keyringBundle.active_app_key_version,
               ...(expiresAtMs > 0 ? { expires_at_ms: expiresAtMs } : {}),
               ...(maxClaimsArg > 0 ? { max_claims: maxClaimsArg } : {}),
               ...(requireTelegramFlag ? { require_telegram: true } : {}),
@@ -5047,6 +5150,7 @@ async function main() {
               claim_token_hash_b64u: sealedFallback.claimTokenHashB64u,
               envelope_b64u: sealedFallback.envelopeB64u,
               device_tier: deviceTierArg,
+              key_version: keyringBundle.active_app_key_version,
               ...(expiresAtMs > 0 ? { expires_at_ms: expiresAtMs } : {}),
               ...(maxClaimsArg > 0 ? { max_claims: maxClaimsArg } : {}),
               ...(requireTelegramFlag ? { require_telegram: true } : {}),
