@@ -1546,12 +1546,34 @@
           }, 230);
         };
 
+        const resetStaleRandomPullStateClient = () => {
+          const hadPull = Boolean(pullMode || pullActive || window.__tpRandomPullActive);
+          pullMode = "";
+          pullActive = false;
+          pullArmed = false;
+          pullHalfTicked = false;
+          pullPointerIsMouse = false;
+          window.__tpRandomPullActive = false;
+          if (hadPull && !wheelRandomLaunching) {
+            try { closeRandomPullStageVisualClient(); } catch (_e) {}
+          }
+        };
+        document.addEventListener("visibilitychange", () => {
+          if (document.hidden) resetStaleRandomPullStateClient();
+        });
+        window.addEventListener("pagehide", resetStaleRandomPullStateClient);
+        window.addEventListener("blur", resetStaleRandomPullStateClient);
+        window.addEventListener("tp:app-sleep-change", (ev) => {
+          if (ev && ev.detail && ev.detail.sleeping) resetStaleRandomPullStateClient();
+        });
+
         // --- A. Touch-Zug kräftig nach unten (Suchleiste/Topbar oder ganz oben am Seitenrand) ---
         document.addEventListener("touchstart", (ev) => {
+          if (pullMode && !pullActive) pullMode = "";
           if (!ev.touches || ev.touches.length !== 1) return;
           if (isBlockedForRandomGesture()) return;
           const t = ev.target;
-          if (t && typeof t.closest === "function" && t.closest(".expandable-desc-box.is-expanded")) return;
+          if (t && typeof t.closest === "function" && t.closest(".expandable-desc-box.is-expanded, .floating-filter-bar, .ff-controls-grid")) return;
           const inBarHandle = isTopBarPullHandle(t);
           const settledAtTop = (Date.now() - lastNonTopScrollAt) > 450;
           const canTopPull = !inBarHandle && settledAtTop && canPageTopRandomPull();

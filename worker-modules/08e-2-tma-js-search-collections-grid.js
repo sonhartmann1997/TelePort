@@ -1345,9 +1345,19 @@
             '</div>')
           : '';
 
+        if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+          window.requestAnimationFrame(() => {
+            if (typeof window.syncFloatingFilterBarScrollCueClient === "function") {
+              window.syncFloatingFilterBarScrollCueClient();
+            }
+          });
+        }
+
         return '<div class="floating-filter-bar">' +
-          '<div class="ff-controls-grid">' +
-            controlsHtml +
+          '<div class="ff-controls-scroll-wrap">' +
+            '<div class="ff-controls-grid">' +
+              controlsHtml +
+            '</div>' +
           '</div>' +
           fallbackBannerHtml +
           typoBannerHtml +
@@ -1358,6 +1368,32 @@
             '</div>'
           ) : '') +
         '</div>';
+      }
+
+      function syncFloatingFilterBarScrollCueClient() {
+        const wraps = document.querySelectorAll(".ff-controls-scroll-wrap");
+        wraps.forEach((wrap) => {
+          const grid = wrap.querySelector(".ff-controls-grid");
+          if (!grid) return;
+          const updateFade = () => {
+            const maxScroll = Math.max(0, (grid.scrollWidth || 0) - (grid.clientWidth || 0));
+            const sl = grid.scrollLeft || 0;
+            wrap.classList.toggle("ff-can-scroll-left", maxScroll > 6 && sl > 4);
+            wrap.classList.toggle("ff-can-scroll-right", maxScroll > 6 && sl < maxScroll - 4);
+          };
+          if (!grid._tpScrollFadeBound) {
+            grid._tpScrollFadeBound = true;
+            grid.addEventListener("scroll", updateFade, { passive: true });
+          }
+          updateFade();
+        });
+      }
+      if (typeof window !== "undefined") {
+        window.syncFloatingFilterBarScrollCueClient = syncFloatingFilterBarScrollCueClient;
+        if (!window._tpFfScrollFadeResizeBound) {
+          window._tpFfScrollFadeResizeBound = true;
+          window.addEventListener("resize", syncFloatingFilterBarScrollCueClient, { passive: true });
+        }
       }
 
       async function resetAllCatalogFiltersAndSortQuickClient(ev) {

@@ -315,16 +315,30 @@
       }
 
       const deWatch = data["watch/providers"]?.results?.DE;
-      const flatrate = (deWatch?.flatrate || []).slice(0, 4).map(p => p.provider_name).join(", ") || null;
-      const deWatchAll = [
-        ...(deWatch?.flatrate || []),
-        ...(deWatch?.free || []),
-        ...(deWatch?.ads || []),
-        ...(deWatch?.rent || []),
-        ...(deWatch?.buy || [])
-      ];
-      const providerIds = Array.from(new Set(deWatchAll.map(p => p.provider_id).filter(Boolean)));
-      const allProviders = Array.from(new Set(deWatchAll.map(p => p.provider_name).filter(Boolean))).join(", ") || flatrate || "";
+      const deFlatList = Array.isArray(deWatch?.flatrate) ? deWatch.flatrate : [];
+      const deFreeList = Array.isArray(deWatch?.free) ? deWatch.free : [];
+      const deAdsList = Array.isArray(deWatch?.ads) ? deWatch.ads : [];
+      const deRentList = Array.isArray(deWatch?.rent) ? deWatch.rent : [];
+      const deBuyList = Array.isArray(deWatch?.buy) ? deWatch.buy : [];
+      const deIncludedList = [...deFlatList, ...deFreeList, ...deAdsList];
+      const flatrate = Array.from(new Set(deIncludedList.map(p => p?.provider_name).filter(Boolean))).slice(0, 5).join(", ") || null;
+      const includedProviderIdSet = new Set(deIncludedList.map(p => Number(p?.provider_id)).filter(n => Number.isFinite(n) && n > 0));
+      const paidOnlyProviders = Array.from(new Set(
+        [...deRentList, ...deBuyList]
+          .filter(p => p && !includedProviderIdSet.has(Number(p.provider_id)))
+          .map(p => p.provider_name)
+          .filter(Boolean)
+      )).slice(0, 6).join(", ");
+      const providerMonetization = {
+        flatrate: Array.from(new Set(deFlatList.map(p => Number(p?.provider_id)).filter(n => Number.isFinite(n) && n > 0))),
+        free: Array.from(new Set(deFreeList.map(p => Number(p?.provider_id)).filter(n => Number.isFinite(n) && n > 0))),
+        ads: Array.from(new Set(deAdsList.map(p => Number(p?.provider_id)).filter(n => Number.isFinite(n) && n > 0))),
+        rent: Array.from(new Set(deRentList.map(p => Number(p?.provider_id)).filter(n => Number.isFinite(n) && n > 0))),
+        buy: Array.from(new Set(deBuyList.map(p => Number(p?.provider_id)).filter(n => Number.isFinite(n) && n > 0)))
+      };
+      const deWatchAll = [...deIncludedList, ...deRentList, ...deBuyList];
+      const providerIds = Array.from(new Set(deIncludedList.map(p => p?.provider_id).filter(Boolean)));
+      const allProviders = Array.from(new Set(deWatchAll.map(p => p?.provider_name).filter(Boolean))).join(", ") || flatrate || "";
       const studiosList = (data.production_companies || [])
         .filter(c => c && c.name)
         .slice(0, 6)
@@ -363,6 +377,8 @@
         tagline: String(data.tagline || "").trim(),
         isEnglishFallback,
         providers: flatrate,
+        paidOnlyProviders,
+        providerMonetization,
         allProviders,
         providerIds,
         poster_path: posterPath,
@@ -679,16 +695,30 @@
       }
 
       const deWatch = data["watch/providers"]?.results?.DE;
-      const flatrate = (deWatch?.flatrate || []).slice(0, 4).map(p => p.provider_name).join(", ") || null;
-      const deWatchAll = [
-        ...(deWatch?.flatrate || []),
-        ...(deWatch?.free || []),
-        ...(deWatch?.ads || []),
-        ...(deWatch?.rent || []),
-        ...(deWatch?.buy || [])
-      ];
-      const providerIds = Array.from(new Set(deWatchAll.map(p => p.provider_id).filter(Boolean)));
-      const allProviders = Array.from(new Set(deWatchAll.map(p => p.provider_name).filter(Boolean))).join(", ") || flatrate || "";
+      const deFlatList = Array.isArray(deWatch?.flatrate) ? deWatch.flatrate : [];
+      const deFreeList = Array.isArray(deWatch?.free) ? deWatch.free : [];
+      const deAdsList = Array.isArray(deWatch?.ads) ? deWatch.ads : [];
+      const deRentList = Array.isArray(deWatch?.rent) ? deWatch.rent : [];
+      const deBuyList = Array.isArray(deWatch?.buy) ? deWatch.buy : [];
+      const deIncludedList = [...deFlatList, ...deFreeList, ...deAdsList];
+      const flatrate = Array.from(new Set(deIncludedList.map(p => p?.provider_name).filter(Boolean))).slice(0, 5).join(", ") || null;
+      const includedProviderIdSet = new Set(deIncludedList.map(p => Number(p?.provider_id)).filter(n => Number.isFinite(n) && n > 0));
+      const paidOnlyProviders = Array.from(new Set(
+        [...deRentList, ...deBuyList]
+          .filter(p => p && !includedProviderIdSet.has(Number(p.provider_id)))
+          .map(p => p.provider_name)
+          .filter(Boolean)
+      )).slice(0, 6).join(", ");
+      const providerMonetization = {
+        flatrate: Array.from(new Set(deFlatList.map(p => Number(p?.provider_id)).filter(n => Number.isFinite(n) && n > 0))),
+        free: Array.from(new Set(deFreeList.map(p => Number(p?.provider_id)).filter(n => Number.isFinite(n) && n > 0))),
+        ads: Array.from(new Set(deAdsList.map(p => Number(p?.provider_id)).filter(n => Number.isFinite(n) && n > 0))),
+        rent: Array.from(new Set(deRentList.map(p => Number(p?.provider_id)).filter(n => Number.isFinite(n) && n > 0))),
+        buy: Array.from(new Set(deBuyList.map(p => Number(p?.provider_id)).filter(n => Number.isFinite(n) && n > 0)))
+      };
+      const deWatchAll = [...deIncludedList, ...deRentList, ...deBuyList];
+      const providerIds = Array.from(new Set(deIncludedList.map(p => p?.provider_id).filter(Boolean)));
+      const allProviders = Array.from(new Set(deWatchAll.map(p => p?.provider_name).filter(Boolean))).join(", ") || flatrate || "";
       const studiosList = [...(data.production_companies || []), ...(data.networks || [])]
         .filter(c => c && c.name)
         .slice(0, 6)
@@ -750,6 +780,8 @@
         tagline: String(data.tagline || "").trim(),
         isEnglishFallback,
         providers: flatrate,
+        paidOnlyProviders,
+        providerMonetization,
         allProviders,
         providerIds,
         poster_path: posterPath,

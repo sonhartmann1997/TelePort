@@ -1029,27 +1029,70 @@ import { AsyncLocalStorage } from "node:async_hooks";
     return out;
   }
 
-  // Erzeugt direkte "In Netflix öffnen", "In Disney+ öffnen" usw. Buttons anhand der verfügbaren Watch-Provider
-  function buildStreamingProviderButtons(details) {
-    if (!details) return [];
+  // Anti-Troll-Guard: Erzeugt direkte "In Netflix öffnen", "In Disney+ öffnen" usw. Buttons
+  // AUSSCHLIESSLICH für verifizierte Flatrate-/Abo-/Gratis-/Werbe-Anbieter (niemals still auf Leihen/Kaufen zurückfallen!)
+  function classifyStreamingProviderButtons(details, opts = {}) {
+    if (!details) return { flatrateButtons: [], paidOnlyButtons: [] };
     const cleanTitle = String(details.title || details.name || "").replace(/\s*\(\d{4}\)$/, "").trim();
-    if (!cleanTitle) return [];
+    if (!cleanTitle) return { flatrateButtons: [], paidOnlyButtons: [] };
 
-    // Bevorzuge Flatrate-Anbieter (details.providers), ansonsten fallback auf alle Provider
+    const monetization = details.providerMonetization && typeof details.providerMonetization === "object"
+      ? details.providerMonetization
+      : null;
+
+    const flatIds = new Set(
+      monetization
+        ? [
+            ...(Array.isArray(monetization.flatrate) ? monetization.flatrate : []),
+            ...(Array.isArray(monetization.free) ? monetization.free : []),
+            ...(Array.isArray(monetization.ads) ? monetization.ads : [])
+          ].map(Number).filter(n => Number.isFinite(n) && n > 0)
+        : []
+    );
+    const freeIds = new Set(
+      monetization
+        ? [
+            ...(Array.isArray(monetization.free) ? monetization.free : []),
+            ...(Array.isArray(monetization.ads) ? monetization.ads : [])
+          ].map(Number).filter(n => Number.isFinite(n) && n > 0)
+        : []
+    );
+    const rentIds = new Set(
+      monetization && Array.isArray(monetization.rent)
+        ? monetization.rent.map(Number).filter(n => Number.isFinite(n) && n > 0)
+        : []
+    );
+    const buyIds = new Set(
+      monetization && Array.isArray(monetization.buy)
+        ? monetization.buy.map(Number).filter(n => Number.isFinite(n) && n > 0)
+        : []
+    );
+
     const flatrateLower = String(details.providers || "").toLowerCase();
-    const allLower = String(details.allProviders || details.providers || "").toLowerCase();
-    const providerIds = Array.isArray(details.providerIds) ? details.providerIds.map(Number) : [];
+    const paidOnlyLower = String(details.paidOnlyProviders || "").toLowerCase();
+    const allLower = String(details.allProviders || "").toLowerCase();
+    const preferredSet = new Set(
+      (Array.isArray(opts.preferredPlatformIds) ? opts.preferredPlatformIds : [])
+        .map(x => String(x || "").toLowerCase().trim())
+        .filter(Boolean)
+    );
 
-    const matchedFlatrate = [];
-    const matchedOther = [];
+    const flatrateButtons = [];
+    const paidOnlyButtons = [];
 
     for (const pl of PLATFORM_OPTIONS) {
-      const nameHitFlat = flatrateLower && pl.match.some(m => matchPlatformKeyword(flatrateLower, m));
-      const idHit = providerIds.some(id => pl.providerIds.includes(id));
-      const nameHitAll = allLower && pl.match.some(m => matchPlatformKeyword(allLower, m));
+      const idHitFlat = flatIds.size > 0 && pl.providerIds.some(id => flatIds.has(id));
+      const idHitFree = freeIds.size > 0 && pl.providerIds.some(id => freeIds.has(id));
+      const nameHitFlat = Boolean(
+        flatrateLower &&
+        flatrateLower !== "keine angabe" &&
+        flatrateLower !== "derzeit keine flatrate bekannt" &&
+        pl.match.some(m => matchPlatformKeyword(flatrateLower, m))
+      );
 
-      if (nameHitFlat || idHit || nameHitAll) {
-        const entry = {
+      if (idHitFlat || nameHitFlat) {
+        const isFreeOnly = idHitFree && !(monetization && Array.isArray(monetization.flatrate) && pl.providerIds.some(id => monetization.flatrate.includes(id)));
+        flatrateButtons.push({
           id: pl.id,
           label: pl.label,
           shortLabel: pl.shortLabel || pl.label,
@@ -1058,15 +1101,65 @@ import { AsyncLocalStorage } from "node:async_hooks";
           url: pl.buildUrl(cleanTitle),
           bg: pl.bg || "rgba(229,9,20,0.2)",
           border: pl.border || "#e50914",
-          isFlatrate: Boolean(nameHitFlat)
-        };
-        if (nameHitFlat) matchedFlatrate.push(entry);
-        else matchedOther.push(entry);
+          isFlatrate: true,
+          isPaidOnly: false,
+          monetization: isFreeOnly ? "free" : "flatrate",
+          badgeText: isFreeOnly ? "Gratis" : "Abo",
+          isPreferred: preferredSet.has(pl.id)
+        });
+        continue;
+      }
+
+      const idHitRent = rentIds.size > 0 && pl.providerIds.some(id => rentIds.has(id));
+      const idHitBuy = buyIds.size > 0 && pl.providerIds.some(id => buyIds.has(id));
+      const nameHitPaidOnly = Boolean(
+        paidOnlyLower && pl.match.some(m => matchPlatformKeyword(paidOnlyLower, m))
+      );
+      const nameHitAllFallback = Boolean(
+        !monetization &&
+        !paidOnlyLower &&
+        allLower &&
+        pl.match.some(m => matchPlatformKeyword(allLower, m))
+      );
+
+      if (idHitRent || idHitBuy || nameHitPaidOnly || nameHitAllFallback) {
+        const badgeText = idHitRent && !idHitBuy
+          ? "Nur Leihen"
+          : (!idHitRent && idHitBuy ? "Nur Kaufen" : "Nur Leihen/Kaufen");
+        paidOnlyButtons.push({
+          id: pl.id,
+          label: pl.label,
+          shortLabel: pl.shortLabel || pl.label,
+          icon: pl.icon || "💰",
+          buttonText: `💰 ${pl.shortLabel || pl.label} (${badgeText})`,
+          url: pl.buildUrl(cleanTitle),
+          bg: "rgba(245,158,11,0.12)",
+          border: "#f59e0b",
+          isFlatrate: false,
+          isPaidOnly: true,
+          monetization: idHitRent && !idHitBuy ? "rent" : (!idHitRent && idHitBuy ? "buy" : "rent_buy"),
+          badgeText,
+          isPreferred: preferredSet.has(pl.id)
+        });
       }
     }
 
-    const combined = matchedFlatrate.length > 0 ? matchedFlatrate : matchedOther;
-    return combined.slice(0, 3);
+    const sortPreferredFirst = (a, b) => Number(Boolean(b.isPreferred)) - Number(Boolean(a.isPreferred));
+    flatrateButtons.sort(sortPreferredFirst);
+    paidOnlyButtons.sort(sortPreferredFirst);
+
+    return {
+      flatrateButtons: flatrateButtons.slice(0, Number(opts.maxFlatrate) || 4),
+      paidOnlyButtons: paidOnlyButtons.slice(0, Number(opts.maxPaidOnly) || 3)
+    };
+  }
+
+  function buildStreamingProviderButtons(details, opts = {}) {
+    return classifyStreamingProviderButtons(details, opts).flatrateButtons;
+  }
+
+  function buildPaidOnlyStreamingProviderButtons(details, opts = {}) {
+    return classifyStreamingProviderButtons(details, opts).paidOnlyButtons;
   }
 
   function cycleIncludeExcludeSetting(settings, incKey, excKey, itemId) {

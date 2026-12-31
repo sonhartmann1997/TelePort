@@ -395,8 +395,8 @@
       window.addEventListener("gamepaddisconnected", () => {
         if (!hasConnectedGamepadClient()) stopGamepadPollLoopClient();
       });
-      document.addEventListener("visibilitychange", () => {
-        if (document.hidden) {
+      const syncGamepadSleepStateClient = (shouldPause) => {
+        if (shouldPause) {
           if (gamepadPollRafId) {
             cancelAnimationFrame(gamepadPollRafId);
             gamepadPollRafId = 0;
@@ -415,9 +415,15 @@
             for (const k of Object.keys(gamepadPrevButtons)) gamepadPrevButtons[k] = false;
           }
           if (typeof window !== "undefined") window._tpGpLastHeldDir = "";
-        } else if (hasConnectedGamepadClient()) {
+        } else if (!document.hidden && !window._tpAppSleeping && hasConnectedGamepadClient()) {
           startGamepadPollLoopClient();
         }
+      };
+      document.addEventListener("visibilitychange", () => {
+        syncGamepadSleepStateClient(document.hidden);
+      });
+      window.addEventListener("tp:app-sleep-change", (ev) => {
+        syncGamepadSleepStateClient(Boolean(ev && ev.detail && ev.detail.sleeping));
       });
       if (hasConnectedGamepadClient()) {
         startGamepadPollLoopClient();
@@ -2336,12 +2342,13 @@
         }
 
         // Lifecycle Listeners (zero polling while backgrounded, clean unregister on unload)
-        document.addEventListener("visibilitychange", () => {
+        const handleTvSyncVisibilityOrSleepClient = (isBackgrounded) => {
           syncNativeKeepScreenOnClient();
-          if (document.hidden) {
+          if (isBackgrounded) {
             if (tvStatePollTimer) { clearTimeout(tvStatePollTimer); tvStatePollTimer = null; }
             return;
           }
+          if (document.hidden || window._tpAppSleeping) return;
           markTvReceiverActivity();
           if (tvReceiverActive) {
             if (tvP2pConnected) {
@@ -2367,6 +2374,12 @@
               schedulePhoneP2pReconnectAttempt(phoneControllingTvId, phoneControllingTvLabel, 1500);
             }
           }
+        };
+        document.addEventListener("visibilitychange", () => {
+          handleTvSyncVisibilityOrSleepClient(document.hidden);
+        });
+        window.addEventListener("tp:app-sleep-change", (ev) => {
+          handleTvSyncVisibilityOrSleepClient(Boolean(ev && ev.detail && ev.detail.sleeping));
         });
         window.addEventListener("pagehide", () => {
           if (tvReceiverActive) unregisterTvPresenceBeacon();

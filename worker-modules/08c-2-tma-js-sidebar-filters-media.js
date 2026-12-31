@@ -1662,11 +1662,30 @@
         const sCover = Math.min(1.85, Math.max(0.65, Number(uiScale.cover || 100) / 100));
         const sMenu = Math.min(1.55, Math.max(0.7, Number(uiScale.menu || 100) / 100));
         const menuBoost = isTvDev ? Math.min(1.05, desktopCinemaBoost) : Math.min(1.22, desktopCinemaBoost);
+        const clampScale = (val, minV, maxV) => Math.min(maxV, Math.max(minV, val));
+        // Sanfte, proportionale Zielgrenzen gegen Überlauf/Bleed bei Extrem-Kombinationen (z. B. 160% + 160% oder 65% + 65%)
+        const effAll = clampScale(sAll * desktopCinemaBoost, 0.72, isTvDev ? 1.56 : (w >= 900 ? 1.88 : 1.52));
+        const effText = clampScale(sText * sAll * desktopCinemaBoost, 0.78, isTvDev ? 1.58 : (w >= 900 ? 1.98 : 1.56));
+        const effCover = clampScale(sCover * sAll * desktopCinemaBoost, 0.68, isTvDev ? 1.85 : (w >= 900 ? 2.30 : 1.72));
+        const effMenu = clampScale(sMenu * sAll * menuBoost, 0.78, isTvDev ? 1.38 : (w >= 900 ? 1.48 : 1.32));
+        const effTopbar = clampScale(sMenu * (0.72 + 0.28 * sAll) * Math.min(1.10, menuBoost), 0.80, w >= 1100 ? 1.32 : (w >= 700 ? 1.22 : (w >= 540 ? 1.12 : 1.06)));
+        const effBadge = clampScale(0.86 + (effText - 1) * 0.34, 0.78, 1.32);
         root.style.setProperty("--desktop-cinema-boost", desktopCinemaBoost.toFixed(3));
-        root.style.setProperty("--scale-all", (sAll * desktopCinemaBoost).toFixed(3));
-        root.style.setProperty("--scale-text", (sText * sAll * desktopCinemaBoost).toFixed(3));
-        root.style.setProperty("--scale-cover", (sCover * sAll * desktopCinemaBoost).toFixed(3));
-        root.style.setProperty("--scale-menu", (sMenu * sAll * menuBoost).toFixed(3));
+        root.style.setProperty("--scale-all", effAll.toFixed(3));
+        root.style.setProperty("--scale-text", effText.toFixed(3));
+        root.style.setProperty("--scale-cover", effCover.toFixed(3));
+        root.style.setProperty("--scale-menu", effMenu.toFixed(3));
+        root.style.setProperty("--scale-topbar", effTopbar.toFixed(3));
+        root.style.setProperty("--scale-badge", effBadge.toFixed(3));
+        if (typeof syncStickyHeaderCssVars === "function") {
+          try {
+            if (typeof requestAnimationFrame === "function") {
+              requestAnimationFrame(() => { try { syncStickyHeaderCssVars(); } catch (_e) {} });
+            } else {
+              syncStickyHeaderCssVars();
+            }
+          } catch (_e) {}
+        }
       }
       applyUiScaleToDom();
 
@@ -2677,6 +2696,10 @@
                     '<span>Spotlight-Banner</span>' +
                     '<b>' + (state.heroHidden ? 'AUS' : 'EIN') + '</b>' +
                   '</button>' +
+                  '<button id="sidebarBgSleepToggleBtn" class="btn ' + ((typeof isTelePortBackgroundSleepEnabledClient === 'function' ? isTelePortBackgroundSleepEnabledClient() : true) ? 'blue' : '') + '" style="width:100%;justify-content:space-between" onclick="toggleTelePortBackgroundSleepEnabledClient()" title="Pausiert Timer, Trailer, Animationen & Polls automatisch beim Minimieren (Telegram Mini-App, Android/TV & Apple WebApp)">' +
+                    '<span style="display:inline-flex;align-items:center;gap:6px"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>Ruhemodus im Hintergrund</span>' +
+                    '<b>' + ((typeof isTelePortBackgroundSleepEnabledClient === 'function' ? isTelePortBackgroundSleepEnabledClient() : true) ? 'EIN' : 'AUS') + '</b>' +
+                  '</button>' +
                 '</div>';
             } else if (curTab === "scale") {
               subTitle = "Skalierung & Textgröße";
@@ -2763,14 +2786,30 @@
       // =========================================================================
       let activeAbortController = null;
       function setBusyState(isBusy, messageText) {
+        const busy = Boolean(isBusy);
         const bar = document.getElementById("busyOverlayBar");
         const txt = document.getElementById("busyOverlayText");
         const grid = document.getElementById("resultsGridContainer");
         if (txt && messageText) {
           txt.textContent = String(messageText).replace(/^[⏳🔄🎲📤✨🚀⚡\\s]+/u, "").trim() || "Lade…";
         }
-        if (bar) bar.classList.toggle("visible", Boolean(isBusy));
-        if (grid) grid.classList.toggle("results-busy", Boolean(isBusy));
+        if (document.body) {
+          document.body.classList.toggle("tp-is-loading", busy);
+        }
+        if (bar) bar.classList.toggle("visible", busy);
+        if (grid) {
+          if (busy) {
+            const h = Math.round(grid.getBoundingClientRect().height || 0);
+            if (h > 120) grid.style.minHeight = h + "px";
+          } else if (grid.style.minHeight) {
+            requestAnimationFrame(() => {
+              if (grid && !grid.classList.contains("results-busy")) {
+                grid.style.minHeight = "";
+              }
+            });
+          }
+          grid.classList.toggle("results-busy", busy);
+        }
       }
 
       let activeBotCodePollTimer = null;

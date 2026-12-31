@@ -1,6 +1,7 @@
       function startHeroRotationTimer() {
         stopHeroRotationTimer();
         if (typeof document !== "undefined" && document.hidden) return;
+        if (typeof window !== "undefined" && window._tpAppSleeping) return;
         if (state && state.currentView && state.currentView !== "discover") return;
         const isEffHidden = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
         if (isEffHidden || (typeof heroCurtainScrolledToCatalog !== "undefined" && heroCurtainScrolledToCatalog)) return;
@@ -9,7 +10,7 @@
         const intervalMs = isTvHeroCalm ? 15000 : 7000;
         heroRotationTimer = setInterval(() => {
           if (typeof document !== "undefined" && document.hidden) return;
-          if (typeof window !== "undefined" && window._tmaAppDeactivated) return;
+          if (typeof window !== "undefined" && (window._tmaAppDeactivated || window._tpAppSleeping)) return;
           if ((state && state.currentView && state.currentView !== "discover") || !document.getElementById("heroBannerSlot")) {
             stopHeroRotationTimer();
             return;

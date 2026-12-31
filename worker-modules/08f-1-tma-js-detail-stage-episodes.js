@@ -329,24 +329,104 @@
           );
         }
 
-        const providerLaunchPillsArr = (d.providerButtons && d.providerButtons.length > 0)
-          ? d.providerButtons.map(pb => {
-              interactiveCreditsCount++;
-              const cleanProviderName = String(pb.shortLabel || pb.label || pb.buttonText || "")
-                .replace(/^[^A-Za-z0-9ÄÖÜäöüß]*In\\s+/i, "")
-                .replace(/\\s+öffnen$/i, "")
-                .trim() || "Anbieter";
-              const accentBorder = String(pb.border || "#38bdf8").trim();
-              return '<a class="detail-credit-pill detail-provider-launch-btn" data-focus-hint="Extern öffnen ↗" href="' + esc(safeHttpUrl(pb.url)) + '" target="_blank" rel="noopener noreferrer" style="--provider-accent:' + esc(accentBorder) + ';border-color:' + esc(accentBorder) + '" title="In ' + esc(cleanProviderName) + ' öffnen"><span class="detail-provider-accent-bar" aria-hidden="true"></span><span>' + esc(cleanProviderName) + '</span><svg class="ui-ico ui-ico-xs detail-provider-ext-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 14 20 4M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h5"/></svg></a>';
-            })
-          : [];
+        const preferredPlatformsSet = new Set(
+          (Array.isArray(state?.settings?.includedPlatforms) ? state.settings.includedPlatforms : [])
+            .map(x => String(x || "").toLowerCase().trim())
+            .filter(Boolean)
+        );
+        const buildClientSideProviderFallbackLists = (item) => {
+          const cleanT = String(item?.title || item?.name || "").replace(/\\s*\\(\\d{4}\\)$/, "").trim();
+          if (!cleanT) return { flat: [], paid: [] };
+          const catalog = [
+            { id: "netflix", shortLabel: "Netflix", border: "#e50914", ids: [8], match: ["netflix"], buildUrl: q => "https://www.netflix.com/search?q=" + encodeURIComponent(q) },
+            { id: "disneyplus", shortLabel: "Disney+", border: "#38bdf8", ids: [337], match: ["disney plus", "disney+"], buildUrl: q => "https://www.disneyplus.com/de-de/browse/search?q=" + encodeURIComponent(q) },
+            { id: "prime", shortLabel: "Prime Video", border: "#00a8e1", ids: [9, 119], match: ["amazon prime", "prime video", "amazon video"], buildUrl: q => "https://www.amazon.de/s?k=" + encodeURIComponent(q) + "&i=instant-video" },
+            { id: "appletv", shortLabel: "Apple TV+", border: "#a1a1aa", ids: [350, 2], match: ["apple tv"], buildUrl: q => "https://tv.apple.com/de/search?term=" + encodeURIComponent(q) },
+            { id: "wow", shortLabel: "WOW", border: "#10b981", ids: [30, 170, 130], match: ["wow", "sky"], buildUrl: q => "https://www.wowtv.de/suche?q=" + encodeURIComponent(q) },
+            { id: "paramountplus", shortLabel: "Paramount+", border: "#3b82f6", ids: [531], match: ["paramount+"], buildUrl: q => "https://www.paramountplus.com/de/search/?q=" + encodeURIComponent(q) },
+            { id: "crunchyroll", shortLabel: "Crunchyroll", border: "#f97316", ids: [283], match: ["crunchyroll"], buildUrl: q => "https://www.crunchyroll.com/de/search?q=" + encodeURIComponent(q) },
+            { id: "rtlplus", shortLabel: "RTL+", border: "#ec4899", ids: [298], match: ["rtl+"], buildUrl: q => "https://plus.rtl.de/suche?term=" + encodeURIComponent(q) },
+            { id: "joyn", shortLabel: "Joyn", border: "#a855f7", ids: [304, 421], match: ["joyn"], buildUrl: q => "https://www.joyn.de/suche?q=" + encodeURIComponent(q) },
+            { id: "magentatv", shortLabel: "MagentaTV", border: "#e20074", ids: [178], match: ["magentatv", "magenta"], buildUrl: q => "https://web.magentatv.de/suche?q=" + encodeURIComponent(q) },
+            { id: "ard_zdf", shortLabel: "Mediathek", border: "#60a5fa", ids: [219, 537], match: ["ard", "zdf"], buildUrl: q => "https://www.ardmediathek.de/suche/" + encodeURIComponent(q) },
+            { id: "mubi", shortLabel: "MUBI", border: "#6366f1", ids: [11], match: ["mubi"], buildUrl: q => "https://mubi.com/de/search/films?query=" + encodeURIComponent(q) }
+          ];
+          const mon = item && item.providerMonetization && typeof item.providerMonetization === "object" ? item.providerMonetization : null;
+          const flatIds = new Set(mon ? [...(mon.flatrate || []), ...(mon.free || []), ...(mon.ads || [])].map(Number) : []);
+          const freeIds = new Set(mon ? [...(mon.free || []), ...(mon.ads || [])].map(Number) : []);
+          const rentIds = new Set(mon ? (mon.rent || []).map(Number) : []);
+          const buyIds = new Set(mon ? (mon.buy || []).map(Number) : []);
+          const flatStr = String(item?.providers || "").toLowerCase();
+          const paidStr = String(item?.paidOnlyProviders || "").toLowerCase();
+          const flat = [];
+          const paid = [];
+          catalog.forEach(pl => {
+            const hitFlat = (flatIds.size > 0 && pl.ids.some(id => flatIds.has(id))) || (flatStr && flatStr !== "keine angabe" && flatStr !== "derzeit keine flatrate bekannt" && pl.match.some(m => flatStr.includes(m)));
+            if (hitFlat) {
+              const isFree = freeIds.size > 0 && pl.ids.some(id => freeIds.has(id)) && !(mon && Array.isArray(mon.flatrate) && pl.ids.some(id => mon.flatrate.includes(id)));
+              flat.push({ id: pl.id, shortLabel: pl.shortLabel, label: pl.shortLabel, border: pl.border, url: pl.buildUrl(cleanT), isFlatrate: true, isPaidOnly: false, badgeText: isFree ? "Gratis" : "Abo" });
+              return;
+            }
+            const hitRent = rentIds.size > 0 && pl.ids.some(id => rentIds.has(id));
+            const hitBuy = buyIds.size > 0 && pl.ids.some(id => buyIds.has(id));
+            const hitPaidName = Boolean(paidStr && pl.match.some(m => paidStr.includes(m)));
+            if (hitRent || hitBuy || hitPaidName) {
+              const badge = hitRent && !hitBuy ? "Nur Leihen" : (!hitRent && hitBuy ? "Nur Kaufen" : "Nur Leihen/Kaufen");
+              paid.push({ id: pl.id, shortLabel: pl.shortLabel, label: pl.shortLabel, border: "#f59e0b", url: pl.buildUrl(cleanT), isFlatrate: false, isPaidOnly: true, badgeText: badge });
+            }
+          });
+          return { flat, paid };
+        };
+        const rawFlatButtons = (Array.isArray(d.providerButtons) && d.providerButtons.length > 0)
+          ? d.providerButtons.filter(pb => pb && !pb.isPaidOnly)
+          : buildClientSideProviderFallbackLists(d).flat;
+        const rawPaidOnlyButtons = (Array.isArray(d.paidOnlyProviderButtons) && d.paidOnlyProviderButtons.length > 0)
+          ? d.paidOnlyProviderButtons
+          : ((Array.isArray(d.providerButtons) ? d.providerButtons.filter(pb => pb && pb.isPaidOnly) : []).concat(buildClientSideProviderFallbackLists(d).paid));
+        const dedupeAndSortProviders = (list) => {
+          const seen = new Set();
+          return (list || []).filter(pb => {
+            const k = String(pb?.id || pb?.shortLabel || pb?.url || "").toLowerCase();
+            if (!k || seen.has(k)) return false;
+            seen.add(k);
+            return true;
+          }).sort((a, b) => {
+            const aPref = preferredPlatformsSet.has(String(a?.id || "").toLowerCase()) ? 1 : 0;
+            const bPref = preferredPlatformsSet.has(String(b?.id || "").toLowerCase()) ? 1 : 0;
+            return bPref - aPref;
+          });
+        };
+        const sortedFlatButtons = dedupeAndSortProviders(rawFlatButtons).slice(0, 4);
+        const flatButtonIdSet = new Set(sortedFlatButtons.map(pb => String(pb?.id || "").toLowerCase()));
+        const sortedPaidOnlyButtons = dedupeAndSortProviders(rawPaidOnlyButtons)
+          .filter(pb => !flatButtonIdSet.has(String(pb?.id || "").toLowerCase()))
+          .slice(0, 3);
 
-        const creditsBoxTitle = providerLaunchPillsArr.length > 0
+        const renderProviderLaunchPill = (pb, isPaidOnly) => {
+          interactiveCreditsCount++;
+          const cleanProviderName = String(pb.shortLabel || pb.label || pb.buttonText || "")
+            .replace(/^[^A-Za-z0-9ÄÖÜäöüß]*In\\s+/i, "")
+            .replace(/\\s+öffnen$/i, "")
+            .replace(/\\s*\\([^)]*\\)$/, "")
+            .trim() || "Anbieter";
+          const accentBorder = String(isPaidOnly ? "#f59e0b" : (pb.border || "#38bdf8")).trim();
+          const tierBadge = String(pb.badgeText || (isPaidOnly ? "Nur Leihen/Kaufen" : "Abo")).trim();
+          const safeUrlAttr = safeHttpUrl(pb.url);
+          const titleHint = isPaidOnly
+            ? ("Achtung: Bei " + cleanProviderName + " nur zum Leihen/Kaufen (nicht im Flatrate-Abo)")
+            : ("In " + cleanProviderName + " öffnen (" + tierBadge + ")");
+          return '<a class="detail-credit-pill detail-provider-launch-btn' + (isPaidOnly ? ' is-paid-only' : '') + '" data-focus-hint="' + (isPaidOnly ? 'Nur Leihen/Kaufen ↗' : 'App/Extern öffnen ↗') + '" href="' + esc(safeUrlAttr) + '" target="_blank" rel="noopener noreferrer" onclick="event.preventDefault();openStreamingProviderUrlClient(\\'' + escJs(safeUrlAttr) + '\\',\\'' + escJs(cleanProviderName) + '\\',' + (isPaidOnly ? 'true' : 'false') + ')" style="--provider-accent:' + esc(accentBorder) + ';border-color:' + esc(accentBorder) + '" title="' + esc(titleHint) + '"><span class="detail-provider-accent-bar" aria-hidden="true"></span><span>' + esc(cleanProviderName) + '</span><span class="detail-provider-tier-badge' + (isPaidOnly ? ' is-paid-only' : '') + '">' + esc(tierBadge) + '</span><svg class="ui-ico ui-ico-xs detail-provider-ext-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 14 20 4M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h5"/></svg></a>';
+        };
+
+        const providerLaunchPillsArr = sortedFlatButtons.map(pb => renderProviderLaunchPill(pb, false));
+        const paidOnlyLaunchPillsArr = sortedPaidOnlyButtons.map(pb => renderProviderLaunchPill(pb, true));
+
+        const creditsBoxTitle = (providerLaunchPillsArr.length > 0 || paidOnlyLaunchPillsArr.length > 0)
           ? (factCellsArr.length > 0 ? "Infos, Studio & Anbieter" : "Streaming-Anbieter öffnen")
           : "Infos, Regie & Studio";
 
         const isCreditsBoxInteractive = interactiveCreditsCount > 0;
-        const creditsGlassStripHtml = (factCellsArr.length > 0 || providerLaunchPillsArr.length > 0)
+        const creditsGlassStripHtml = (factCellsArr.length > 0 || providerLaunchPillsArr.length > 0 || paidOnlyLaunchPillsArr.length > 0)
           ? (
             '<div id="detailCreditsDrawerEl" class="detail-credits-drawer is-open is-always-open' + (isCreditsBoxInteractive ? ' detail-info-focus-box' : ' is-static-only') + '"' +
               (isCreditsBoxInteractive ? ' tabindex="0" onclick="onDetailInfoFocusBoxClickClient(event)"' : '') +
@@ -360,7 +440,10 @@
                   ? ('<div class="detail-facts-grid">' + factCellsArr.join("") + '</div>')
                   : '') +
                 (providerLaunchPillsArr.length > 0
-                  ? ('<div class="detail-credits-row detail-credits-launch-row"><span class="detail-credits-launch-label"><svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 14 20 4"/></svg>Öffnen in:</span>' + providerLaunchPillsArr.join("") + '</div>')
+                  ? ('<div class="detail-credits-row detail-credits-launch-row"><span class="detail-credits-launch-label"><svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 14 20 4"/></svg>Im Abo öffnen:</span>' + providerLaunchPillsArr.join("") + '</div>')
+                  : '') +
+                (paidOnlyLaunchPillsArr.length > 0
+                  ? ('<div class="detail-credits-row detail-credits-launch-row is-paid-only-row"><span class="detail-credits-launch-label" title="Anti-Troll-Schutz: Diese Anbieter bieten den Titel aktuell nicht im Flatrate-Abo, sondern nur gegen Einzelzahlung (Leihen/Kaufen) an."><svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/></svg>Nur Leihen/Kaufen (nicht im Abo):</span>' + paidOnlyLaunchPillsArr.join("") + '</div>')
                   : '') +
               '</div>' +
             '</div>'
@@ -3419,6 +3502,18 @@
         if (safeUrl) {
           return openExternalUrlSafe(safeUrl);
         }
+        if (typeof buildBestTelegramDeepLinkClient === "function") {
+          const prefs = typeof getDeliveryPreferencesClient === "function" ? getDeliveryPreferencesClient() : {};
+          const resolved = buildBestTelegramDeepLinkClient("", {
+            targetMode: opts.targetMode || prefs.targetMode || "dm",
+            botUsername: fallbackBotUser || (state && state.botUsername) || "",
+            targetGroupChatId: prefs.targetGroupChatId || "",
+            targetTopicId: prefs.targetTopicId || ""
+          });
+          if (resolved && resolved.webUrl) {
+            return openExternalUrlSafe(resolved.webUrl);
+          }
+        }
         return false;
       }
 
@@ -3713,6 +3808,16 @@
       }
       window.renderBotDeliveryConfirmBannerClient = renderBotDeliveryConfirmBannerClient;
 
+      function hasTelegramDirectApiKeyClient() {
+        if (typeof getTgApiCredsStatusClient !== "function") return false;
+        try {
+          const st = getTgApiCredsStatusClient();
+          return Boolean(st && st.source && st.source !== "none");
+        } catch (_e) {
+          return false;
+        }
+      }
+
       function handleAfterTelegramSendClient(streamRes, toastText, extra = {}) {
         const prefs = getDeliveryPreferencesClient();
         const afterSendAction = prefs.afterSendAction || "open_minimize";
@@ -3721,22 +3826,44 @@
           triggerTmaHapticClient("success");
         }
 
-        const resolvedBotUser = String(streamRes?.botUsername || (prefs.targetMode === "custom_bot" ? prefs.customBotUsername : "") || "").replace(/^@/, "").trim();
-        let openUrl = String(streamRes?.openMessageUrl || "").trim();
-        if (!openUrl && resolvedBotUser) {
-          openUrl = "https://t.me/" + resolvedBotUser;
-        }
-        const safeUrl = (typeof safeHttpUrl === "function") ? safeHttpUrl(openUrl) : ( /^https?:\\/\\//i.test(openUrl) ? openUrl : "" );
+        const resolvedBotUser = String(
+          streamRes?.botUsername ||
+          (prefs.targetMode === "custom_bot" ? prefs.customBotUsername : "") ||
+          (state && state.botUsername) ||
+          ""
+        ).replace(/^@/, "").trim();
+        const deepLinkInfo = typeof buildBestTelegramDeepLinkClient === "function"
+          ? buildBestTelegramDeepLinkClient(streamRes?.openMessageUrl || "", {
+              targetMode: prefs.targetMode || "dm",
+              botUsername: resolvedBotUser,
+              targetGroupChatId: streamRes?.targetChatId || prefs.targetGroupChatId || "",
+              targetTopicId: streamRes?.topicId || prefs.targetTopicId || ""
+            })
+          : {
+              webUrl: String(streamRes?.openMessageUrl || (resolvedBotUser ? ("https://t.me/" + resolvedBotUser) : "")).trim(),
+              nativeTgUrl: "",
+              botUsername: resolvedBotUser
+            };
+        const safeUrl = (typeof safeHttpUrl === "function")
+          ? safeHttpUrl(deepLinkInfo.webUrl || "")
+          : (/^https?:\\/\\//i.test(deepLinkInfo.webUrl || "") ? deepLinkInfo.webUrl : "");
         const isDirectMessageLink = Boolean(streamRes?.isDirectMessageLink);
-        const actionLabel = isDirectMessageLink ? "💬 Nachricht öffnen" : "💬 Chat öffnen";
-        const isNativeApk = Boolean(window.TelePortNative);
-        const canJumpToChat = Boolean(!isNativeApk && (safeUrl || isInsideTg));
+        const actionLabel = isDirectMessageLink ? "💬 Nachricht in Telegram öffnen" : "💬 In Telegram öffnen";
+        const hasTgApiKey = hasTelegramDirectApiKeyClient();
+        const canJumpToChat = Boolean(safeUrl || isInsideTg);
+        const autoOpenInExternalTelegram = Boolean(
+          !isInsideTg &&
+          !hasTgApiKey &&
+          Boolean(safeUrl) &&
+          afterSendAction !== "stay"
+        );
         const willAutoTrigger = Boolean(
           !extra.skipAutoAction &&
-          !isNativeApk &&
           !streamRes?.queued &&
-          isInsideTg &&
-          (afterSendAction === "open_minimize" || afterSendAction === "open_close")
+          (
+            (isInsideTg && (afterSendAction === "open_minimize" || afterSendAction === "open_close")) ||
+            autoOpenInExternalTelegram
+          )
         );
 
         if (extra && extra.sentMeta && typeof recordBotDeliverySentSessionClient === "function") {
@@ -3756,7 +3883,9 @@
         }
 
         const finalToastMsg = willAutoTrigger
-          ? (toastText + (afterSendAction === "open_close" ? " — schließe Mini-App..." : " — öffne Chat..."))
+          ? (toastText + (isInsideTg
+              ? (afterSendAction === "open_close" ? " — schließe Mini-App..." : " — öffne Chat...")
+              : " — öffne Telegram..."))
           : toastText;
 
         showHudToast(
@@ -3764,7 +3893,7 @@
           canJumpToChat
             ? {
                 actionLabel,
-                durationMs: willAutoTrigger ? 3000 : 6000,
+                durationMs: willAutoTrigger ? 3200 : 6200,
                 onAction: () => openSentTelegramMessageClient(safeUrl, {
                   afterSendAction: afterSendAction === "stay" ? "open_minimize" : afterSendAction,
                   targetMode: prefs.targetMode || "dm",
@@ -3783,7 +3912,7 @@
               isDirectMessageLink,
               botUsername: resolvedBotUser
             });
-          }, 450);
+          }, isInsideTg ? 450 : 350);
         }
       }
 

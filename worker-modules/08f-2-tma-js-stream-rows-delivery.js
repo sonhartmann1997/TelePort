@@ -749,8 +749,8 @@
             !tgApiSt.auth_required
           );
           if (needsLocalTgApiSetup) {
-            // Auto-Fallback: Unverschlüsselte Passthrough-Quellen (stream_enc == null) direkt per Telegram-Bot
-            // senden — ganz ohne Telegram API-ID & API-Hash!
+            // Auto-Fallback: Unverschlüsselte Passthrough-Quellen (stream_enc == null) oder verfügbare Bot-Dateien
+            // direkt per Telegram-Bot senden und (außerhalb der Mini-App) Telegram automatisch öffnen!
             const isUnencryptedSrc = Boolean(
               selectedSource &&
               selectedSource.stream_enc !== "aes-256-ctr" &&
@@ -759,14 +759,27 @@
             const firstChunk = Array.isArray(selectedSource?.chunks) && selectedSource.chunks.length > 0 ? selectedSource.chunks[0] : null;
             const botChannelId = String(selectedSource?.channel_id || firstChunk?.channel_id || "").trim();
             const botMsgId = Number(selectedSource?.msg_id || selectedSource?.message_id || firstChunk?.bot_api_message_id || firstChunk?.msg_id || 0);
-            const botFileRef = String(
-              selectedSource?.file_id ||
-              selectedSource?.tg_file_id ||
-              firstChunk?.file_id ||
-              (botChannelId && botMsgId > 0 ? ("tg_export_" + botChannelId + "_" + botMsgId) : "")
-            ).trim();
-            if (isUnencryptedSrc && botFileRef && typeof requestTelegramStream === "function") {
-              showHudToast("📨 Sende unverschlüsselten Stream direkt per Telegram-Bot (ohne API-Key)…");
+            let botFileRef = isUnencryptedSrc
+              ? String(
+                  selectedSource?.file_id ||
+                  selectedSource?.tg_file_id ||
+                  firstChunk?.file_id ||
+                  (botChannelId && botMsgId > 0 ? ("tg_export_" + botChannelId + "_" + botMsgId) : "")
+                ).trim()
+              : "";
+            if (!botFileRef && state?.activeDetails) {
+              const candFiles = tc === "m"
+                ? (Array.isArray(state.activeDetails.files) ? state.activeDetails.files : [])
+                : (Array.isArray(state.activeDetails.allStreamFiles)
+                    ? state.activeDetails.allStreamFiles.filter(f => f && Number(f.season_number) === Number(seasonNum) && Number(f.episode_number) === Number(episodeNum))
+                    : []);
+              const botCand = candFiles.find(f => f && typeof isRealBotSendableFileClient === "function" && isRealBotSendableFileClient(f));
+              if (botCand) {
+                botFileRef = String(botCand.telegram_file_id || botCand.file_id || "").trim();
+              }
+            }
+            if (botFileRef && typeof requestTelegramStream === "function") {
+              showHudToast("📨 Kein Telegram API-Key hinterlegt — sende über Telegram-Bot & öffne Chat…");
               await requestTelegramStream(
                 botFileRef,
                 titleStr,
@@ -780,6 +793,12 @@
                   epTitle: epTitleStr
                 }
               );
+              return true;
+            }
+            const isOutsideTgApp = !Boolean(tg && (tg.initData || (tg.platform && tg.platform !== "unknown")));
+            if (isOutsideTgApp && typeof openInBot === "function" && state && state.botUsername) {
+              showHudToast("💬 Kein Telegram API-Key hinterlegt — öffne Titel direkt im Telegram-Bot @" + state.botUsername + "…");
+              openInBot(tc + "_" + tid);
               return true;
             }
             showHudToast("🔑 Direkt abspielen erfordert Telegram API-Keys (api_id & api_hash). Nutze den Bot-Versand oder hinterlege jetzt deine API-Keys.");

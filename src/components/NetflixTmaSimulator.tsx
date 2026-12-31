@@ -1429,13 +1429,13 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
       }`}
     >
       {/* Simulator Top Control Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2 bg-[#0b0d13] border-b border-white/[0.06] text-xs">
-        <div className="flex items-center gap-2">
-          <span className="font-semibold text-slate-200">
-            TelePort Mini-App Vorschau
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-[#0b0d13] border-b border-white/[0.06] text-xs shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="font-semibold text-slate-200 whitespace-nowrap">
+            Mini-App Vorschau
           </span>
-          <span className="text-slate-500 hidden sm:inline">·</span>
-          <span className="text-[11px] text-slate-400 hidden sm:inline">
+          <span className="text-slate-600 hidden xl:inline">·</span>
+          <span className="text-[11px] text-slate-400 hidden xl:inline truncate">
             Rolle &amp; Geräte-Ansicht testen
           </span>
           {simWebAppAction && (
@@ -1586,7 +1586,11 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
       </div>
 
       {/* Main TelePort Mini-App Viewport */}
-      <div className="flex-1 bg-[#0b0d13] flex items-center justify-center overflow-hidden relative">
+      <div
+        className={`flex-1 min-h-0 bg-[#080a10] flex items-center justify-center overflow-hidden relative ${
+          viewportPreset === 'mobile' || viewportPreset === 'tv' ? 'p-3 sm:p-4' : ''
+        }`}
+      >
         {isLoading && (
           <div className="absolute inset-0 z-20 bg-[#0b0d13]/85 backdrop-blur-xs flex flex-col items-center justify-center gap-2 text-slate-200">
             <Loader2 className="w-7 h-7 text-[#e50914] animate-spin" />
@@ -1615,12 +1619,12 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
         )}
 
         <div
-          className={`h-full transition-all duration-200 overflow-hidden ${
+          className={`transition-all duration-200 overflow-hidden bg-[#0b0d13] ${
             viewportPreset === 'mobile'
-              ? 'w-[412px] max-w-full border-x border-white/[0.08] shadow-2xl'
+              ? 'w-[390px] max-w-full h-full max-h-[820px] rounded-[26px] border-[5px] border-[#1c2230] ring-1 ring-white/[0.10] shadow-[0_20px_60px_rgba(0,0,0,0.65)]'
               : viewportPreset === 'tv'
-                ? 'w-full max-w-[1600px]'
-                : 'w-full'
+                ? 'w-full max-w-[1440px] aspect-video max-h-full rounded-xl border-[3px] border-[#1c2230] ring-1 ring-white/[0.10] shadow-[0_20px_60px_rgba(0,0,0,0.65)]'
+                : 'w-full h-full'
           }`}
         >
           <iframe

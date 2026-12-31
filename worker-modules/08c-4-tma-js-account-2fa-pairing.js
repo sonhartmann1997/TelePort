@@ -2480,6 +2480,9 @@
             }
           }
         }
+        if (typeof syncTelePortBodyUiStateClassesClient === "function") {
+          syncTelePortBodyUiStateClassesClient();
+        }
         syncTelegramBackButtonClient();
       }
 
@@ -2527,6 +2530,9 @@
         }
         if (wasOpen && suppressHoverUntilLeave) {
           triggerSideEdgeHintsAutoFadeClient(2500, "close");
+        }
+        if (typeof syncTelePortBodyUiStateClassesClient === "function") {
+          syncTelePortBodyUiStateClassesClient();
         }
         syncTelegramBackButtonClient();
       }
@@ -2802,8 +2808,10 @@
           }
 
           if (!swipe.lockedHorizontal) {
-            if (absDx < ANGLE_LOCK_MIN_MOVE && absDy < ANGLE_LOCK_MIN_MOVE) return;
-            if (absDx < absDy * MIN_HORIZ_RATIO) {
+            const minMovePx = swipe.mode === "cover-swipe" ? 22 : ANGLE_LOCK_MIN_MOVE;
+            const minRatio = swipe.mode === "cover-swipe" ? 2.25 : MIN_HORIZ_RATIO;
+            if (absDx < minMovePx && absDy < minMovePx) return;
+            if (absDx < absDy * minRatio) {
               swipe.aborted = true;
               return;
             }

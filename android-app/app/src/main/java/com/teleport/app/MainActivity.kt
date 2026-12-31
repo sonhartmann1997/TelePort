@@ -2795,6 +2795,74 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun resolveTelegramNativeUri(parsedUri: Uri): Uri? {
+        val scheme = parsedUri.scheme?.lowercase().orEmpty()
+        if (scheme == "tg") return parsedUri
+        val host = parsedUri.host?.lowercase().orEmpty()
+        if (host != "t.me" && host != "telegram.me" && host != "www.t.me") return null
+        val segments = parsedUri.pathSegments.orEmpty().filter { it.isNotBlank() }
+        if (segments.isEmpty()) return null
+        if (segments[0].equals("c", ignoreCase = true) && segments.size >= 2) {
+            val ch = segments[1]
+            if (!ch.all { it.isDigit() }) return null
+            return when {
+                segments.size >= 4 && segments[2].all { it.isDigit() } && segments[3].all { it.isDigit() } ->
+                    Uri.parse("tg://privatepost?channel=$ch&post=${segments[3]}&thread=${segments[2]}")
+                segments.size >= 3 && segments[2].all { it.isDigit() } ->
+                    Uri.parse("tg://privatepost?channel=$ch&post=${segments[2]}")
+                else ->
+                    Uri.parse("tg://privatepost?channel=$ch")
+            }
+        }
+        val domain = segments[0]
+        if (!domain.matches(Regex("^[A-Za-z0-9_]{3,64}$"))) return null
+        val post = if (segments.size >= 2 && segments[1].all { it.isDigit() }) segments[1] else ""
+        val startParam = parsedUri.getQueryParameter("start").orEmpty().trim()
+        val builder = Uri.Builder()
+            .scheme("tg")
+            .authority("resolve")
+            .appendQueryParameter("domain", domain)
+        if (post.isNotEmpty()) builder.appendQueryParameter("post", post)
+        if (startParam.isNotEmpty()) builder.appendQueryParameter("start", startParam)
+        return builder.build()
+    }
+
+    private fun preferredPackagesForExternalUri(parsedUri: Uri, isTv: Boolean): List<String> {
+        val host = parsedUri.host?.lowercase().orEmpty()
+        val scheme = parsedUri.scheme?.lowercase().orEmpty()
+        if (scheme == "tg" || host == "t.me" || host == "telegram.me" || host == "www.t.me") {
+            return listOf(
+                "org.telegram.messenger",
+                "org.telegram.messenger.web",
+                "org.thunderdog.challegram",
+                "tw.nekomimi.nekogram",
+                "org.telegram.plus"
+            )
+        }
+        return when {
+            host.endsWith("netflix.com") ->
+                if (isTv) listOf("com.netflix.ninja", "com.netflix.mediaclient")
+                else listOf("com.netflix.mediaclient", "com.netflix.ninja")
+            host.endsWith("disneyplus.com") -> listOf("com.disney.disneyplus")
+            host.endsWith("amazon.de") || host.endsWith("primevideo.com") ->
+                if (isTv) listOf("com.amazon.amazonvideo.livingroom", "com.amazon.firebat", "com.amazon.avod.thirdpartyclient")
+                else listOf("com.amazon.avod.thirdpartyclient", "com.amazon.amazonvideo.livingroom")
+            host.endsWith("tv.apple.com") ->
+                listOf("com.apple.atve.androidtv.appletv", "com.apple.atve.amazon.appletv", "com.apple.atve.sony.appletv")
+            host.endsWith("wowtv.de") -> listOf("com.sky.skyonline")
+            host.endsWith("paramountplus.com") -> listOf("com.cbs.ca", "com.cbs.ott")
+            host.endsWith("crunchyroll.com") -> listOf("com.crunchyroll.crunchyroid")
+            host.endsWith("rtl.de") -> listOf("de.rtli.tvnow")
+            host.endsWith("joyn.de") -> listOf("de.prosiebensat1digital.seventv")
+            host.endsWith("magentatv.de") -> listOf("de.telekom.entertaintv")
+            host.endsWith("ardmediathek.de") ->
+                if (isTv) listOf("de.swr.avp.ard.tv", "de.swr.ard.avp.mobile.android.phone")
+                else listOf("de.swr.ard.avp.mobile.android.phone", "de.swr.avp.ard.tv")
+            host.endsWith("mubi.com") -> listOf("com.mubi")
+            else -> emptyList()
+        }
+    }
+
     internal fun openSafeExternalIntent(url: String, isTelegram: Boolean = false, isOtpAuth: Boolean = false) {
         val trimmed = url.trim()
         val parsedUri = try {
@@ -2806,20 +2874,51 @@ class MainActivity : Activity() {
         if (parsedUri == null || (scheme != "https" && scheme != "tg" && scheme != "otpauth")) {
             return
         }
-        try {
-            val intent = Intent(Intent.ACTION_VIEW, parsedUri).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(intent)
-        } catch (_e: Exception) {
-            val msg = when {
-                isOtpAuth -> "Keine Authenticator-App gefunden. Nutze stattdessen den manuellen Setup-Schlüssel."
-                isTelegram && ServerConfigStore.isTvPlatform(platformName) ->
-                    "Telegram ist auf diesem Fernseher nicht installiert. Nutze den 2-Schritt-SAS-QR-Code über dein Handy."
-                else -> "Keine passende App zum Öffnen dieses Links gefunden."
-            }
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        val isTv = ServerConfigStore.isTvPlatform(platformName)
+        val tgNativeUri = if (!isOtpAuth) resolveTelegramNativeUri(parsedUri) else null
+        val preferredPkgs = if (!isOtpAuth) preferredPackagesForExternalUri(parsedUri, isTv) else emptyList()
+        val targetUris = buildList {
+            if (tgNativeUri != null) add(tgNativeUri)
+            add(parsedUri)
         }
+
+        // 1. Prefer installed native app (Telegram client or streaming app like Netflix / Disney+ / Prime Video)
+        for (pkg in preferredPkgs) {
+            for (candidateUri in targetUris) {
+                try {
+                    val targetedIntent = Intent(Intent.ACTION_VIEW, candidateUri).apply {
+                        setPackage(pkg)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(targetedIntent)
+                    return
+                } catch (_ignored: Exception) {
+                    // Package not installed or URI not supported by this package -> try next candidate
+                }
+            }
+        }
+
+        // 2. Generic system deep-link / browser fallback
+        for (candidateUri in targetUris) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, candidateUri).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+                return
+            } catch (_ignored: Exception) {
+                // Try next fallback URI
+            }
+        }
+
+        val effectiveIsTelegram = isTelegram || tgNativeUri != null
+        val msg = when {
+            isOtpAuth -> "Keine Authenticator-App gefunden. Nutze stattdessen den manuellen Setup-Schlüssel."
+            effectiveIsTelegram && isTv ->
+                "Telegram ist auf diesem Fernseher nicht installiert. Nutze den 2-Schritt-SAS-QR-Code über dein Handy."
+            else -> "Keine passende App zum Öffnen dieses Links gefunden."
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
     }
 
     /**
@@ -3701,14 +3800,40 @@ class MainActivity : Activity() {
         handleNativeBackPress()
     }
 
+    private fun isBackgroundSleepEnabledPref(): Boolean {
+        return try {
+            getSharedPreferences("teleport_native_prefs", Context.MODE_PRIVATE)
+                .getBoolean("teleport_bg_sleep_enabled", true)
+        } catch (_e: Exception) {
+            true
+        }
+    }
+
+    private fun setBackgroundSleepEnabledPref(enabled: Boolean) {
+        try {
+            getSharedPreferences("teleport_native_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("teleport_bg_sleep_enabled", enabled)
+                .apply()
+        } catch (_e: Exception) {}
+    }
+
     override fun onPause() {
         super.onPause()
         stopGamepadDirectionRepeat()
         unregisterShakeDetector()
         cancelScheduledAutoRetry()
         if (::webView.isInitialized) {
+            val sleepEnabled = isBackgroundSleepEnabledPref()
+            if (sleepEnabled) {
+                evaluateJsOnTrustedOrigin(
+                    "window.__tpOnNativeBackgroundSleep&&window.__tpOnNativeBackgroundSleep(true,'native_pause');"
+                )
+            }
             webView.onPause()
-            webView.pauseTimers()
+            if (sleepEnabled) {
+                webView.pauseTimers()
+            }
         }
     }
 
@@ -3725,6 +3850,9 @@ class MainActivity : Activity() {
         if (::webView.isInitialized) {
             webView.resumeTimers()
             webView.onResume()
+            evaluateJsOnTrustedOrigin(
+                "window.__tpOnNativeBackgroundSleep&&window.__tpOnNativeBackgroundSleep(false,'native_resume');"
+            )
         }
         if (awaitingUnknownSourcesPermissionForApkInstall) {
             awaitingUnknownSourcesPermissionForApkInstall = false
@@ -3967,6 +4095,18 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun getAppVersionCode(): Int = BuildConfig.VERSION_CODE
+
+        @JavascriptInterface
+        fun isBackgroundSleepEnabled(): Boolean {
+            if (!isTrustedBridgeOrigin()) return true
+            return isBackgroundSleepEnabledPref()
+        }
+
+        @JavascriptInterface
+        fun setBackgroundSleepEnabled(enabled: Boolean) {
+            if (!isTrustedBridgeOrigin()) return
+            setBackgroundSleepEnabledPref(enabled)
+        }
 
         @JavascriptInterface
         fun checkAndInstallAppUpdate() {

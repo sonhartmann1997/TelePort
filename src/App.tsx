@@ -594,7 +594,7 @@ export default function App() {
       />
 
       {/* Main Workspace with dynamic import() Suspense boundaries */}
-      <main className="flex-1 overflow-hidden p-3">
+      <main className="flex-1 min-h-0 overflow-hidden p-2">
         {activeTab === 'tma' && (
           <Suspense fallback={<ViewLoadingFallback label="TelePort Mini-App Simulator" />}>
             <NetflixTmaSimulator

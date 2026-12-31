@@ -262,7 +262,12 @@
         const acBox = document.getElementById("searchAutocompleteBox");
         const genreDd = document.getElementById("searchGenreDropdownOverlay");
 
-        const elevActive = Boolean(elev && !elev.classList.contains("is-dismissed"));
+        const inHeroFront = Boolean(document.body && document.body.classList.contains("in-hero-slider"));
+        const elevActive = Boolean(
+          elev &&
+          !elev.classList.contains("is-dismissed") &&
+          (!inHeroFront || elev.classList.contains("is-forced-overlay"))
+        );
         const rightSubOpen = Boolean(elevActive && elev.classList.contains("has-subpanel"));
         const rightMenuOpen = Boolean(
           elevActive && (rightSubOpen || elev.classList.contains("is-visible") || elev.classList.contains("is-hover-expanded"))
@@ -581,19 +586,195 @@
             });
             tg.onEvent("deactivated", function() {
               window._tmaAppDeactivated = true;
-              try {
-                if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();
-              } catch (_e) {}
-              try {
-                if (typeof stopDetailBackgroundVideoTeaserClient === "function") stopDetailBackgroundVideoTeaserClient();
-              } catch (_e) {}
+              setTelePortBackgroundSleepStateClient(true, "tg_deactivated");
             });
             tg.onEvent("activated", function() {
               window._tmaAppDeactivated = false;
+              setTelePortBackgroundSleepStateClient(false, "tg_activated");
               syncTelegramSafeAreaInsetsClient(true);
             });
           }
         } catch (e) {}
+      }
+
+      // =========================================================================
+      // ENERGIESPAR-RUHEMODUS (Telegram Mini-App, Android/TV APK, Apple WebApp/PWA)
+      // Legt Animationen, Trailer, Slider-Timer & Hintergrund-Polls bei Minimierung schlafen
+      // =========================================================================
+      const TP_BG_SLEEP_STORAGE_KEY = "tma_bg_sleep_enabled";
+
+      function isTelePortBackgroundSleepEnabledClient() {
+        try {
+          const raw = localStorage.getItem(TP_BG_SLEEP_STORAGE_KEY);
+          if (raw === "0") return false;
+          if (raw === "1") return true;
+        } catch (_e) {}
+        try {
+          if (window.TelePortNative && typeof window.TelePortNative.isBackgroundSleepEnabled === "function") {
+            return Boolean(window.TelePortNative.isBackgroundSleepEnabled());
+          }
+        } catch (_ne) {}
+        return true;
+      }
+
+      function setTelePortBackgroundSleepStateClient(sleeping, reason) {
+        const wantSleep = Boolean(sleeping);
+        const sleepReason = String(reason || (wantSleep ? "background" : "foreground"));
+        const enabled = isTelePortBackgroundSleepEnabledClient();
+
+        if (wantSleep) {
+          try {
+            if (typeof window.__tpResetAllTouchScrollLocksClient === "function") {
+              window.__tpResetAllTouchScrollLocksClient();
+            }
+          } catch (_re) {}
+          try {
+            if (typeof cancelSideMenuHoverTimersClient === "function") {
+              cancelSideMenuHoverTimersClient();
+            }
+          } catch (_he) {}
+          if (!enabled) {
+            try {
+              if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();
+            } catch (_e) {}
+            return false;
+          }
+          const wasSleeping = Boolean(window._tpAppSleeping);
+          window._tpAppSleeping = true;
+          window._tpAppSleepReason = sleepReason;
+          if (document.body) {
+            document.body.classList.add("tp-app-sleeping");
+          }
+          try { if (typeof stopHeroRotationTimer === "function") stopHeroRotationTimer(); } catch (_e) {}
+          try { if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient(); } catch (_e) {}
+          try { if (typeof stopDetailBackgroundVideoTeaserClient === "function") stopDetailBackgroundVideoTeaserClient(); } catch (_e) {}
+          try {
+            document.querySelectorAll("video, audio").forEach(function(mediaEl) {
+              try {
+                if (mediaEl && !mediaEl.paused && mediaEl.getAttribute("data-tp-keep-bg-audio") !== "1") {
+                  mediaEl.pause();
+                }
+              } catch (_me) {}
+            });
+          } catch (_qe) {}
+          if (!wasSleeping && typeof window.dispatchEvent === "function") {
+            try {
+              window.dispatchEvent(new CustomEvent("tp:app-sleep-change", { detail: { sleeping: true, reason: sleepReason } }));
+            } catch (_ce) {}
+          }
+          return true;
+        }
+
+        const wasSleeping = Boolean(window._tpAppSleeping);
+        window._tpAppSleeping = false;
+        window._tpAppSleepReason = "";
+        if (document.body) {
+          document.body.classList.remove("tp-app-sleeping");
+        }
+        try {
+          if (typeof window.__tpResetAllTouchScrollLocksClient === "function") {
+            window.__tpResetAllTouchScrollLocksClient();
+          }
+        } catch (_re2) {}
+        try { syncTelePortBodyUiStateClassesClient(); } catch (_se) {}
+        try { syncTelegramSafeAreaInsetsClient(true); } catch (_sae) {}
+        if (wasSleeping) {
+          try {
+            if (!document.hidden && !window._tmaAppDeactivated && typeof startHeroRotationTimer === "function") {
+              startHeroRotationTimer();
+            }
+          } catch (_he2) {}
+          if (typeof window.dispatchEvent === "function") {
+            try {
+              window.dispatchEvent(new CustomEvent("tp:app-sleep-change", { detail: { sleeping: false, reason: sleepReason } }));
+            } catch (_ce2) {}
+          }
+        }
+        return false;
+      }
+
+      function toggleTelePortBackgroundSleepEnabledClient(forceVal) {
+        const nextEnabled = typeof forceVal === "boolean" ? forceVal : !isTelePortBackgroundSleepEnabledClient();
+        try { localStorage.setItem(TP_BG_SLEEP_STORAGE_KEY, nextEnabled ? "1" : "0"); } catch (_e) {}
+        try {
+          if (window.TelePortNative && typeof window.TelePortNative.setBackgroundSleepEnabled === "function") {
+            window.TelePortNative.setBackgroundSleepEnabled(nextEnabled);
+          }
+        } catch (_ne) {}
+        if (!nextEnabled && window._tpAppSleeping) {
+          setTelePortBackgroundSleepStateClient(false, "setting_disabled");
+        }
+        if (typeof state !== "undefined" && state && state.sidebarOpen && typeof renderFilterSidebarContent === "function") {
+          renderFilterSidebarContent(false, { subPanelOnly: true });
+        }
+        if (typeof showHudToast === "function") {
+          showHudToast(
+            nextEnabled
+              ? "🌙 Energiespar-Ruhemodus aktiv (App schläft beim Minimieren)"
+              : "⚡ Energiespar-Ruhemodus deaktiviert"
+          );
+        }
+        return nextEnabled;
+      }
+
+      if (typeof window !== "undefined") {
+        window.isTelePortBackgroundSleepEnabledClient = isTelePortBackgroundSleepEnabledClient;
+        window.setTelePortBackgroundSleepStateClient = setTelePortBackgroundSleepStateClient;
+        window.toggleTelePortBackgroundSleepEnabledClient = toggleTelePortBackgroundSleepEnabledClient;
+        window.__tpOnNativeBackgroundSleep = function(sleeping, reason) {
+          return setTelePortBackgroundSleepStateClient(Boolean(sleeping), String(reason || "native"));
+        };
+        if (!window._tpBgSleepLifecycleBound) {
+          window._tpBgSleepLifecycleBound = true;
+          const isStandaloneWebAppClient = function() {
+            try {
+              return Boolean(
+                (window.navigator && window.navigator.standalone === true) ||
+                (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches)
+              );
+            } catch (_e) {
+              return false;
+            }
+          };
+          document.addEventListener("visibilitychange", function() {
+            if (document.hidden) {
+              setTelePortBackgroundSleepStateClient(true, "visibility_hidden");
+            } else if (!window._tmaAppDeactivated) {
+              setTelePortBackgroundSleepStateClient(false, "visibility_visible");
+            }
+          });
+          window.addEventListener("pagehide", function() {
+            setTelePortBackgroundSleepStateClient(true, "pagehide");
+          });
+          window.addEventListener("pageshow", function() {
+            if (!document.hidden && !window._tmaAppDeactivated) {
+              setTelePortBackgroundSleepStateClient(false, "pageshow");
+            }
+          });
+          document.addEventListener("freeze", function() {
+            setTelePortBackgroundSleepStateClient(true, "lifecycle_freeze");
+          });
+          document.addEventListener("resume", function() {
+            if (!document.hidden && !window._tmaAppDeactivated) {
+              setTelePortBackgroundSleepStateClient(false, "lifecycle_resume");
+            }
+          });
+          window.addEventListener("blur", function() {
+            if (isStandaloneWebAppClient()) {
+              setTelePortBackgroundSleepStateClient(true, "webapp_blur");
+            }
+          });
+          window.addEventListener("focus", function() {
+            if (!document.hidden && !window._tmaAppDeactivated && window._tpAppSleeping) {
+              setTelePortBackgroundSleepStateClient(false, "window_focus");
+            }
+          });
+          try {
+            if (window.TelePortNative && typeof window.TelePortNative.setBackgroundSleepEnabled === "function") {
+              window.TelePortNative.setBackgroundSleepEnabled(isTelePortBackgroundSleepEnabledClient());
+            }
+          } catch (_syncNe) {}
+        }
       }
       if (typeof document !== "undefined") {
         document.addEventListener("DOMContentLoaded", function() {
@@ -2841,8 +3022,12 @@
           return true;
         }
 
+        let lastTouchSelectAt = 0;
+        let touchSelectState = null;
+
         document.addEventListener("mousedown", function(ev) {
           if (ev.button !== 0) return;
+          if (Date.now() - lastTouchSelectAt < 700) return;
           const target = ev.target;
           if (popoverEl && popoverEl.contains(target)) return;
           if (isManagedSelect(target)) {
@@ -2855,18 +3040,65 @@
           }
         }, true);
 
+        // Wichtig für Android/iOS Touch-Scrolling (insb. .ff-controls-grid & Startseite):
+        // NIEMALS ev.preventDefault() im touchstart aufrufen, damit horizontales & vertikales Scrollen
+        // über Dropdown-Trigger hinweg nativ funktioniert! Erst bei sauberem Tap (touchend ohne Zug) öffnen.
         document.addEventListener("touchstart", function(ev) {
+          touchSelectState = null;
+          if (!ev.touches || ev.touches.length !== 1) return;
           const target = ev.target;
           if (popoverEl && popoverEl.contains(target)) return;
           if (isManagedSelect(target)) {
-            ev.preventDefault();
-            openPopover(target);
+            const scrollParent = target.closest ? target.closest(".ff-controls-grid, .sidebar-body, .rm-entries-scroll, .submodal-box") : null;
+            touchSelectState = {
+              target: target,
+              startX: ev.touches[0].clientX,
+              startY: ev.touches[0].clientY,
+              startScrollY: window.scrollY || window.pageYOffset || 0,
+              scrollParent: scrollParent,
+              startScrollLeft: scrollParent ? (scrollParent.scrollLeft || 0) : 0,
+              startScrollTop: scrollParent ? (scrollParent.scrollTop || 0) : 0,
+              moved: false
+            };
             return;
           }
           if (activeSelectEl) {
             closePopover(false);
           }
+        }, { capture: true, passive: true });
+
+        document.addEventListener("touchmove", function(ev) {
+          if (!touchSelectState || touchSelectState.moved) return;
+          if (!ev.touches || ev.touches.length !== 1) {
+            touchSelectState.moved = true;
+            return;
+          }
+          const dx = Math.abs(ev.touches[0].clientX - touchSelectState.startX);
+          const dy = Math.abs(ev.touches[0].clientY - touchSelectState.startY);
+          if (dx > 8 || dy > 8) {
+            touchSelectState.moved = true;
+          }
+        }, { capture: true, passive: true });
+
+        document.addEventListener("touchend", function(ev) {
+          const st = touchSelectState;
+          touchSelectState = null;
+          if (!st || st.moved) return;
+          const curScrollY = window.scrollY || window.pageYOffset || 0;
+          if (Math.abs(curScrollY - st.startScrollY) > 3) return;
+          if (st.scrollParent) {
+            if (Math.abs((st.scrollParent.scrollLeft || 0) - st.startScrollLeft) > 3) return;
+            if (Math.abs((st.scrollParent.scrollTop || 0) - st.startScrollTop) > 3) return;
+          }
+          if (!isManagedSelect(st.target)) return;
+          lastTouchSelectAt = Date.now();
+          if (ev.cancelable) ev.preventDefault();
+          openPopover(st.target);
         }, { capture: true, passive: false });
+
+        document.addEventListener("touchcancel", function() {
+          touchSelectState = null;
+        }, { capture: true, passive: true });
 
         document.addEventListener("keydown", function(ev) {
           if (activeSelectEl && popoverEl && popoverEl.classList.contains("is-open")) {

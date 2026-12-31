@@ -1772,8 +1772,8 @@
       /* Untere Sektionen im Fullscreen-App-View (Zusatz-Infos, Episoden/Teile, Cast-Karten, Filmreihe & Ähnliche Titel) – 1:1 Vorhang-Übergang & Hauptseiten-Farben */
       .detail-content-body {
         --detail-body-rubber-y: 0px;
-        --detail-carousel-card-w: calc(clamp(114px, 11vw, 134px) * var(--scale-cover));
-        --detail-carousel-gap: calc(11px * var(--scale-cover));
+        --detail-carousel-card-w: min(calc(clamp(114px, 11vw, 134px) * var(--scale-cover)), calc(100vw - 96px));
+        --detail-carousel-gap: clamp(8px, calc(11px * var(--scale-cover)), 20px);
         width: 100%;
         min-height: 100svh;
         box-sizing: border-box;
@@ -1781,7 +1781,7 @@
         padding: calc(var(--sticky-header-height, 54px) + 56px) calc(28px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) calc(64px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px))) calc(28px + var(--tg-safe-left, env(safe-area-inset-left, 0px)));
         display: flex;
         flex-direction: column;
-        gap: calc(24px * var(--scale-all));
+        gap: clamp(18px, calc(24px * var(--scale-all)), 34px);
         transform: translate3d(0, var(--detail-body-rubber-y, 0px), 0);
         transition: opacity 0.18s cubic-bezier(0.22, 1, 0.36, 1), transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
       }
@@ -2037,6 +2037,47 @@
         background: var(--provider-accent, #38bdf8);
         flex-shrink: 0;
       }
+      .detail-provider-tier-badge {
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 0.02em;
+        padding: 1px 5px;
+        border-radius: 4px;
+        background: rgba(16, 185, 129, 0.16);
+        color: #6ee7b7;
+        border: 1px solid rgba(16, 185, 129, 0.34);
+        line-height: 1.3;
+        flex-shrink: 0;
+      }
+      .detail-provider-tier-badge.is-paid-only {
+        background: rgba(245, 158, 11, 0.14);
+        color: #fcd34d;
+        border-color: rgba(245, 158, 11, 0.38);
+      }
+      .detail-credits-launch-row.is-paid-only-row {
+        opacity: 0.9;
+        border-top-style: dashed;
+      }
+      .detail-credit-pill.detail-provider-launch-btn.is-paid-only {
+        background: rgba(28, 25, 20, 0.78);
+        border-color: rgba(245, 158, 11, 0.34);
+        color: #fde68a;
+      }
+      body[data-theme="light"] .detail-provider-tier-badge {
+        background: #ecfdf5;
+        color: #047857;
+        border-color: #6ee7b7;
+      }
+      body[data-theme="light"] .detail-provider-tier-badge.is-paid-only {
+        background: #fffbeb;
+        color: #b45309;
+        border-color: #fcd34d;
+      }
+      body[data-theme="light"] .detail-credit-pill.detail-provider-launch-btn.is-paid-only {
+        background: #fffbeb;
+        border-color: #f59e0b;
+        color: #92400e;
+      }
       .detail-provider-ext-ico {
         opacity: 0.72;
         margin-left: 1px;
@@ -2062,11 +2103,11 @@
       }
       .detail-credit-pill.spatial-focus {
         background: rgba(56, 189, 248, 0.16);
-        border-color: rgba(56, 189, 248, 0.6);
-        color: #38bdf8;
+        border-color: rgba(56, 189, 248, 0.72);
+        color: #7dd3fc;
         outline: 2px solid #38bdf8 !important;
-        outline-offset: 1px !important;
-        box-shadow: 0 4px 14px rgba(14, 165, 233, 0.22) !important;
+        outline-offset: -2px !important;
+        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18), 0 4px 14px rgba(14, 165, 233, 0.22) !important;
       }
       .detail-credit-pill.detail-provider-launch-btn.spatial-focus {
         background: rgba(14, 165, 233, 0.24);
@@ -2249,10 +2290,10 @@
       }
       .detail-cast-card.spatial-focus {
         transform: translateY(-2px);
-        border-color: #38bdf8 !important;
+        border-color: #7dd3fc !important;
         outline: 2px solid #38bdf8 !important;
         outline-offset: -2px !important;
-        box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.55), 0 12px 24px rgba(0, 0, 0, 0.82) !important;
+        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.26), 0 12px 24px rgba(0, 0, 0, 0.72) !important;
       }
       .detail-cast-photo-wrap {
         width: 100%;
@@ -2349,28 +2390,28 @@
       .detail-sim-card.spatial-focus {
         content-visibility: visible;
         transform: translateY(-2px);
-        border-color: #38bdf8 !important;
+        border-color: #7dd3fc !important;
         outline: 2px solid #38bdf8 !important;
         outline-offset: -2px !important;
-        box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.55), 0 12px 24px rgba(0, 0, 0, 0.82) !important;
+        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.26), 0 12px 24px rgba(0, 0, 0, 0.72) !important;
       }
       @media (hover: hover) and (pointer: fine) {
         body:not(.kb-nav-active):not(.touch-nav-active) .detail-cast-card:hover {
           transform: translateY(-2px);
-          border-color: #38bdf8 !important;
-          outline: 2px solid #38bdf8 !important;
+          border-color: rgba(56, 189, 248, 0.92) !important;
+          outline: 2px solid rgba(56, 189, 248, 0.88) !important;
           outline-offset: -2px !important;
-          box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.55), 0 12px 24px rgba(0, 0, 0, 0.82) !important;
+          box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22), 0 12px 24px rgba(0, 0, 0, 0.68) !important;
         }
         body:not(.kb-nav-active):not(.touch-nav-active) .detail-cast-card:hover .detail-cast-photo {
           transform: scale(1.05);
         }
         body:not(.kb-nav-active):not(.touch-nav-active) .detail-sim-card:hover {
           transform: translateY(-2px);
-          border-color: #38bdf8 !important;
-          outline: 2px solid #38bdf8 !important;
+          border-color: rgba(56, 189, 248, 0.92) !important;
+          outline: 2px solid rgba(56, 189, 248, 0.88) !important;
           outline-offset: -2px !important;
-          box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.55), 0 12px 24px rgba(0, 0, 0, 0.82) !important;
+          box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22), 0 12px 24px rgba(0, 0, 0, 0.68) !important;
         }
       }
       .detail-sim-current-badge {
@@ -2580,8 +2621,8 @@
       }
       .person-spotlight-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(calc(132px * var(--scale-cover)), 1fr));
-        gap: calc(12px * var(--scale-cover));
+        grid-template-columns: repeat(auto-fill, minmax(min(100%, calc(132px * var(--scale-cover))), 1fr));
+        gap: clamp(8px, calc(12px * var(--scale-cover)), 20px);
         padding: 6px;
         box-sizing: border-box;
       }

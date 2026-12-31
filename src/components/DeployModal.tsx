@@ -103,15 +103,19 @@ export const DeployModal: React.FC<DeployModalProps> = ({
   if (!isOpen && !isStandaloneTab) return null;
 
   const content = (
-    <div className="flex flex-col h-full bg-slate-950 text-slate-100 overflow-y-auto">
+    <div
+      className={`flex flex-col h-full min-h-0 bg-slate-950 text-slate-100 overflow-y-auto ${
+        isStandaloneTab ? 'rounded-xl border border-slate-800 shadow-lg' : ''
+      }`}
+    >
       {/* Title & Description */}
-      <div className="px-5 py-3.5 border-b border-slate-800 bg-slate-900/60 flex items-center justify-between gap-3">
+      <div className="px-4 py-2.5 border-b border-slate-800 bg-slate-900/60 flex items-center justify-between gap-3 shrink-0">
         <div className="min-w-0">
-          <h2 className="text-base font-semibold text-white flex items-center gap-2">
-            <Terminal className="w-5 h-5 text-amber-400 shrink-0" />
+          <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+            <Terminal className="w-4 h-4 text-amber-400 shrink-0" />
             <span className="truncate">Deploy worker.js to Cloudflare Serverless Network</span>
           </h2>
-          <p className="text-xs text-slate-400 mt-0.5 max-w-2xl">
+          <p className="text-[11px] text-slate-400 mt-0.5 max-w-2xl truncate">
             Configure bindings, generate production-ready <code>wrangler.toml</code>, and deploy to 300+ global data centers.
           </p>
         </div>
@@ -121,21 +125,21 @@ export const DeployModal: React.FC<DeployModalProps> = ({
             type="button"
             onClick={handleDownloadZip}
             disabled={isDownloading}
-            className="flex items-center gap-1.5 px-4 py-2 bg-amber-600 hover:bg-amber-500 disabled:bg-amber-800 text-white rounded-md text-xs font-semibold shadow-xs transition-colors"
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:bg-amber-800 text-white rounded-lg text-xs font-semibold shadow-xs transition-colors cursor-pointer"
           >
             {isDownloading ? (
               <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
             ) : (
               <Download className="w-3.5 h-3.5" />
             )}
-            <span>Download Project ZIP</span>
+            <span>Project ZIP</span>
           </button>
 
           {!isStandaloneTab && onClose && (
             <button
               type="button"
               onClick={onClose}
-              className="w-8 h-8 inline-flex items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-400 hover:text-white hover:bg-white/[0.1] hover:border-white/20 transition-colors shrink-0"
+              className="w-8 h-8 inline-flex items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-400 hover:text-white hover:bg-white/[0.1] hover:border-white/20 transition-colors shrink-0 cursor-pointer"
               aria-label="Schließen"
               title="Schließen (Esc)"
             >
@@ -146,7 +150,7 @@ export const DeployModal: React.FC<DeployModalProps> = ({
       </div>
 
       {/* Main Grid: Config Left, Generated Output Right */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 p-6">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 p-4">
         {/* Left Column: Configuration Controls */}
         <div className="lg:col-span-6 space-y-5">
           {/* Worker Basics */}

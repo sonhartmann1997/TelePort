@@ -24,6 +24,12 @@ import {
   CheckCircle2,
   Loader2,
   AlertCircle,
+  Terminal,
+  MessageSquare,
+  PanelRightClose,
+  PanelRightOpen,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import {
   ConsoleLogEntry,
@@ -39,6 +45,11 @@ import {
   SimulatedTelegramBotMessage,
   SimulatedKVNamespace,
 } from '../utils/workerSandbox';
+import {
+  parseTelegramMessage,
+  telegramMessageToPlainText,
+  TelegramAstNode,
+} from '../utils/telegramMarkdownV2';
 import { RequestWorkbench } from './RequestWorkbench';
 import { ResponseInspector } from './ResponseInspector';
 
@@ -240,18 +251,15 @@ function getDirectPlayableUrl(msg: SimulatedTelegramBotMessage | null): string |
 }
 
 function extractMediaTitle(msg: SimulatedTelegramBotMessage): string {
-  const plain = String(msg.text || '')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\*\*/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const firstLine = String(msg.text || '')
+  const plainFull = telegramMessageToPlainText(msg.text || '', msg.parseMode);
+  const firstLine = plainFull
     .split(/\r?\n/)
-    .map((line) => line.replace(/<[^>]+>/g, '').replace(/\*\*/g, '').trim())
+    .map((line) => line.trim())
     .find((line) => line.length > 0);
   if (firstLine) return firstLine.slice(0, 72);
   if (msg.fileName) return msg.fileName;
-  if (plain) return plain.slice(0, 72);
+  const collapsed = plainFull.replace(/\s+/g, ' ').trim();
+  if (collapsed) return collapsed.slice(0, 72);
   return msg.method === 'sendAudio' ? 'Telegram Audio-Stream' : 'Telegram Video-Stream';
 }
 
@@ -266,69 +274,171 @@ function formatPlaybackTime(totalSeconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-function renderSafeTelegramNodes(node: ChildNode, keyPrefix: string): React.ReactNode {
-  if (node.nodeType === Node.TEXT_NODE) {
-    return node.textContent;
-  }
-  if (node.nodeType !== Node.ELEMENT_NODE) {
-    return null;
-  }
-  const el = node as HTMLElement;
-  const tag = el.tagName.toLowerCase();
-  if (tag === 'script' || tag === 'style' || tag === 'iframe' || tag === 'object' || tag === 'embed') {
-    return null;
-  }
-  if (tag === 'br') {
-    return <br key={keyPrefix} />;
-  }
-  const children = Array.from(el.childNodes).map((child, idx) =>
-    renderSafeTelegramNodes(child, `${keyPrefix}_${idx}`)
+const TelegramSpoilerInline: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [revealed, setRevealed] = useState(false);
+  return (
+    <button
+      type="button"
+      onClick={() => setRevealed((prev) => !prev)}
+      title={revealed ? 'Spoiler wieder verbergen' : 'Klicken zum Aufdecken (Telegram Spoiler)'}
+      className={`inline align-baseline px-1 py-0.25 rounded transition-all cursor-pointer text-left ${
+        revealed
+          ? 'bg-sky-500/15 text-slate-100'
+          : 'bg-slate-600/80 text-transparent select-none blur-[3px] hover:bg-slate-500/80'
+      }`}
+    >
+      {children}
+    </button>
   );
-  if (tag === 'b' || tag === 'strong') return <strong key={keyPrefix}>{children}</strong>;
-  if (tag === 'i' || tag === 'em') return <em key={keyPrefix}>{children}</em>;
-  if (tag === 'u') return <u key={keyPrefix}>{children}</u>;
-  if (tag === 's' || tag === 'del' || tag === 'strike') return <s key={keyPrefix}>{children}</s>;
-  if (tag === 'code') return <code key={keyPrefix} className="px-1 py-0.5 rounded bg-black/30 font-mono text-[11px]">{children}</code>;
-  if (tag === 'pre') return <pre key={keyPrefix} className="p-2 my-1 rounded bg-black/40 font-mono text-[11px] overflow-x-auto">{children}</pre>;
-  if (tag === 'blockquote') return <blockquote key={keyPrefix} className="border-l-2 border-sky-400/60 pl-2 my-1 text-slate-300">{children}</blockquote>;
-  if (tag === 'a') {
-    const href = (el.getAttribute('href') || '').trim();
-    if (isSafeExternalUrl(href)) {
-      return (
-        <a
-          key={keyPrefix}
-          href={href}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-sky-400 underline hover:text-sky-300"
+};
+
+const TelegramBlockquoteBlock: React.FC<{
+  expandable: boolean;
+  children: React.ReactNode;
+}> = ({ expandable, children }) => {
+  const [expanded, setExpanded] = useState(!expandable);
+  return (
+    <blockquote className="relative my-1.5 border-l-[3px] border-sky-400/75 bg-sky-500/[0.08] rounded-r-md pl-2.5 pr-2 py-1.5 text-slate-200/95">
+      <div className={!expanded ? 'line-clamp-2 overflow-hidden' : ''}>{children}</div>
+      {expandable && (
+        <button
+          type="button"
+          onClick={() => setExpanded((prev) => !prev)}
+          className="mt-1 inline-flex items-center gap-0.5 text-[10.5px] font-semibold text-sky-400 hover:text-sky-300 cursor-pointer"
         >
-          {children}
-        </a>
-      );
+          {expanded ? (
+            <>
+              <ChevronUp className="w-3 h-3" />
+              <span>Einklappen</span>
+            </>
+          ) : (
+            <>
+              <ChevronDown className="w-3 h-3" />
+              <span>Mehr anzeigen</span>
+            </>
+          )}
+        </button>
+      )}
+    </blockquote>
+  );
+};
+
+function renderTelegramAstNodes(nodes: TelegramAstNode[], keyPrefix: string): React.ReactNode {
+  return nodes.map((node, idx) => {
+    const key = `${keyPrefix}_${idx}`;
+    switch (node.type) {
+      case 'text':
+        return <React.Fragment key={key}>{node.value}</React.Fragment>;
+      case 'break':
+        return <br key={key} />;
+      case 'bold':
+        return (
+          <strong key={key} className="font-semibold text-white">
+            {renderTelegramAstNodes(node.children, key)}
+          </strong>
+        );
+      case 'italic':
+        return (
+          <em key={key} className="italic text-slate-200">
+            {renderTelegramAstNodes(node.children, key)}
+          </em>
+        );
+      case 'underline':
+        return (
+          <u key={key} className="underline decoration-slate-300/80 underline-offset-2">
+            {renderTelegramAstNodes(node.children, key)}
+          </u>
+        );
+      case 'strike':
+        return (
+          <s key={key} className="line-through opacity-75">
+            {renderTelegramAstNodes(node.children, key)}
+          </s>
+        );
+      case 'spoiler':
+        return (
+          <TelegramSpoilerInline key={key}>
+            {renderTelegramAstNodes(node.children, key)}
+          </TelegramSpoilerInline>
+        );
+      case 'code':
+        return (
+          <code
+            key={key}
+            className="px-1.5 py-0.5 rounded bg-[#0c141d]/90 border border-slate-700/60 font-mono text-[11.5px] text-sky-200"
+          >
+            {node.value}
+          </code>
+        );
+      case 'pre':
+        return (
+          <div
+            key={key}
+            className="my-1.5 rounded-lg bg-[#0b121b] border border-slate-700/60 overflow-hidden"
+          >
+            {node.language && (
+              <div className="px-2.5 py-0.5 bg-slate-800/70 border-b border-slate-700/50 text-[10px] font-mono uppercase tracking-wider text-sky-300">
+                {node.language}
+              </div>
+            )}
+            <pre className="p-2.5 font-mono text-[11.5px] leading-relaxed text-slate-200 overflow-x-auto">
+              <code>{node.value}</code>
+            </pre>
+          </div>
+        );
+      case 'link':
+        return (
+          <a
+            key={key}
+            href={node.href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-sky-400 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-300"
+          >
+            {renderTelegramAstNodes(node.children, key)}
+          </a>
+        );
+      case 'custom_emoji':
+        return (
+          <span key={key} title={`Telegram Custom Emoji #${node.emojiId}`}>
+            {node.fallback}
+          </span>
+        );
+      case 'blockquote':
+        return (
+          <TelegramBlockquoteBlock key={key} expandable={node.expandable}>
+            {renderTelegramAstNodes(node.children, key)}
+          </TelegramBlockquoteBlock>
+        );
+      default:
+        return null;
     }
-    return <React.Fragment key={keyPrefix}>{children}</React.Fragment>;
-  }
-  return <React.Fragment key={keyPrefix}>{children}</React.Fragment>;
+  });
 }
 
-function renderSafeTelegramText(rawText: string): React.ReactNode {
-  const prepared = String(rawText || '')
-    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-    .replace(/\n/g, '<br/>');
-  if (typeof DOMParser === 'undefined') {
-    return String(rawText || '');
-  }
-  try {
-    const doc = new DOMParser().parseFromString(`<div>${prepared}</div>`, 'text/html');
-    const root = doc.body.firstElementChild;
-    if (!root) return String(rawText || '');
-    return Array.from(root.childNodes).map((child, idx) =>
-      renderSafeTelegramNodes(child, `tg_${idx}`)
-    );
-  } catch {
-    return String(rawText || '');
-  }
-}
+const TelegramFormattedMessage: React.FC<{
+  text: string;
+  parseMode?: string;
+}> = React.memo(({ text, parseMode }) => {
+  const parsed = useMemo(() => parseTelegramMessage(text, parseMode), [text, parseMode]);
+  return <>{renderTelegramAstNodes(parsed.nodes, 'tg')}</>;
+});
+
+const MDV2_DEMO_SAMPLE = [
+  '🍿 *TelePort MarkdownV2 Vorschau*',
+  'Unterstützt _Kursiv_, __Unterstrichen__, ~Durchgestrichen~ und ||Spoiler\\-Text zum Aufdecken||\\.',
+  '',
+  '🎬 *Beispiel:* [The Dark Knight \\(2008\\)](https://www.themoviedb.org/movie/155)',
+  '📌 Befehl: `/stream m_155` · Qualität: `1080p HDR`',
+  '',
+  '**>Aufklappbares Telegram\\-Zitat \\(Expandable Blockquote\\)',
+  '>Zeile 2: Alle 18 reservierten Zeichen \\(\\_ \\* \\[ \\] \\( \\) \\~ \\` \\> \\# \\+ \\- \\= \\| \\{ \\} \\. \\!\\) werden exakt nach Bot\\-API\\-Spec gerendert\\.',
+  '>Zeile 3: Ideal zum Prüfen von Karten, Episodenlisten und Admin\\-Meldungen\\.||',
+  '',
+  '```json',
+  '{ "parse_mode": "MarkdownV2", "status": "ok" }',
+  '```',
+].join('\n');
 
 export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
   workerCode,
@@ -351,7 +461,36 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
   const [userMessages, setUserMessages] = useState<UserChatMessage[]>([]);
   const [inputText, setInputText] = useState<string>('');
   const [isSending, setIsSending] = useState<boolean>(false);
+  const [compactPane, setCompactPane] = useState<'chat' | 'inspector'>('chat');
+  const [showDesktopInspector, setShowDesktopInspector] = useState<boolean>(true);
+  const [localPreviewMessages, setLocalPreviewMessages] = useState<SimulatedTelegramBotMessage[]>([]);
+  const chatScrollRef = useRef<HTMLDivElement>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
+
+  const allBotMessages = useMemo(
+    () => [...botMessages, ...localPreviewMessages].sort((a, b) => a.id - b.id),
+    [botMessages, localPreviewMessages]
+  );
+
+  const handleInsertMarkdownV2Demo = useCallback(() => {
+    const now = Date.now();
+    setLocalPreviewMessages((prev) => [
+      ...prev.slice(-4),
+      {
+        id: now,
+        chatId: '100998877',
+        method: 'sendMessage',
+        text: MDV2_DEMO_SAMPLE,
+        parseMode: 'MarkdownV2',
+        timestamp: new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }),
+        createdAtMs: now,
+      },
+    ]);
+  }, []);
 
   // Automatic In-UI Bot Media Player State
   const [autoPlayEnabled, setAutoPlayEnabled] = useState<boolean>(() => {
@@ -710,8 +849,11 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
   );
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [botMessages, userMessages]);
+    const el = chatScrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [botMessages, userMessages, localPreviewMessages]);
 
   const buildEnvMap = useCallback(() => {
     const map: Record<string, string> = {
@@ -923,131 +1065,209 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 h-full">
-      {/* Left 6 cols: Interactive Telegram Bot Messenger Simulator */}
-      <div className="lg:col-span-6 h-full flex flex-col bg-[#0e1621] border border-slate-800 rounded-xl overflow-hidden shadow-xl">
-        {/* Telegram Chat Header */}
-        <div className="flex items-center justify-between px-4 py-2.5 bg-[#17212b] border-b border-slate-800/80">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-full bg-gradient-to-br from-red-600 to-amber-500 flex items-center justify-center text-white font-bold text-xs shadow-sm">
-              <Bot className="w-4 h-4" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-semibold text-white">
-                  TelePort Movie &amp; Series Bot
-                </span>
-                <span className="text-[10px] text-emerald-400 font-medium">
-                  bot · online
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-400">
-                Interaktiver Webhook-Simulator (Klicke Buttons oder sende Dateien/Befehle)
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <button
-              onClick={() => setAutoPlayEnabled((prev) => !prev)}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-all duration-300 ease-out ${
-                autoPlayEnabled
-                  ? 'bg-[#13151a] border-emerald-500/45 text-[#6ee7b7] shadow-[0_0_12px_rgba(16,185,129,0.20)] hover:border-emerald-400/70'
-                  : 'bg-[#1a1d24] border-white/[0.09] text-[#9ca3af] hover:border-white/20 hover:text-slate-200'
-              }`}
-              title="Empfangene Bot-Medien automatisch direkt im Player starten"
-            >
-              <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
-                {autoPlayEnabled && (
-                  <span className="tp-live-dot-ring absolute inset-0 rounded-full bg-emerald-400/70" />
-                )}
-                <span
-                  className={`relative h-2 w-2 rounded-full transition-all duration-300 ${
-                    autoPlayEnabled
-                      ? 'tp-live-dot-breathe bg-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.85)]'
-                      : 'bg-slate-500'
-                  }`}
-                />
+    <div className="flex flex-col h-full min-h-0 gap-2 bg-[#090c14]">
+      {/* Compact-Viewport Pane Switcher (< 1280px) so Chat ALWAYS gets full vertical space */}
+      <div className="flex xl:hidden items-center justify-between gap-2 px-1 shrink-0 relative z-10 bg-[#090c14]">
+        <div className="inline-flex items-center p-0.5 rounded-lg bg-[#131924] border border-white/[0.08]">
+          <button
+            type="button"
+            onClick={() => setCompactPane('chat')}
+            className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
+              compactPane === 'chat'
+                ? 'bg-sky-500/20 text-sky-100 border border-sky-400/40 font-semibold shadow-xs'
+                : 'text-slate-400 hover:text-slate-200 border border-transparent'
+            }`}
+          >
+            <MessageSquare className="w-3.5 h-3.5" />
+            <span>Telegram Bot-Chat</span>
+            <span className="px-1.5 py-0.25 rounded bg-sky-500/20 text-sky-300 text-[10px] font-mono">
+              MDv2
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setCompactPane('inspector')}
+            className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
+              compactPane === 'inspector'
+                ? 'bg-sky-500/20 text-sky-100 border border-sky-400/40 font-semibold shadow-xs'
+                : 'text-slate-400 hover:text-slate-200 border border-transparent'
+            }`}
+          >
+            <Terminal className="w-3.5 h-3.5" />
+            <span>Webhook &amp; Edge Inspector</span>
+            {response && (
+              <span className="px-1.5 py-0.25 rounded bg-emerald-500/15 text-emerald-400 text-[10px] font-mono">
+                {response.status}
               </span>
-              <Radio className="w-3 h-3 opacity-80" />
-              <span>Auto-Play: {autoPlayEnabled ? 'An' : 'Aus'}</span>
-            </button>
-            <button
-              onClick={onOpenMiniAppTab}
-              className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-red-600 hover:bg-red-500 text-white text-[11px] font-semibold transition-colors"
-            >
-              <Play className="w-3 h-3 fill-current" />
-              <span>Mini-App öffnen</span>
-            </button>
-            <button
-              onClick={() => {
-                clearSimulatedTelegramOutbox();
-                setUserMessages([]);
-                stopAndClosePlayer();
-              }}
-              className="p-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 text-slate-300 transition-colors"
-              title="Chat-Verlauf leeren"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
-          </div>
+            )}
+          </button>
         </div>
 
-        {/* Quick Command & File Ingest Bar */}
-        <div className="flex flex-wrap items-center gap-1.5 px-3 py-2 bg-[#131c26] border-b border-slate-800/70 text-[11px]">
-          <button
-            onClick={() => handleSendText('/start')}
-            className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-mono transition-colors"
-          >
-            /start
-          </button>
-          <button
-            onClick={() => handleSendText('film Action')}
-            className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors"
-          >
-            <Film className="w-3 h-3 text-red-400" />
-            <span>film Action</span>
-          </button>
-          <button
-            onClick={() => handleSendText('serie Sci-Fi')}
-            className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors"
-          >
-            <Tv className="w-3 h-3 text-sky-400" />
-            <span>serie Sci-Fi</span>
-          </button>
-          <button
-            onClick={() => handleSendText('/random')}
-            className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-amber-300 transition-colors"
-          >
-            <Sparkles className="w-3 h-3" />
-            <span>/random</span>
-          </button>
-          <button
-            onClick={() => handleSendText('/stats xyz')}
-            className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 font-mono transition-colors"
-          >
-            <ShieldAlert className="w-3 h-3" />
-            <span>/stats xyz</span>
-          </button>
-          <button
-            onClick={() =>
-              handleSimulateVideoUpload('Frontier.S01E03.1080p.WEB.H264.mkv', 2820)
-            }
-            className="flex items-center gap-1 px-2 py-1 rounded bg-indigo-950/80 hover:bg-indigo-900 border border-indigo-700/50 text-indigo-200 transition-colors"
-            title="Simuliert eingehende Serien-Videodatei beim Videobot"
-          >
-            <FileVideo className="w-3 h-3" />
-            <span>+ S01E03.mkv</span>
-          </button>
-          <button
-            onClick={() => handleSimulateSubtitleUpload('Frontier.S01E03.German.srt')}
-            className="flex items-center gap-1 px-2 py-1 rounded bg-teal-950/80 hover:bg-teal-900 border border-teal-700/50 text-teal-200 transition-colors"
-            title="Simuliert eingehende .srt Untertitel-Datei zur zuletzt gesendeten Folge"
-          >
-            <Subtitles className="w-3 h-3" />
-            <span>+ .srt Untertitel</span>
-          </button>
-        </div>
+        <span className="text-[11px] text-slate-400 hidden sm:inline">
+          Vollbild-Vorschau · MarkdownV2 aktiv
+        </span>
+      </div>
+
+      <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-12 gap-3 overflow-hidden">
+        {/* Left: Interactive Telegram Bot Messenger Simulator */}
+        <div
+          className={`${
+            compactPane === 'chat' ? 'flex' : 'hidden xl:flex'
+          } ${
+            showDesktopInspector ? 'xl:col-span-7' : 'xl:col-span-12'
+          } relative isolate h-full min-h-0 flex-col bg-[#0e1621] border border-slate-800/90 rounded-xl overflow-hidden shadow-xl`}
+        >
+          {/* Telegram Chat Header */}
+          <div className="relative z-10 flex items-center justify-between gap-2 px-3.5 py-2 bg-[#17212b] border-b border-slate-800/80 shrink-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-full bg-gradient-to-br from-red-600 to-amber-500 flex items-center justify-center text-white font-bold text-xs shadow-sm shrink-0">
+                <Bot className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-white truncate">
+                    TelePort Movie &amp; Series Bot
+                  </span>
+                  <span className="text-[10px] text-emerald-400 font-medium shrink-0">
+                    bot · online
+                  </span>
+                  <span
+                    className="hidden sm:inline-flex items-center px-1.5 py-0.25 rounded bg-sky-500/15 border border-sky-400/30 text-sky-300 text-[9.5px] font-mono shrink-0"
+                    title="Rendert Telegram Bot API MarkdownV2, Legacy Markdown und HTML"
+                  >
+                    MarkdownV2
+                  </span>
+                </div>
+                <p className="text-[10.5px] text-slate-400 truncate">
+                  Interaktiver Webhook-Simulator · Buttons, Medien &amp; Formatierung live testen
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                onClick={() => setAutoPlayEnabled((prev) => !prev)}
+                className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] font-medium transition-all duration-300 ease-out cursor-pointer ${
+                  autoPlayEnabled
+                    ? 'bg-[#13151a] border-emerald-500/45 text-[#6ee7b7] shadow-[0_0_12px_rgba(16,185,129,0.18)] hover:border-emerald-400/70'
+                    : 'bg-[#1a1d24] border-white/[0.09] text-[#9ca3af] hover:border-white/20 hover:text-slate-200'
+                }`}
+                title="Empfangene Bot-Medien automatisch direkt im Player starten"
+              >
+                <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
+                  {autoPlayEnabled && (
+                    <span className="tp-live-dot-ring absolute inset-0 rounded-full bg-emerald-400/70" />
+                  )}
+                  <span
+                    className={`relative h-2 w-2 rounded-full transition-all duration-300 ${
+                      autoPlayEnabled
+                        ? 'tp-live-dot-breathe bg-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.85)]'
+                        : 'bg-slate-500'
+                    }`}
+                  />
+                </span>
+                <Radio className="w-3 h-3 opacity-80 hidden sm:inline" />
+                <span>Auto-Play: {autoPlayEnabled ? 'An' : 'Aus'}</span>
+              </button>
+              <button
+                onClick={onOpenMiniAppTab}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-red-600 hover:bg-red-500 text-white text-[11px] font-semibold transition-colors cursor-pointer"
+              >
+                <Play className="w-3 h-3 fill-current" />
+                <span className="hidden sm:inline">Mini-App</span>
+              </button>
+              <button
+                onClick={() => setShowDesktopInspector((prev) => !prev)}
+                className="hidden xl:flex items-center justify-center p-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 text-slate-300 transition-colors cursor-pointer"
+                title={showDesktopInspector ? 'Inspector ausblenden (Vollbreite)' : 'Webhook-Inspector einblenden'}
+                aria-label={showDesktopInspector ? 'Inspector ausblenden' : 'Inspector einblenden'}
+              >
+                {showDesktopInspector ? (
+                  <PanelRightClose className="w-3.5 h-3.5" />
+                ) : (
+                  <PanelRightOpen className="w-3.5 h-3.5" />
+                )}
+              </button>
+              <button
+                onClick={() => {
+                  clearSimulatedTelegramOutbox();
+                  setUserMessages([]);
+                  setLocalPreviewMessages([]);
+                  stopAndClosePlayer();
+                }}
+                className="p-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 text-slate-300 transition-colors cursor-pointer"
+                title="Chat-Verlauf leeren"
+                aria-label="Chat-Verlauf leeren"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Quick Command & File Ingest Bar (single compact scrollable row) */}
+          <div className="relative z-10 flex items-center gap-1.5 px-3 py-1.5 bg-[#131c26] border-b border-slate-800/70 text-[11px] overflow-x-auto no-scrollbar shrink-0">
+            <button
+              onClick={() => handleSendText('/start')}
+              className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-mono transition-colors shrink-0 cursor-pointer"
+            >
+              /start
+            </button>
+            <button
+              onClick={() => handleSendText('film Action')}
+              className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors shrink-0 cursor-pointer"
+            >
+              <Film className="w-3 h-3 text-red-400" />
+              <span>film Action</span>
+            </button>
+            <button
+              onClick={() => handleSendText('serie Sci-Fi')}
+              className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors shrink-0 cursor-pointer"
+            >
+              <Tv className="w-3 h-3 text-sky-400" />
+              <span>serie Sci-Fi</span>
+            </button>
+            <button
+              onClick={() => handleSendText('/random')}
+              className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-amber-300 transition-colors shrink-0 cursor-pointer"
+            >
+              <Sparkles className="w-3 h-3" />
+              <span>/random</span>
+            </button>
+            <button
+              onClick={() => handleSendText('/stats xyz')}
+              className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 font-mono transition-colors shrink-0 cursor-pointer"
+            >
+              <ShieldAlert className="w-3 h-3" />
+              <span>/stats xyz</span>
+            </button>
+            <button
+              onClick={() =>
+                handleSimulateVideoUpload('Frontier.S01E03.1080p.WEB.H264.mkv', 2820)
+              }
+              className="flex items-center gap-1 px-2 py-1 rounded bg-indigo-950/80 hover:bg-indigo-900 border border-indigo-700/50 text-indigo-200 transition-colors shrink-0 cursor-pointer"
+              title="Simuliert eingehende Serien-Videodatei beim Videobot"
+            >
+              <FileVideo className="w-3 h-3" />
+              <span>+ S01E03.mkv</span>
+            </button>
+            <button
+              onClick={() => handleSimulateSubtitleUpload('Frontier.S01E03.German.srt')}
+              className="flex items-center gap-1 px-2 py-1 rounded bg-teal-950/80 hover:bg-teal-900 border border-teal-700/50 text-teal-200 transition-colors shrink-0 cursor-pointer"
+              title="Simuliert eingehende .srt Untertitel-Datei zur zuletzt gesendeten Folge"
+            >
+              <Subtitles className="w-3 h-3" />
+              <span>+ .srt</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleInsertMarkdownV2Demo}
+              className="flex items-center gap-1 px-2 py-1 rounded bg-sky-950/80 hover:bg-sky-900 border border-sky-600/40 text-sky-200 transition-colors shrink-0 cursor-pointer"
+              title="Fügt eine Testnachricht mit allen Telegram MarkdownV2-Elementen (Spoiler, Zitat, Codeblock, Escapes) ein"
+            >
+              <Sparkles className="w-3 h-3 text-sky-300" />
+              <span>MDv2 Demo</span>
+            </button>
+          </div>
 
         {/* Live Auto-Play Stream Pipeline Status Indicator (TelePort Design) */}
         {pipelineStage !== 'idle' &&
@@ -1678,160 +1898,176 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
         )}
 
         {/* Telegram Messages Stream */}
-        <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
+        <div
+          ref={chatScrollRef}
+          className="relative z-0 flex-1 min-h-0 overflow-y-auto px-4 py-3.5 space-y-3 bg-[#0e1621] bg-[radial-gradient(circle_at_top_right,rgba(56,189,248,0.06),transparent_42%),radial-gradient(circle_at_bottom_left,rgba(14,165,233,0.05),transparent_40%)]"
+        >
           {userMessages.length > 0 && (
             <div className="flex justify-end">
-              <div className="max-w-[80%] bg-[#2b5278] text-white px-3 py-1.5 rounded-xl rounded-br-xs text-xs shadow-sm">
+              <div className="max-w-[78%] bg-[#2b5278] text-white px-3.5 py-2 rounded-2xl rounded-br-sm text-[13px] shadow-sm">
                 <span>{userMessages[userMessages.length - 1].text}</span>
-                <span className="ml-2 text-[10px] text-sky-200/70">
+                <span className="ml-2 text-[10px] text-sky-200/75">
                   {userMessages[userMessages.length - 1].timestamp}
                 </span>
               </div>
             </div>
           )}
 
-          {botMessages.length === 0 ? (
+          {allBotMessages.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-center text-slate-400 p-6">
               <Bot className="w-10 h-10 text-slate-600 mb-2" />
               <p className="text-xs font-medium text-slate-300">
                 Noch keine Bot-Antwort im Verlauf
               </p>
               <p className="text-[11px] text-slate-500 mt-1">
-                Klicke oben auf <code>/start</code>, <code>/random</code> oder gib unten einen Filmtitel wie <em>Interstellar</em> ein.
+                Klicke oben auf <code>/start</code>, <code>MDv2 Demo</code> oder gib unten einen Filmtitel wie <em>Interstellar</em> ein.
               </p>
             </div>
           ) : (
-            botMessages.map((msg) => {
+            allBotMessages.map((msg) => {
               const playable = isPlayableBotMedia(msg);
               const isCurrentActive = activeMedia?.id === msg.id;
               const coverThumb = msg.coverUrl || msg.photoUrl;
+              const modeBadge = msg.parseMode
+                ? msg.parseMode.toLowerCase() === 'markdownv2'
+                  ? 'MDv2'
+                  : msg.parseMode
+                : 'MDv2';
 
               return (
-              <div key={msg.id} className="flex flex-col items-start max-w-[92%]">
-                <div
-                  className={`w-full bg-[#182533] border text-slate-100 rounded-xl rounded-bl-xs overflow-hidden shadow-md ${
-                    isCurrentActive ? 'border-emerald-500/60 ring-1 ring-emerald-500/25' : 'border-slate-800/90'
-                  }`}
-                >
-                  {playable ? (
-                    <div className="relative bg-gradient-to-r from-[#101a28] to-[#172436] border-b border-slate-800/80 overflow-hidden">
-                      {coverThumb && (
-                        <img
-                          src={coverThumb}
-                          alt=""
-                          className="absolute inset-0 w-full h-full object-cover opacity-35 pointer-events-none"
-                          onError={(e) => {
-                            (e.target as HTMLImageElement).style.display = 'none';
-                          }}
-                        />
-                      )}
-                      <div className="relative z-10 flex items-center justify-between gap-2.5 px-3 py-2.5 bg-gradient-to-r from-black/75 via-black/45 to-black/55">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <div
-                            className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                <div key={msg.id} className="flex flex-col items-start max-w-[88%] sm:max-w-[84%]">
+                  <div
+                    className={`w-full bg-[#182533] border text-slate-100 rounded-2xl rounded-bl-sm overflow-hidden shadow-md ${
+                      isCurrentActive
+                        ? 'border-emerald-500/60 ring-1 ring-emerald-500/25'
+                        : 'border-slate-700/60'
+                    }`}
+                  >
+                    {playable ? (
+                      <div className="relative bg-gradient-to-r from-[#101a28] to-[#172436] border-b border-slate-800/80 overflow-hidden">
+                        {coverThumb && (
+                          <img
+                            src={coverThumb}
+                            alt=""
+                            className="absolute inset-0 w-full h-full object-cover opacity-35 pointer-events-none"
+                            onError={(e) => {
+                              (e.target as HTMLImageElement).style.display = 'none';
+                            }}
+                          />
+                        )}
+                        <div className="relative z-10 flex items-center justify-between gap-2.5 px-3 py-2.5 bg-gradient-to-r from-black/75 via-black/45 to-black/55">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <div
+                              className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                                isCurrentActive && isPlaying
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'bg-red-600/90 text-white'
+                              }`}
+                            >
+                              {isCurrentActive && isPlaying ? (
+                                <Pause className="w-4 h-4 fill-current" />
+                              ) : (
+                                <Play className="w-4 h-4 fill-current ml-0.5" />
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-[11.5px] font-semibold text-white truncate">
+                                {msg.fileName || extractMediaTitle(msg)}
+                              </div>
+                              <div className="text-[10px] text-slate-300/80 font-mono truncate">
+                                {isCurrentActive && isPlaying
+                                  ? 'Läuft direkt im Player'
+                                  : `${msg.method}${msg.startTimestamp ? ` · ab ${formatPlaybackTime(msg.startTimestamp)}` : ''}`}
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            onClick={() => {
+                              if (isCurrentActive) {
+                                setIsPlayerMinimized(false);
+                                handleTogglePlayPause();
+                              } else {
+                                startMediaPlayback(msg, { fromUserGesture: true });
+                              }
+                            }}
+                            className={`shrink-0 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
                               isCurrentActive && isPlaying
-                                ? 'bg-emerald-600 text-white'
-                                : 'bg-red-600/90 text-white'
+                                ? 'bg-emerald-600/90 hover:bg-emerald-500 text-white'
+                                : 'bg-red-600 hover:bg-red-500 text-white'
                             }`}
                           >
-                            {isCurrentActive && isPlaying ? (
-                              <Pause className="w-4 h-4 fill-current" />
-                            ) : (
-                              <Play className="w-4 h-4 fill-current ml-0.5" />
-                            )}
-                          </div>
-                          <div className="min-w-0">
-                            <div className="text-[11px] font-semibold text-white truncate">
-                              {msg.fileName || extractMediaTitle(msg)}
-                            </div>
-                            <div className="text-[10px] text-slate-300/80 font-mono truncate">
-                              {isCurrentActive && isPlaying
-                                ? 'Läuft direkt im Player'
-                                : `${msg.method}${msg.startTimestamp ? ` · ab ${formatPlaybackTime(msg.startTimestamp)}` : ''}`}
-                            </div>
-                          </div>
+                            {isCurrentActive && isPlaying ? 'Pause' : isCurrentActive ? 'Fortsetzen' : 'Abspielen'}
+                          </button>
                         </div>
-                        <button
-                          onClick={() => {
-                            if (isCurrentActive) {
-                              setIsPlayerMinimized(false);
-                              handleTogglePlayPause();
-                            } else {
-                              startMediaPlayback(msg, { fromUserGesture: true });
-                            }
-                          }}
-                          className={`shrink-0 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
-                            isCurrentActive && isPlaying
-                              ? 'bg-emerald-600/90 hover:bg-emerald-500 text-white'
-                              : 'bg-red-600 hover:bg-red-500 text-white'
-                          }`}
-                        >
-                          {isCurrentActive && isPlaying ? 'Pause' : isCurrentActive ? 'Fortsetzen' : 'Abspielen'}
-                        </button>
                       </div>
-                    </div>
-                  ) : (
-                    msg.photoUrl && (
-                      <div className="relative bg-black/40 max-h-56 overflow-hidden flex justify-center">
-                        <img
-                          src={msg.photoUrl}
-                          alt="Poster"
-                          className="object-contain max-h-56 w-auto"
-                          onError={(e) => {
-                            (e.target as HTMLImageElement).style.display = 'none';
-                          }}
-                        />
+                    ) : (
+                      msg.photoUrl && (
+                        <div className="relative bg-black/40 max-h-56 overflow-hidden flex justify-center">
+                          <img
+                            src={msg.photoUrl}
+                            alt="Poster"
+                            className="object-contain max-h-56 w-auto"
+                            onError={(e) => {
+                              (e.target as HTMLImageElement).style.display = 'none';
+                            }}
+                          />
+                        </div>
+                      )
+                    )}
+                    <div className="px-3.5 py-2.5 text-[13px] leading-[1.5] break-words">
+                      <div>
+                        <TelegramFormattedMessage text={msg.text} parseMode={msg.parseMode} />
                       </div>
-                    )
-                  )}
-                  <div className="p-3 text-xs leading-relaxed whitespace-pre-wrap break-words">
-                    <div>{renderSafeTelegramText(msg.text)}</div>
-                    <div className="mt-1.5 flex items-center justify-end gap-2 text-[10px] text-slate-400">
-                      <span>{msg.method}</span>
-                      <span>·</span>
-                      <span>{msg.timestamp}</span>
+                      <div className="mt-2 flex items-center justify-end gap-1.5 text-[10px] text-slate-400">
+                        <span className="px-1.5 py-0.25 rounded bg-white/[0.05] text-sky-300/90 font-mono text-[9.5px]">
+                          {modeBadge}
+                        </span>
+                        <span>·</span>
+                        <span>{msg.method}</span>
+                        <span>·</span>
+                        <span>{msg.timestamp}</span>
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                {/* Inline Keyboard Grid */}
-                {msg.replyMarkup?.inline_keyboard && (
-                  <div className="w-full mt-1.5 flex flex-col gap-1">
-                    {msg.replyMarkup.inline_keyboard.map((row, rIdx) => (
-                      <div key={rIdx} className="grid grid-flow-col auto-cols-fr gap-1">
-                        {row.map((btn, bIdx) =>
-                          btn.url && isSafeExternalUrl(btn.url) ? (
-                            <a
-                              key={bIdx}
-                              href={btn.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#202b36]/95 hover:bg-[#2b3947] active:scale-[0.99] border border-slate-700/60 text-slate-100 text-[11px] font-medium transition-all truncate shadow-xs no-underline"
-                              title={btn.url}
-                            >
-                              <span className="truncate">{btn.text}</span>
-                              <ExternalLink className="w-3 h-3 shrink-0 opacity-70" />
-                            </a>
-                          ) : (
-                            <button
-                              key={bIdx}
-                              onClick={() => handleInlineButtonClick(btn, msg.id)}
-                              disabled={isSending}
-                              className="flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#202b36]/95 hover:bg-[#2b3947] active:scale-[0.99] border border-slate-700/60 text-slate-100 text-[11px] font-medium transition-all truncate shadow-xs"
-                              title={btn.callback_data || btn.url || btn.web_app?.url}
-                            >
-                              <span className="truncate">{btn.text}</span>
-                              {(btn.url || btn.web_app) && (
+                  {/* Inline Keyboard Grid */}
+                  {msg.replyMarkup?.inline_keyboard && (
+                    <div className="w-full mt-1.5 flex flex-col gap-1">
+                      {msg.replyMarkup.inline_keyboard.map((row, rIdx) => (
+                        <div key={rIdx} className="grid grid-flow-col auto-cols-fr gap-1">
+                          {row.map((btn, bIdx) =>
+                            btn.url && isSafeExternalUrl(btn.url) ? (
+                              <a
+                                key={bIdx}
+                                href={btn.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#202b36]/95 hover:bg-[#2b3947] active:scale-[0.99] border border-slate-700/60 text-slate-100 text-[11.5px] font-medium transition-all truncate shadow-xs no-underline"
+                                title={btn.url}
+                              >
+                                <span className="truncate">{btn.text}</span>
                                 <ExternalLink className="w-3 h-3 shrink-0 opacity-70" />
-                              )}
-                            </button>
-                          )
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+                              </a>
+                            ) : (
+                              <button
+                                key={bIdx}
+                                onClick={() => handleInlineButtonClick(btn, msg.id)}
+                                disabled={isSending}
+                                className="flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#202b36]/95 hover:bg-[#2b3947] active:scale-[0.99] border border-slate-700/60 text-slate-100 text-[11.5px] font-medium transition-all truncate shadow-xs cursor-pointer"
+                                title={btn.callback_data || btn.url || btn.web_app?.url}
+                              >
+                                <span className="truncate">{btn.text}</span>
+                                {(btn.url || btn.web_app) && (
+                                  <ExternalLink className="w-3 h-3 shrink-0 opacity-70" />
+                                )}
+                              </button>
+                            )
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               );
             })
           )}
@@ -1844,14 +2080,14 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
             e.preventDefault();
             handleSendText();
           }}
-          className="flex items-center gap-2 p-2.5 bg-[#17212b] border-t border-slate-800"
+          className="relative z-10 flex items-center gap-2 px-3 py-2 bg-[#17212b] border-t border-slate-800 shrink-0"
         >
           <input
             type="text"
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
             placeholder="Film/Serie suchen oder Befehl senden (z.B. Interstellar, /start, /stats xyz)…"
-            className="flex-1 bg-[#0e1621] border border-slate-800 focus:border-sky-500 rounded-lg px-3 py-2 text-xs text-slate-100 placeholder-slate-500 outline-none"
+            className="flex-1 bg-[#0e1621] border border-slate-700/80 focus:border-sky-500 rounded-lg px-3 py-2 text-xs text-slate-100 placeholder-slate-500 outline-none"
           />
           <button
             type="submit"
@@ -1864,8 +2100,16 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
         </form>
       </div>
 
-      {/* Right 6 cols: Request Workbench & Response Inspector (inkl. JSON Splitter & Telegram Rate HUD) */}
-      <div className="lg:col-span-6 h-full flex flex-col gap-3.5 overflow-hidden">
+      {/* Right: Request Workbench & Response Inspector (full height on compact tab, 5 cols on xl+) */}
+      <div
+        className={`${
+          compactPane === 'inspector'
+            ? 'flex'
+            : showDesktopInspector
+              ? 'hidden xl:flex'
+              : 'hidden'
+        } xl:col-span-5 h-full min-h-0 flex-col gap-2.5 overflow-hidden`}
+      >
         <div className="shrink-0">
           <RequestWorkbench
             requestData={requestData}
@@ -1886,6 +2130,7 @@ export const TelegramBotSimulator: React.FC<TelegramBotSimulatorProps> = ({
             kvTick={kvTick}
           />
         </div>
+      </div>
       </div>
     </div>
   );

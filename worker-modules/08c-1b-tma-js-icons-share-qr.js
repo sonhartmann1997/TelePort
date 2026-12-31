@@ -400,6 +400,64 @@
       }
       window.openExternalUrlSafe = openExternalUrlSafe;
 
+      function buildBestTelegramDeepLinkClient(openUrl, opts) {
+        const o = opts && typeof opts === "object" ? opts : {};
+        const targetMode = String(o.targetMode || "dm").trim().toLowerCase();
+        const rawOpen = String(openUrl || "").trim();
+        const botUser = String(o.botUsername || (state && state.botUsername) || "").replace(/^@/, "").trim();
+        const rawGroupId = String(o.targetGroupChatId || "").trim();
+        const rawTopicId = String(o.targetTopicId || "").trim();
+
+        let webUrl = "";
+        if (/^https?:\\/\\/t\\.me\\//i.test(rawOpen)) {
+          webUrl = rawOpen;
+        } else if (targetMode === "group" && /^-100\\d+$/.test(rawGroupId)) {
+          const internalCh = rawGroupId.slice(4);
+          webUrl = "https://t.me/c/" + internalCh + (/^\\d+$/.test(rawTopicId) ? ("/" + rawTopicId) : "");
+        } else if (botUser && /^[A-Za-z0-9_]{3,64}$/.test(botUser)) {
+          webUrl = "https://t.me/" + botUser;
+        }
+
+        let nativeTgUrl = "";
+        if (webUrl) {
+          const privMatch = webUrl.match(/^https?:\\/\\/t\\.me\\/c\\/(\\d+)(?:\\/(\\d+))?(?:\\/(\\d+))?/i);
+          if (privMatch) {
+            const chId = privMatch[1];
+            const second = privMatch[2] || "";
+            const third = privMatch[3] || "";
+            if (second && third) {
+              nativeTgUrl = "tg://privatepost?channel=" + chId + "&post=" + third + "&thread=" + second;
+            } else if (second) {
+              nativeTgUrl = "tg://privatepost?channel=" + chId + "&post=" + second;
+            } else {
+              nativeTgUrl = "tg://privatepost?channel=" + chId;
+            }
+          } else {
+            const userMatch = webUrl.match(/^https?:\\/\\/t\\.me\\/([A-Za-z0-9_]{3,64})(?:\\/(\\d+))?(?:\\?start=([^&#]+))?/i);
+            if (userMatch) {
+              const domain = userMatch[1];
+              const post = userMatch[2] || "";
+              const startParam = userMatch[3] || "";
+              nativeTgUrl = "tg://resolve?domain=" + encodeURIComponent(domain)
+                + (post ? ("&post=" + encodeURIComponent(post)) : "")
+                + (startParam ? ("&start=" + startParam) : "");
+            }
+          }
+        }
+        return { webUrl, nativeTgUrl, botUsername: botUser };
+      }
+      window.buildBestTelegramDeepLinkClient = buildBestTelegramDeepLinkClient;
+
+      function openStreamingProviderUrlClient(rawUrl, providerName, isPaidOnly) {
+        const cleanUrl = String(rawUrl || "").trim();
+        if (!cleanUrl) return false;
+        if (isPaidOnly && typeof showHudToast === "function") {
+          showHudToast("💰 Hinweis: Bei " + String(providerName || "diesem Anbieter") + " aktuell nur zum Leihen/Kaufen (nicht im Flatrate-Abo).", { durationMs: 4200 });
+        }
+        return openExternalUrlSafe(cleanUrl);
+      }
+      window.openStreamingProviderUrlClient = openStreamingProviderUrlClient;
+
       function openInBot(startPayload) {
         const botName = (state && state.botUsername) ? state.botUsername : "";
         const cleanPayload = String(startPayload || "").trim();

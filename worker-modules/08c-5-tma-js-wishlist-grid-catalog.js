@@ -2458,13 +2458,25 @@
         if (state.sidebarOpen) return true;
         if (document.getElementById("filterSidebarDrawer")?.classList.contains("open")) return true;
         const elev = document.getElementById("tvQuickJumpElevator");
-        if (elev && (
-          elev.classList.contains("has-subpanel") ||
-          elev.classList.contains("is-visible") ||
-          elev.classList.contains("is-hover-expanded") ||
-          (typeof elev.matches === "function" && elev.matches(":hover"))
-        )) {
-          return true;
+        const inHeroFront = Boolean(document.body && document.body.classList.contains("in-hero-slider"));
+        if (
+          elev &&
+          !elev.classList.contains("is-dismissed") &&
+          (!inHeroFront || elev.classList.contains("is-forced-overlay"))
+        ) {
+          const hasHoverCapablePointer = Boolean(
+            typeof window !== "undefined" &&
+            typeof window.matchMedia === "function" &&
+            window.matchMedia("(hover: hover) and (pointer: fine)").matches
+          );
+          if (
+            elev.classList.contains("has-subpanel") ||
+            elev.classList.contains("is-visible") ||
+            elev.classList.contains("is-hover-expanded") ||
+            (hasHoverCapablePointer && typeof elev.matches === "function" && elev.matches(":hover"))
+          ) {
+            return true;
+          }
         }
         return false;
       }
@@ -2504,6 +2516,21 @@
       function handleSideMenuTouchMoveLockClient(ev) {
         if (isOverlayAboveSideMenuOpenClient(ev)) return false;
         if (!isAnySideMenuOpenClient()) return false;
+        const sb = document.getElementById("filterSidebarDrawer");
+        const elev = document.getElementById("tvQuickJumpElevator");
+        const sbVis = Boolean(sb && sb.classList.contains("open") && sb.offsetParent !== null);
+        const elevVis = Boolean(
+          elev &&
+          !elev.classList.contains("is-dismissed") &&
+          (elev.classList.contains("has-subpanel") || elev.classList.contains("is-visible") || elev.classList.contains("is-hover-expanded")) &&
+          elev.offsetParent !== null
+        );
+        if (!sbVis && !elevVis) {
+          if (typeof syncTelePortBodyUiStateClassesClient === "function") {
+            syncTelePortBodyUiStateClassesClient();
+          }
+          return false;
+        }
         const scrollHost = ev.target && typeof ev.target.closest === "function"
           ? ev.target.closest(".sidebar-body, .sidebar-right-subpanel, .rm-entries-scroll")
           : null;
@@ -2946,7 +2973,7 @@
             heroCatalogDraggingDown = false;
             return;
           }
-          if (window.__tpRandomPullActive || (ev.target && typeof ev.target.closest === "function" && ev.target.closest("#topUnifiedBar"))) {
+          if (window.__tpRandomPullActive || (ev.target && typeof ev.target.closest === "function" && ev.target.closest("#topUnifiedBar, .floating-filter-bar, .ff-controls-grid"))) {
             heroPageTouchActive = false;
             heroCatalogDraggingDown = false;
             return;
@@ -3063,6 +3090,24 @@
           setCatalogRubberBandOffsetClient(0, false);
         }, { passive: true });
       }
+
+      window.__tpResetAllTouchScrollLocksClient = function() {
+        heroPageTouchActive = false;
+        heroCatalogDraggingDown = false;
+        heroBounceLockUntil = 0;
+        heroSnapAnimatingUntil = 0;
+        heroMomentumDrainActive = false;
+        heroMomentumDrainDir = 0;
+        window.__tpRandomPullActive = false;
+        try { setCatalogRubberBandOffsetClient(0, false); } catch (_e) {}
+        try { setHeroRubberBandOffsetClient(0); } catch (_e2) {}
+        if (document.body) {
+          document.body.classList.remove("is-gesture-dragging");
+        }
+        if (typeof syncTelePortBodyUiStateClassesClient === "function") {
+          try { syncTelePortBodyUiStateClassesClient(); } catch (_se) {}
+        }
+      };
 
       function syncHeroScrollFadeAndTopBarStateClient() {
         if (!document.body) return;

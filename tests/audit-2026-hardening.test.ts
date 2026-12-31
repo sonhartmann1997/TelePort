@@ -4583,7 +4583,104 @@ print("COCKPIT_PY_OK")
   }
   console.log('[PASS] 40. Upgraded Typo Engine, Unified Bleed-Free Dropdowns, Focus-Rail Sidebars & Decluttered Merkliste verified');
 
-  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (40/40)');
+  // 41. Android Scroll-Freeze Hardening, Mobile Filter-Bar Scroll Cues, Cross-Platform Low-Power Background Sleep & Non-Tiling Select Chevron
+  {
+    const shell08a1 = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08a-1-tma-auth-shell-base.js'), 'utf8');
+    const cssHero = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08b-1-tma-css-hero-player.js'), 'utf8');
+    const cssPolish = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08b-3-tma-css-polish-body-shell.js'), 'utf8');
+    const jsBootstrap = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08c-1a-tma-js-bootstrap-dom-lifecycle.js'), 'utf8');
+    const jsSidebar = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08c-2-tma-js-sidebar-filters-media.js'), 'utf8');
+    const jsAccount = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08c-4-tma-js-account-2fa-pairing.js'), 'utf8');
+    const jsGrid = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08c-5-tma-js-wishlist-grid-catalog.js'), 'utf8');
+    const jsHeroCtrl = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08d-2-tma-js-hero-slider-controls.js'), 'utf8');
+    const jsSearchCache = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08d-3-tma-js-search-dropdown-cache.js'), 'utf8');
+    const jsDiscover = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08e-2-tma-js-search-collections-grid.js'), 'utf8');
+    const jsGamepad = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08k-4-tma-js-spatial-gamepad-init.js'), 'utf8');
+    const mainActivityKt = fs.readFileSync(
+      path.join(REPO_ROOT, 'android-app', 'app', 'src', 'main', 'java', 'com', 'teleport', 'app', 'MainActivity.kt'),
+      'utf8'
+    );
+
+    // 41a. Android Touch-Scroll Freeze Fixes: passive touchstart on managed selects, no sticky Android :hover lock, safe cover-swipe & pull cleanup
+    const popoverCode = jsBootstrap.slice(jsBootstrap.indexOf('function initTpUnifiedSelectPopoversClient'));
+    assert.ok(
+      popoverCode.includes('touchstart') &&
+        popoverCode.includes('touchend') &&
+        popoverCode.includes('{ capture: true, passive: true }') &&
+        !popoverCode.includes('addEventListener("touchstart", function(ev) {\n          const sel = getManagedSelect(ev.target);\n          if (!sel) return;\n          ev.preventDefault()'),
+      '08c-1a unified select popover must use passive touchstart + tap-vs-scroll on touchend so Android vertical/horizontal scrolling never freezes'
+    );
+    const sideMenuOpenIdx = jsGrid.indexOf('function isAnySideMenuOpenClient()');
+    const sideMenuOpenSlice = jsGrid.slice(sideMenuOpenIdx, sideMenuOpenIdx + 1800);
+    assert.ok(
+      sideMenuOpenSlice.includes('!elev.classList.contains("is-dismissed")') &&
+        sideMenuOpenSlice.includes('(hover: hover) and (pointer: fine)') &&
+        jsGrid.includes('window.__tpResetAllTouchScrollLocksClient'),
+      '08c-5 isAnySideMenuOpenClient must ignore dismissed drawer & Android sticky :hover and expose __tpResetAllTouchScrollLocksClient'
+    );
+    assert.ok(
+      jsAccount.includes('swipe.mode === "cover-swipe" ? 22') && jsAccount.includes('swipe.mode === "cover-swipe" ? 2.25'),
+      '08c-4 cover-swipe must use strict horizontal thresholds so vertical Android scrolling over covers is never hijacked'
+    );
+    assert.ok(
+      jsSearchCache.includes('resetStaleRandomPullStateClient') && jsSearchCache.includes('tp:app-sleep-change'),
+      '08d-3 random pull gesture must clean up stale pull states on sleep/visibilitychange/pagehide/blur'
+    );
+
+    // 41b. Mobile Filter-Bar Scroll & Visual Fade Cues
+    assert.ok(
+      cssHero.includes('.ff-controls-scroll-wrap') &&
+        cssHero.includes('.ff-can-scroll-right') &&
+        cssHero.includes('touch-action: pan-x pan-y'),
+      '08b-1 must style .ff-controls-scroll-wrap with theme-aware scroll fade cues and pan-x pan-y touch-action'
+    );
+    assert.ok(
+      jsDiscover.includes('class="ff-controls-scroll-wrap"') &&
+        jsDiscover.includes('function syncFloatingFilterBarScrollCueClient'),
+      '08e-2 must wrap .ff-controls-grid in .ff-controls-scroll-wrap and update scroll fade cues passively'
+    );
+
+    // 41c. Cross-Platform Low-Power Background Sleep (Telegram Mini-App, Android/Android TV, Apple WebApp/PWA)
+    assert.ok(
+      jsBootstrap.includes('function isTelePortBackgroundSleepEnabledClient()') &&
+        jsBootstrap.includes('function setTelePortBackgroundSleepStateClient(') &&
+        jsBootstrap.includes('function toggleTelePortBackgroundSleepEnabledClient(') &&
+        jsBootstrap.includes('window.__tpOnNativeBackgroundSleep') &&
+        jsBootstrap.includes('onEvent("deactivated"') &&
+        jsBootstrap.includes('addEventListener("pagehide"') &&
+        jsBootstrap.includes('addEventListener("freeze"'),
+      '08c-1a must implement configurable Low-Power Background Sleep across Telegram, WebApp/iOS PWA, and Native Android bridges'
+    );
+    assert.ok(
+      cssPolish.includes('body.tp-app-sleeping *') && cssPolish.includes('animation-play-state: paused !important'),
+      '08b-3 must freeze CSS animations when body.tp-app-sleeping is active'
+    );
+    assert.ok(
+      jsSidebar.includes('id="sidebarBgSleepToggleBtn"') && jsSidebar.includes('Ruhemodus im Hintergrund'),
+      '08c-2 sidebar must expose the user-configurable Background Sleep toggle'
+    );
+    assert.ok(
+      jsHeroCtrl.includes('window._tpAppSleeping') && jsGamepad.includes('tp:app-sleep-change'),
+      'Hero rotation and Gamepad/TV polling loops must suspend during tp:app-sleep-change'
+    );
+    assert.ok(
+      mainActivityKt.includes('fun isBackgroundSleepEnabled(): Boolean') &&
+        mainActivityKt.includes('fun setBackgroundSleepEnabled(enabled: Boolean)') &&
+        mainActivityKt.includes('window.__tpOnNativeBackgroundSleep('),
+      'MainActivity.kt must expose background sleep JS bridge methods and dispatch __tpOnNativeBackgroundSleep onPause/onResume'
+    );
+
+    // 41d. Non-Tiling Chevron SVG on .rm-ctrl-select across themes
+    assert.ok(
+      cssHero.includes('background-repeat: no-repeat !important;') &&
+        cssHero.includes('background-size: 12px 12px !important;') &&
+        !shell08a1.includes('body[data-theme="light"] :is(.rm-ctrl-select, .rm-ctrl-input) {\n        background:'),
+      'Select trigger rules must preserve background-repeat: no-repeat without background shorthand resets'
+    );
+  }
+  console.log('[PASS] 41. Android Scroll-Freeze Hardening, Mobile Filter-Bar Scroll Cues, Low-Power Background Sleep & Non-Tiling Select Chevron verified');
+
+  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (41/41)');
 }
 
 runTests().catch((err) => {
