@@ -122,11 +122,18 @@ test('Unified per-theme hover borders, status trigger border, theme-aware skelet
   // Light mode genre trigger hover must NOT flip to harsh solid #0369a1 block
   assert.ok(!m8b3.includes('.search-genre-trigger-btn:hover {\n          background: #0369a1'), 'light genre hover must stay calm');
 
-  // Theme-aware skeletons + top progress bar + container height lock during fetches
-  assert.ok(m8b1.includes('var(--tp-skeleton-base'), 'skeletons must use theme-aware --tp-skeleton-base');
-  assert.ok(m8a2.includes('.tp-top-load-progress'), 'missing top non-shifting loading progress bar styles');
+  // Theme-aware skeletons + poster loading background + reduced-motion + top progress bar + container height lock
+  assert.ok(m8b1.includes('var(--tp-skeleton-base'), 'skeletons & poster images must use theme-aware --tp-skeleton-base');
+  assert.ok(!m8b1.includes('object-fit: cover;\n        background: #0f172a;'), 'poster img must not flash dark #0f172a in Light theme');
+  assert.ok(m8a2.includes('.tp-top-load-progress') && m8a2.includes('prefers-reduced-motion: reduce'), 'missing top progress bar or reduced-motion guard');
+  assert.ok(m8b1.includes('.skeleton-poster::after,') && m8b1.includes('prefers-reduced-motion: reduce'), 'skeleton shimmer must respect prefers-reduced-motion');
   assert.ok(m8b3.includes('id="tpTopLoadProgressBar"'), 'missing #tpTopLoadProgressBar element in header');
   assert.ok(m8b3.includes('tp-skeleton-status-row'), 'initial skeleton must display clear loading status indicator');
   assert.ok(m8c2.includes('tp-is-loading'), 'setBusyState must toggle body.tp-is-loading');
+
+  // Detail/Stream/Genre overlays unified onto --tp-hover-border
+  const m8b2 = readMod('worker-modules/08b-2-tma-css-detail-modals-tv.js');
+  assert.ok(m8a2.includes('.genre-overlay-chip:hover {') && m8a2.includes('border-color: var(--tp-hover-border'), 'genre chip hover must use unified token');
+  assert.ok(m8b2.includes('.btn-stream-clean:hover {') && m8b2.includes('border-color: var(--tp-hover-border'), 'stream button hover must use unified token');
 });
 

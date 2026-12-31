@@ -1609,9 +1609,9 @@
       }
       @media (hover: hover) {
         body[data-theme="light"] .genre-overlay-close-btn:hover {
-          background: rgba(15, 23, 42, 0.11);
-          border-color: rgba(15, 23, 42, 0.26);
-          color: #0f172a;
+          background: var(--tp-hover-bg, #e0f2fe);
+          border-color: var(--tp-hover-border, #0284c7);
+          color: var(--tp-hover-text, #0c4a6e);
         }
         body[data-theme="light"] .genre-overlay-reset-btn:hover {
           background: #e0f2fe;
@@ -2892,8 +2892,8 @@
           border-color: #0284c7;
         }
         body[data-theme="cyberpunk"]:not(.kb-nav-active):not(.touch-nav-active) .card:hover .card-poster-wrap {
-          border-color: rgba(0, 229, 255, 0.92);
-          box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22), 0 0 0 1.5px #05030b, 0 0 0 3px rgba(0, 229, 255, 0.85), 0 12px 24px rgba(0, 0, 0, 0.58);
+          border-color: var(--tp-focus-ring, #00e5ff);
+          box-shadow: 0 0 0 1px var(--tp-ring-soft, rgba(0, 216, 240, 0.26)), 0 12px 24px rgba(0, 0, 0, 0.56);
         }
       }
       /* Barrierefreier Farbenblind-Modus (Okabe-Ito Blau vs. Orange statt Grün vs. Rot) */

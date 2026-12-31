@@ -1024,6 +1024,14 @@
       body.tp-is-loading .tp-top-load-progress::after {
         animation: tpTopLoadSweep 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
       }
+      @media (prefers-reduced-motion: reduce) {
+        body.tp-is-loading .tp-top-load-progress::after {
+          animation: none;
+          width: 100%;
+          transform: none;
+          opacity: 0.75;
+        }
+      }
       #appRoot {
         min-height: calc(100vh - var(--sticky-header-height, 54px));
         min-height: calc(100svh - var(--sticky-header-height, 54px));
@@ -2553,13 +2561,13 @@
           color: #e0f2fe;
         }
         .recent-strip-scroll-btn:hover {
-          background: #0284c7;
-          border-color: #38bdf8;
-          color: #ffffff;
+          background: var(--tp-hover-bg, rgba(56, 189, 248, 0.16));
+          border-color: var(--tp-hover-border, rgba(56, 189, 248, 0.62));
+          color: var(--tp-hover-text, #ffffff);
         }
         .genre-overlay-type-btn:hover {
-          color: #ffffff;
-          background: rgba(255, 255, 255, 0.08);
+          color: var(--tp-hover-text, #ffffff);
+          background: var(--tp-hover-bg, rgba(56, 189, 248, 0.14));
         }
       }
       .genre-overlay-type-btn.active {
@@ -2570,7 +2578,7 @@
       .genre-overlay-type-btn.active.spatial-focus {
         background: #ffffff;
         color: #0b0c0f;
-        box-shadow: 0 0 0 2px #38bdf8;
+        box-shadow: 0 0 0 2px var(--tp-focus-ring, #38bdf8);
       }
       .genre-overlay-close-btn {
         background: rgba(255, 255, 255, 0.07);
@@ -2584,21 +2592,21 @@
         transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
       }
       .genre-overlay-close-btn.spatial-focus {
-        background: rgba(255, 255, 255, 0.15);
-        color: #ffffff;
-        border-color: rgba(255, 255, 255, 0.28);
+        background: var(--tp-hover-bg, rgba(56, 189, 248, 0.14));
+        color: var(--tp-hover-text, #ffffff);
+        border-color: var(--tp-hover-border, rgba(56, 189, 248, 0.62));
       }
       .genre-overlay-reset-btn {
         display: inline-flex;
         align-items: center;
         gap: 4px;
-        border-color: rgba(56, 189, 248, 0.45);
-        color: #7dd3fc;
+        border-color: var(--tp-hover-border, rgba(56, 189, 248, 0.45));
+        color: var(--tp-hover-accent, #7dd3fc);
       }
       .genre-overlay-reset-btn.spatial-focus {
-        background: rgba(14, 165, 233, 0.2);
-        border-color: #38bdf8;
-        color: #e0f2fe;
+        background: var(--tp-hover-bg, rgba(14, 165, 233, 0.2));
+        border-color: var(--tp-hover-border, #38bdf8);
+        color: var(--tp-hover-text, #e0f2fe);
       }
       .genre-overlay-grid {
         display: grid;
@@ -2645,26 +2653,26 @@
         white-space: nowrap;
       }
       .genre-overlay-chip.spatial-focus {
-        background: rgba(255, 255, 255, 0.12);
-        border-color: #38bdf8;
-        color: #ffffff;
+        background: var(--tp-hover-bg, rgba(56, 189, 248, 0.14));
+        border-color: var(--tp-focus-ring, #38bdf8);
+        color: var(--tp-hover-text, #ffffff);
         transform: none;
       }
       @media (hover: hover) {
         .genre-overlay-close-btn:hover {
-          background: rgba(255, 255, 255, 0.15);
-          color: #ffffff;
-          border-color: rgba(255, 255, 255, 0.28);
+          background: var(--tp-hover-bg, rgba(56, 189, 248, 0.14));
+          color: var(--tp-hover-text, #ffffff);
+          border-color: var(--tp-hover-border, rgba(56, 189, 248, 0.62));
         }
         .genre-overlay-reset-btn:hover {
-          background: rgba(14, 165, 233, 0.2);
-          border-color: #38bdf8;
-          color: #e0f2fe;
+          background: var(--tp-hover-bg, rgba(56, 189, 248, 0.16));
+          border-color: var(--tp-hover-border, #38bdf8);
+          color: var(--tp-hover-text, #ffffff);
         }
         .genre-overlay-chip:hover {
-          background: rgba(255, 255, 255, 0.12);
-          border-color: #38bdf8;
-          color: #ffffff;
+          background: var(--tp-hover-bg, rgba(56, 189, 248, 0.14));
+          border-color: var(--tp-hover-border, rgba(56, 189, 248, 0.62));
+          color: var(--tp-hover-text, #ffffff);
           transform: none;
         }
       }
@@ -2676,9 +2684,9 @@
       }
       .genre-overlay-chip.active.spatial-focus {
         background: #ffffff;
-        border-color: #38bdf8;
+        border-color: var(--tp-focus-ring, #38bdf8);
         color: #0b0c0f;
-        box-shadow: 0 0 0 2px #38bdf8;
+        box-shadow: 0 0 0 2px var(--tp-focus-ring, #38bdf8);
       }
       .search-input-wrap {
         flex: 1 1 0%;

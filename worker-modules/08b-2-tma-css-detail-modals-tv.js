@@ -1724,15 +1724,15 @@
           box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.42), 0 8px 22px rgba(0, 0, 0, 0.72);
         }
         .detail-version-select:hover {
-          border-color: #38bdf8;
-          background: rgba(34, 38, 47, 0.95);
+          border-color: var(--tp-hover-border, #38bdf8);
+          background: rgba(24, 30, 42, 0.94);
           outline: none;
         }
         .detail-btn-glass:hover {
-          background: rgba(34, 38, 47, 0.92);
-          border-color: rgba(255, 255, 255, 0.52);
+          background: rgba(24, 30, 42, 0.90);
+          border-color: var(--tp-hover-border, rgba(56, 189, 248, 0.65));
           color: #ffffff;
-          transform: translateY(-1px) scale(1.03);
+          transform: translateY(-1px);
         }
       }
       .detail-btn-glass.saved {
@@ -2929,15 +2929,15 @@
         transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
       }
       .season-tab-btn.spatial-focus {
-        background: rgba(255, 255, 255, 0.12);
-        border-color: var(--accent-primary);
-        color: #ffffff;
+        background: var(--tp-hover-bg, rgba(56, 189, 248, 0.14));
+        border-color: var(--tp-focus-ring, #38bdf8);
+        color: var(--tp-hover-text, #ffffff);
       }
       @media (hover: hover) {
         .season-tab-btn:hover {
-          background: rgba(255, 255, 255, 0.12);
-          border-color: var(--accent-primary);
-          color: #ffffff;
+          background: var(--tp-hover-bg, rgba(56, 189, 248, 0.14));
+          border-color: var(--tp-hover-border, rgba(56, 189, 248, 0.62));
+          color: var(--tp-hover-text, #ffffff);
         }
       }
       .season-tab-btn.active {
@@ -2951,15 +2951,15 @@
         color: #343a46;
       }
       body[data-theme="light"] .season-tab-btn:not(.active).spatial-focus {
-        background: #e6e9ef;
-        border-color: #98a2b3;
-        color: #111418;
+        background: var(--tp-hover-bg, #e0f2fe);
+        border-color: var(--tp-hover-border, #0284c7);
+        color: var(--tp-hover-text, #0c4a6e);
       }
       @media (hover: hover) {
         body[data-theme="light"] .season-tab-btn:not(.active):hover {
-          background: #e6e9ef;
-          border-color: #98a2b3;
-          color: #111418;
+          background: var(--tp-hover-bg, #e0f2fe);
+          border-color: var(--tp-hover-border, #0284c7);
+          color: var(--tp-hover-text, #0c4a6e);
         }
       }
       body[data-theme="light"] .season-tab-btn.active,
@@ -3243,9 +3243,9 @@
       }
       @media (hover: hover) {
         .btn-stream-clean:hover {
-          background: #0284c7;
-          border-color: #38bdf8;
-          color: #ffffff;
+          background: var(--tp-hover-bg, rgba(56, 189, 248, 0.18));
+          border-color: var(--tp-hover-border, rgba(56, 189, 248, 0.68));
+          color: var(--tp-hover-text, #ffffff);
         }
       }
       body[data-theme="light"] .btn-stream-clean {
@@ -3260,9 +3260,9 @@
       }
       @media (hover: hover) {
         body[data-theme="light"] .btn-stream-clean:hover {
-          background: #0284c7;
-          border-color: #0284c7;
-          color: #ffffff;
+          background: var(--tp-hover-bg, #e0f2fe);
+          border-color: var(--tp-hover-border, #0284c7);
+          color: var(--tp-hover-text, #0c4a6e);
         }
       }
       .btn-stream-clean.prerelease {

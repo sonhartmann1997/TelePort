@@ -5527,6 +5527,13 @@
         border-color: rgba(148, 163, 255, 0.22);
         color: #eef6ff;
       }
+      @media (hover: hover) {
+        body[data-theme="cyberpunk"] :is(.detail-btn-glass, .detail-version-select, .btn-stream-clean):hover {
+          background-color: var(--tp-hover-bg, rgba(0, 216, 240, 0.15));
+          border-color: var(--tp-hover-border, rgba(0, 216, 240, 0.72));
+          color: var(--tp-hover-text, #ffffff);
+        }
+      }
       body[data-theme="cyberpunk"] .detail-btn-play-white {
         background: #00e5a0;
         border-color: #34f5b8;
