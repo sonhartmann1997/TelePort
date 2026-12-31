@@ -126,16 +126,23 @@
         };
 
         const renderSearchOutcomeClient = (res, v1SearchPage) => {
+          const isFromLocalTmdbSrch = Boolean(res && res._fromLocalTmdbFallback);
           const rawServerItemsAll = Array.isArray(res?.items) ? res.items : [];
           const rawServerItems = isOnlyVipSearch
             ? rawServerItemsAll.filter(it => Boolean(it && (it.vipQuality || it.hasVipStreams || it.isTelePortV1Catalog)))
             : rawServerItemsAll;
-          state._v1OnlySearchMode = Boolean(rawServerItems.length === 0 && (v1SearchPage.totalResults > 0 || isOnlyVipSearch) && !(Number(res?.filteredOutCount) > 0));
+          state._searchFallbackBannerText = (res && res._providerFallbackUsed)
+            ? ('0 Treffer bei ' + String(res._providerFallbackLabel || 'deinen Abos') + ' für „' + q + '“ – zeige passende Treffer aus allen Anbietern (Fallback).')
+            : '';
+          state._v1OnlySearchMode = Boolean(!isFromLocalTmdbSrch && rawServerItems.length === 0 && (v1SearchPage.totalResults > 0 || isOnlyVipSearch) && !(Number(res?.filteredOutCount) > 0));
           state.searchMatchedCollections = isOnlyVipSearch ? [] : (res?.collections || []);
           state.searchMatchedUniverses = isOnlyVipSearch ? [] : (res?.universes || []);
           state.searchMatchedPersons = isOnlyVipSearch ? [] : (res?.persons || []);
           state.searchMatchedStudios = isOnlyVipSearch ? [] : (res?.studios || []);
-          const mergedSearchRaw = mergeSearchItemsWithTelePortV1Client(rawServerItems, v1SearchPage);
+          const effectiveV1ForMerge = isFromLocalTmdbSrch
+            ? { items: [], totalResults: 0, totalPages: 1, hasMore: false }
+            : v1SearchPage;
+          const mergedSearchRaw = mergeSearchItemsWithTelePortV1Client(rawServerItems, effectiveV1ForMerge);
           const delSetSrch = window._tpDeletedMediaIdsSet instanceof Set ? window._tpDeletedMediaIdsSet : null;
           const mergedSearchAlive = delSetSrch && delSetSrch.size > 0
             ? mergedSearchRaw.filter((it) => {
@@ -257,26 +264,98 @@
         };
 
         let showedSearchBusy = false;
-        const hasLocalTmdbSearch = Boolean(!isOnlyVipSearch && typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
+        const activeQualitySearch = typeof getActiveQuickQualityClient === "function"
+          ? getActiveQuickQualityClient(state && state.settings)
+          : ((state && state.settings && state.settings.quickFilter4k) ? "4k" : "");
+        const sSrch = (!bypass && state && state.settings && state.settings.filtersActive !== false) ? state.settings : null;
+        const hasProviderOrStudioSearchFilter = Boolean(
+          sSrch && (
+            (Array.isArray(sSrch.includedPlatforms) && sSrch.includedPlatforms.length > 0) ||
+            (Array.isArray(sSrch.excludedPlatforms) && sSrch.excludedPlatforms.length > 0) ||
+            (Array.isArray(sSrch.includedStudios) && sSrch.includedStudios.length > 0) ||
+            (Array.isArray(sSrch.excludedStudios) && sSrch.excludedStudios.length > 0)
+          )
+        );
+        const hasLocalTmdbSearch = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
         try {
           const v1SearchPage = getV1SearchPageClient();
           const isOfflineZeroWorkerSearch = Boolean(
             (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
             (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
           );
-          // ZERO-LEAK-DATENSCHUTZ: Wenn der lokale E2E-Katalog entschlüsselt vorliegt, wird JEDE Suche zu 100 % lokal beantwortet (0 Worker- & 0 TMDB-Anfragen!)
+
+          // SIMULTAN-SUCHE MIT ANBIETER/STUDIO (z. B. Netflix + Suche, VIP + Disney+ + Suche) + Fallback:
+          if (hasProviderOrStudioSearchFilter && hasLocalTmdbSearch && typeof fetchLocalTmdbSearchFallbackClient === "function") {
+            setBusyState(true, '🔍 Suche "' + q + '" inkl. Streaming-Anbieter & Filter...');
+            showedSearchBusy = true;
+            try {
+              const localTmdbProvRes = await fetchLocalTmdbSearchFallbackClient(q, state.searchScope || "all", pageNum, {
+                applyUserFilters: true,
+                bypassFilters: Boolean(bypass),
+                sort: state.sort
+              });
+              if (myReqSeq !== catalogViewReqSeq) return;
+              if (localTmdbProvRes && localTmdbProvRes.ok !== false && (Array.isArray(localTmdbProvRes.items) && localTmdbProvRes.items.length > 0 || v1SearchPage.totalResults === 0)) {
+                renderSearchOutcomeClient(localTmdbProvRes, v1SearchPage);
+                return;
+              }
+            } catch (_provSearchErr) {}
+          }
+
+          // ZERO-LEAK-DATENSCHUTZ: Ohne Anbieter/Studio-Filter wird bei lokalem Katalog sofort lokal gesucht (mit TMDB-Fallback bei 0 lokalen Treffern, wenn nicht nur VIP/Qualität/DE)
           const hasStrictLocalCatalogSearch = Boolean(
-            typeof isStrictLocalCatalogSearchActiveClient === "function"
-              ? isStrictLocalCatalogSearchActiveClient()
-              : (localV1SearchCatalogCount > 0)
+            !hasProviderOrStudioSearchFilter && (
+              typeof isStrictLocalCatalogSearchActiveClient === "function"
+                ? isStrictLocalCatalogSearchActiveClient()
+                : (localV1SearchCatalogCount > 0)
+            )
           );
           if (hasStrictLocalCatalogSearch) {
+            const hasExplicitQualityOrDeSrch = Boolean(activeQualitySearch || (state && state.settings && state.settings.quickFilterDe));
+            if (v1SearchPage.totalResults === 0 && !hasExplicitQualityOrDeSrch && hasLocalTmdbSearch && typeof fetchLocalTmdbSearchFallbackClient === "function") {
+              try {
+                const tmdbFallbackRes = await fetchLocalTmdbSearchFallbackClient(q, state.searchScope || "all", pageNum, {
+                  applyUserFilters: true,
+                  bypassFilters: Boolean(bypass),
+                  ignoreOnlyVip: Boolean(isOnlyVipSearch),
+                  sort: state.sort
+                });
+                if (myReqSeq !== catalogViewReqSeq) return;
+                if (tmdbFallbackRes && tmdbFallbackRes.ok !== false && Array.isArray(tmdbFallbackRes.items) && tmdbFallbackRes.items.length > 0) {
+                  const enrichedFallbackRes = isOnlyVipSearch
+                    ? { ...tmdbFallbackRes, _providerFallbackUsed: true, _providerFallbackLabel: "deinem VIP-Katalog" }
+                    : tmdbFallbackRes;
+                  renderSearchOutcomeClient(enrichedFallbackRes, v1SearchPage);
+                  return;
+                }
+              } catch (_fbZeroErr) {}
+            }
             state._v1OnlySearchMode = true;
             renderSearchOutcomeClient({ ok: true, items: [], totalPages: 0, totalResults: 0, hasMore: false }, v1SearchPage);
             return;
           }
-          // Zero-Knowledge-Vorrang bei VIP-Streams-Suche: strikt lokal gegen entschlüsselten E2E-Katalog (0 Worker-Anfragen!)
-          if (isOnlyVipSearch && localV1SearchCatalogCount > 0) {
+          // Zero-Knowledge-Vorrang bei VIP-Streams-Suche ohne Anbieter/Studio (+ TMDB-Fallback bei 0 VIP-Treffern)
+          if (isOnlyVipSearch && !hasProviderOrStudioSearchFilter && localV1SearchCatalogCount > 0) {
+            const hasExplicitQualityOrDeVip = Boolean(activeQualitySearch || (state && state.settings && state.settings.quickFilterDe));
+            if (v1SearchPage.totalResults === 0 && !hasExplicitQualityOrDeVip && hasLocalTmdbSearch && typeof fetchLocalTmdbSearchFallbackClient === "function") {
+              try {
+                const vipZeroFallbackRes = await fetchLocalTmdbSearchFallbackClient(q, state.searchScope || "all", pageNum, {
+                  applyUserFilters: true,
+                  bypassFilters: Boolean(bypass),
+                  ignoreOnlyVip: true,
+                  sort: state.sort
+                });
+                if (myReqSeq !== catalogViewReqSeq) return;
+                if (vipZeroFallbackRes && vipZeroFallbackRes.ok !== false && Array.isArray(vipZeroFallbackRes.items) && vipZeroFallbackRes.items.length > 0) {
+                  renderSearchOutcomeClient({
+                    ...vipZeroFallbackRes,
+                    _providerFallbackUsed: true,
+                    _providerFallbackLabel: "deinem VIP-Katalog"
+                  }, v1SearchPage);
+                  return;
+                }
+              } catch (_vipFbErr) {}
+            }
             state._v1OnlySearchMode = true;
             renderSearchOutcomeClient({ ok: true, items: [], totalPages: 0, totalResults: 0, hasMore: false }, v1SearchPage);
             return;
@@ -598,23 +677,60 @@
                 : (localV1MoreCount > 0)
             )
           );
+          const activeQualityMore = typeof getActiveQuickQualityClient === "function"
+            ? getActiveQuickQualityClient(state && state.settings)
+            : ((state && state.settings && state.settings.quickFilter4k) ? "4k" : "");
           const hasLocalQuickFilterMore = Boolean(
-            !state.bypassFilters && state.settings && (state.settings.quickFilter4k || state.settings.quickFilterDe)
+            !state.bypassFilters && state.settings && (Boolean(activeQualityMore) || state.settings.quickFilterDe)
           );
+          const sMore = (!state.bypassFilters && state.settings && state.settings.filtersActive !== false) ? state.settings : null;
+          const hasTmdbProviderMore = Boolean(
+            sMore && (
+              (Array.isArray(sMore.includedPlatforms) && sMore.includedPlatforms.length > 0) ||
+              (Array.isArray(sMore.excludedPlatforms) && sMore.excludedPlatforms.length > 0) ||
+              (Array.isArray(sMore.includedStudios) && sMore.includedStudios.length > 0) ||
+              (Array.isArray(sMore.excludedStudios) && sMore.excludedStudios.length > 0)
+            )
+          );
+          const isIntersectionMore = Boolean(!isSearchNow && (isOnlyVipMore || hasLocalQuickFilterMore) && hasTmdbProviderMore && Number(state._tmdbIntersectNextPage || 0) > 1);
+          if (isIntersectionMore && typeof fetchLocalTmdbDiscoverIntersectedWithV1Client === "function" && typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient()) {
+            const interMore = await fetchLocalTmdbDiscoverIntersectedWithV1Client(
+              state.type,
+              state.genreId,
+              state.mode,
+              state.sort,
+              Number(state._tmdbIntersectNextPage || nextPage),
+              state.currentCompanyId,
+              Boolean(state.bypassFilters),
+              {
+                requireVip: true,
+                quality: activeQualityMore,
+                onlyDe: Boolean(state.settings && state.settings.quickFilterDe)
+              }
+            ).catch(() => null);
+            if (myReqSeq !== catalogViewReqSeq) return;
+            if (interMore && interMore.ok !== false) {
+              state._tmdbIntersectNextPage = Number(interMore._nextScanUiPage || (Number(state._tmdbIntersectNextPage || nextPage) + 1));
+              res = interMore;
+            }
+          }
           const isV1PrimaryMoreMode = Boolean(
-            hasStrictLocalCatalogMore ||
-            ((isOnlyVipMore || hasLocalQuickFilterMore) && localV1MoreCount > 0 && !state.currentCompanyId) ||
-            (isSearchNow ? state._v1OnlySearchMode : (state._v1OnlyDiscoverMode && !state.currentCompanyId))
+            !isIntersectionMore && (
+              (hasStrictLocalCatalogMore && !hasTmdbProviderMore) ||
+              ((isOnlyVipMore || hasLocalQuickFilterMore) && !hasTmdbProviderMore && localV1MoreCount > 0 && !state.currentCompanyId) ||
+              (isSearchNow ? state._v1OnlySearchMode : (state._v1OnlyDiscoverMode && !state.currentCompanyId))
+            )
           );
           const skipServerFetchForV1Only = Boolean(
-            hasStrictLocalCatalogMore ||
-            ((isOnlyVipMore || hasLocalQuickFilterMore) && localV1MoreCount > 0 && !state.currentCompanyId) ||
+            isIntersectionMore ||
+            (hasStrictLocalCatalogMore && !hasTmdbProviderMore) ||
+            ((isOnlyVipMore || hasLocalQuickFilterMore) && !hasTmdbProviderMore && localV1MoreCount > 0 && !state.currentCompanyId) ||
             isOfflineZeroWorkerMore ||
             useDirectLocalMore ||
             ((isSearchNow ? state._v1OnlySearchMode : (state._v1OnlyDiscoverMode && !state.currentCompanyId)) &&
             getV1NextPageLazy().totalResults > 0)
           );
-          if (!skipServerFetchForV1Only) {
+          if (!skipServerFetchForV1Only && !res) {
             const bypassParam = "&bypass=" + (state.bypassFilters ? "1" : "0");
             try {
               if (isSearchNow) {
@@ -639,6 +755,17 @@
                   companyQueryParam +
                   "&skipSaved=1&skipSettings=1&skipMeta=1"
                 );
+                const serverMoreEmpty = Boolean(
+                  !res ||
+                  res.ok === false ||
+                  ((!Array.isArray(res.items) || res.items.length === 0) && !(Number(res.rawCount) > 0))
+                );
+                if (serverMoreEmpty && !isOnlyVipMore && hasLocalTmdbMore) {
+                  const localMoreFallback = await fetchLocalMorePage().catch(() => null);
+                  if (localMoreFallback && localMoreFallback.ok !== false && Array.isArray(localMoreFallback.items)) {
+                    res = localMoreFallback;
+                  }
+                }
               }
             } catch (fetchErr) {
               const localRes = await fetchLocalMorePage().catch(() => null);
@@ -650,7 +777,7 @@
                 res = { ok: true, items: [], totalPages: 0, totalResults: 0, hasMore: false };
               }
             }
-          } else {
+          } else if (!res) {
             const localRes = (!hasStrictLocalCatalogMore && !isOnlyVipMore && !hasLocalQuickFilterMore && (isOfflineZeroWorkerMore || useDirectLocalMore)) ? await fetchLocalMorePage().catch(() => null) : null;
             res = (localRes && localRes.ok !== false)
               ? localRes
@@ -677,9 +804,13 @@
               : base;
           });
           // Im normalen TMDB-Discover ("Alle Anbieter" / Streaming-Filter) keine 40 lokalen VIP-Titel pro Scroll-Seite voranschieben!
+          const isFromLocalTmdbMore = Boolean(res && res._fromLocalTmdbFallback);
+          const isIntersectionMoreRes = Boolean(res && res._isIntersectionResult);
           const useV1ForThisMorePage = Boolean(
-            isV1PrimaryMoreMode ||
-            (serverIncoming.length === 0 && !(Number(res?.rawCount) > 0))
+            !isIntersectionMoreRes && (
+              isV1PrimaryMoreMode ||
+              (!isFromLocalTmdbMore && serverIncoming.length === 0 && !(Number(res?.rawCount) > 0))
+            )
           );
           const v1NextPage = useV1ForThisMorePage ? getV1NextPageLazy() : emptyV1MorePage;
           const combinedIncoming = useV1ForThisMorePage
@@ -891,11 +1022,15 @@
           pills.push('<span class="f-pill exc"' + pillKeyAttr + ' onclick="setDirectFilter(\\'genre\\',\\''+escJs(g)+'\\',\\'neutral\\')" title="Gesperrter Filter – Antippen zum Aufheben">' + getGenreIconSvgClient(g) + '<span>' + esc(g) + '</span><span>✕</span></span>');
         });
 
-        const isVipCombinedWithProviders = Boolean(s.onlyVipStreams && isCurrentUserVip() && incPlatforms.length > 0);
-        if (isVipCombinedWithProviders) {
-          pills.push('<span class="f-pill inc"' + pillKeyAttr + ' onclick="setDirectFilter(\\'vip_streams\\',\\'\\',\\'exclude\\')" title="Nur VIP-Streams aktiv – Antippen zum Entfernen">' + wrapUiSvgClient(PLATFORM_SVG_PATHS_CLIENT.vip, "ui-ico-xs") + '<span>VIP-Streams</span><span>✕</span></span>');
-        }
-        if (incPlatforms.length > 1 || isVipCombinedWithProviders) {
+        const ownedPlatsForPills = typeof getOwnedPlatformsClient === "function" ? getOwnedPlatformsClient() : [];
+        const isMatchingOwnedForPills = Boolean(
+          ownedPlatsForPills.length > 0 &&
+          typeof arePlatformListsEqualClient === "function" &&
+          arePlatformListsEqualClient(incPlatforms, ownedPlatsForPills)
+        );
+        // Anbieter, ● VIP, Qualität und DE sind bereits direkt in der einzeiligen Hauptleiste (.ff-controls-grid)
+        // sichtbar & 1-Klick umschaltbar – daher keine doppelte zweite Pill-Zeile darunter erzeugen (kein Höhen-Springen!).
+        if (incPlatforms.length > 1 && !isMatchingOwnedForPills) {
           incPlatforms.forEach(pid => {
             const label = getPlatformDisplayLabelClient(pid);
             pills.push('<span class="f-pill inc"' + pillKeyAttr + ' onclick="setDirectFilter(\\'platform\\',\\''+escJs(pid)+'\\',\\'neutral\\')" title="Aktiver Filter – Antippen zum Entfernen">' + getPlatformIconSvgClient(pid) + '<span>' + esc(label) + '</span><span>✕</span></span>');
@@ -938,12 +1073,9 @@
         if (s.showUnreleased) {
           pills.push('<span class="f-pill inc"' + pillKeyAttr + ' onclick="setDirectFilter(\\'unreleased\\',\\'\\',\\'toggle\\')" title="Unveröffentlichte wieder ausblenden">' + getFskIconSvgClient("unreleased") + '<span>Unveröffentlicht</span><span>✕</span></span>');
         }
-        if (s.quickFilter4k) {
-          pills.push('<span class="f-pill inc"' + pillKeyAttr + ' onclick="toggleQuickFilterPillClient(\\'4k\\')" title="4K / UHD-Filter aktiv – Antippen zum Entfernen"><svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="2.2"/><path d="M6.5 9.5v3h3M9.5 9.5v5M13.5 9.5v5M17.5 9.5 14 12l3.5 2.5"/></svg><span>Nur 4K / UHD</span><span>✕</span></span>');
-        }
-        if (s.quickFilterDe) {
-          pills.push('<span class="f-pill inc"' + pillKeyAttr + ' onclick="toggleQuickFilterPillClient(\\'de\\')" title="Deutsch-Filter aktiv – Antippen zum Entfernen"><svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg><span>Nur Deutsch</span><span>✕</span></span>');
-        }
+        const activeQuickQuality = typeof getActiveQuickQualityClient === "function"
+          ? getActiveQuickQualityClient(s)
+          : (s.quickFilter4k ? "4k" : "");
 
         const isColView = state.currentView === "collection" && state.currentCollectionId;
         const isUniView = state.currentView === "universe" && state.currentUniverseId;
@@ -954,16 +1086,12 @@
         const curSort = sanitizeSortForCurrentContextClient(state.sort || "default");
         const defaultSortSpec = resolveCatalogDefaultSortSpecClient(curMode);
 
-        // Smart-Cockpit Sortierlogik mit einheitlichen Standards pro Ansicht:
-        // - "📥 Hinzugefügt am ▼/▲" NUR anzeigen, wenn 🌟 Nur VIP-Streams aktiv ist!
-        // - Volle Sortier-Kriterien (Beliebt, Bewertung, Jahr) zeigen bei Suche, VIP, Genre-/Studio-/Epochen-/Anbieter-Filter sowie Kollektion/Universum/Person.
-        // - Bei reinem Modus-Browsen ohne Filter (Beliebt/Top/Geheimtipps/Neuheiten) kompakte Auf-/Absteigend-Richtungswahl anbieten.
         const isVipActive = Boolean(s.onlyVipStreams && isCurrentUserVip());
         const hasContextualFilterActive = Boolean(
           (state.genreId && state.genreId !== "all") ||
           state.currentCompanyId ||
           incPlatforms.length > 0 ||
-          s.quickFilter4k ||
+          Boolean(activeQuickQuality) ||
           s.quickFilterDe ||
           (Array.isArray(s.includedGenres) && s.includedGenres.length > 0) ||
           (Array.isArray(s.includedStudios) && s.includedStudios.length > 0) ||
@@ -978,7 +1106,7 @@
           isPerView
         );
 
-        const isVipDiscoverOnly = Boolean(isVipActive && isDiscoverView);
+        const isVipDiscoverOnly = Boolean(isVipActive && isDiscoverView && incPlatforms.length === 0 && excPlatforms.length === 0);
         let sortGroupHtml = "";
         if (isVipDiscoverOnly) {
           const effVipSort = (curSort === "default" || curSort === "dir_asc") ? (curSort === "dir_asc" ? "added_asc" : "added_desc") : curSort;
@@ -1014,7 +1142,6 @@
           '</select>';
         }
 
-        // Im Suchmodus Such-Bereich anbieten; bei „Nur VIP-Streams“ im Katalog KEIN doppeltes Modus-Dropdown anzeigen (ein klares Sortierfeld reicht)!
         const curScope = state.searchScope || 'all';
         const modeOrScopeHtml = state.isSearchMode
           ? (
@@ -1026,34 +1153,55 @@
               '<option value="collection"' + (curScope === 'collection' ? ' selected' : '') + '>Filmreihe</option>' +
             '</select>'
           )
-          : (isVipDiscoverOnly
-            ? ''
-            : (
-              '<select class="mode-filter-select ' + (isDiscoverView ? 'active-mode' : '') + '" onchange="onModeSelectChange(this.value)" title="Kategorie-Modus wählen (Trending, Beliebt, Top, Geheimtipps, Neuheiten)">' +
-                (!isDiscoverView ? '<option value="" selected disabled hidden>Modus wählen...</option>' : '') +
-                '<option value="trend"' + (isDiscoverView && curMode === 'trend' ? ' selected' : '') + '>Trending</option>' +
-                '<option value="pop"' + (isDiscoverView && curMode === 'pop' ? ' selected' : '') + '>Beliebt</option>' +
-                '<option value="top"' + (isDiscoverView && curMode === 'top' ? ' selected' : '') + '>Top Bewertet</option>' +
-                '<option value="gems"' + (isDiscoverView && curMode === 'gems' ? ' selected' : '') + '>Geheimtipps</option>' +
-                '<option value="new"' + (isDiscoverView && curMode === 'new' ? ' selected' : '') + '>Neuheiten</option>' +
-              '</select>'
-            )
+          : (
+            '<select class="mode-filter-select ' + (isDiscoverView ? 'active-mode' : '') + '" onchange="onModeSelectChange(this.value)" title="Kategorie-Modus wählen (Trending, Beliebt, Top, Geheimtipps, Neuheiten)">' +
+              (!isDiscoverView ? '<option value="" selected disabled hidden>Modus wählen...</option>' : '') +
+              '<option value="trend"' + (isDiscoverView && curMode === 'trend' ? ' selected' : '') + '>Trending</option>' +
+              '<option value="pop"' + (isDiscoverView && curMode === 'pop' ? ' selected' : '') + '>Beliebt</option>' +
+              '<option value="top"' + (isDiscoverView && curMode === 'top' ? ' selected' : '') + '>Top Bewertet</option>' +
+              '<option value="gems"' + (isDiscoverView && curMode === 'gems' ? ' selected' : '') + '>Geheimtipps</option>' +
+              '<option value="new"' + (isDiscoverView && curMode === 'new' ? ' selected' : '') + '>Neuheiten</option>' +
+            '</select>'
           );
 
         const vipCapable = isCurrentUserVip();
-        const isMultiProviderCombo = (isVipActive && incPlatforms.length > 0) || incPlatforms.length > 1;
-        const activeProviderVal = isMultiProviderCombo
-          ? '__multi__'
-          : (isVipActive ? 'vip' : (incPlatforms.length === 1 ? incPlatforms[0] : 'all'));
+        const ownedPlats = typeof getOwnedPlatformsClient === "function" ? getOwnedPlatformsClient() : [];
+        const ownedHasVip = ownedPlats.includes("vip");
+        const ownedStreamPlats = ownedPlats.filter(id => id !== "vip");
+        const isMatchingOwnedStandard = typeof isCurrentSettingsMatchingOwnedStandardClient === "function"
+          ? isCurrentSettingsMatchingOwnedStandardClient(s)
+          : Boolean(ownedPlats.length > 0 && arePlatformListsEqualClient(incPlatforms, ownedStreamPlats));
+        const ownedOptionLabel = typeof formatOwnedStandardDropdownLabelClient === "function"
+          ? formatOwnedStandardDropdownLabelClient(ownedPlats)
+          : (ownedPlats.length === 1 ? ('Meine Abos (' + getPlatformDisplayLabelClient(ownedPlats[0]) + ')') : ('Meine Abos (' + ownedPlats.length + ')'));
+        const isVipWithProvidersCombo = Boolean(isVipActive && incPlatforms.length > 0);
+        const isMultiProviderCombo = incPlatforms.length > 1 && !isMatchingOwnedStandard && !isVipWithProvidersCombo;
+        const activeProviderVal = isMatchingOwnedStandard
+          ? '__owned__'
+          : (isVipWithProvidersCombo
+              ? '__vip_combo__'
+              : (isVipActive && incPlatforms.length === 0
+                  ? 'vip'
+                  : (isMultiProviderCombo
+                      ? '__multi__'
+                      : (incPlatforms.length === 1 ? incPlatforms[0] : 'all'))));
         const isProviderFiltered = activeProviderVal !== 'all';
-        const multiComboLabel = isVipActive
-          ? (incPlatforms.length === 1 ? ('VIP + ' + getPlatformDisplayLabelClient(incPlatforms[0])) : ('VIP + ' + incPlatforms.length + ' Anbieter'))
-          : (incPlatforms.length + ' Anbieter aktiv');
+        const multiComboLabel = incPlatforms.length + ' Anbieter aktiv';
+        const vipComboLabel = incPlatforms.length === 1
+          ? ('● VIP + ' + getPlatformDisplayLabelClient(incPlatforms[0]))
+          : ('● VIP + ' + incPlatforms.length + ' Anbieter');
+        const showDedicatedVipOption = Boolean(vipCapable && !(ownedPlats.length === 1 && ownedPlats[0] === "vip"));
 
-        const providerSelectHtml = '<select class="new-filter-select ' + (isProviderFiltered ? 'active-new' : '') + '" onchange="onProviderFilterSelectChange(this.value)" title="Streaming-Anbieter oder VIP-Streams wählen (Kombinationen über Seitenleiste)">' +
+        const providerSelectHtml = '<select class="new-filter-select ' + (isProviderFiltered ? 'active-new' : '') + '" onchange="onProviderFilterSelectChange(this.value)" title="Standard-Abo (VIP / Meine Abos) oder Streaming-Anbieter wählen">' +
+          (ownedPlats.length > 0
+            ? '<option value="__owned__"' + (activeProviderVal === '__owned__' ? ' selected' : '') + '>' + esc(ownedOptionLabel) + '</option>'
+            : '') +
+          (showDedicatedVipOption
+            ? '<option value="vip"' + (activeProviderVal === 'vip' ? ' selected' : '') + '>● Nur VIP-Streams</option>'
+            : '') +
           '<option value="all"' + (activeProviderVal === 'all' ? ' selected' : '') + '>Alle Anbieter</option>' +
-          (vipCapable
-            ? '<option value="vip"' + (activeProviderVal === 'vip' ? ' selected' : '') + '>VIP-Streams</option>'
+          (activeProviderVal === '__vip_combo__'
+            ? '<option value="__vip_combo__" selected disabled hidden>' + esc(vipComboLabel) + '</option>'
             : '') +
           (activeProviderVal === '__multi__'
             ? '<option value="__multi__" selected disabled hidden>' + esc(multiComboLabel) + '</option>'
@@ -1063,22 +1211,49 @@
           ).join('') +
         '</select>';
 
+        const qualityOpts = (typeof QUALITY_FILTER_OPTIONS_CLIENT !== "undefined" && Array.isArray(QUALITY_FILTER_OPTIONS_CLIENT))
+          ? QUALITY_FILTER_OPTIONS_CLIENT
+          : [
+              { id: "", label: "Alle Qualitäten", shortLabel: "Qualität" },
+              { id: "4k", label: "4K / UHD", shortLabel: "4K / UHD" },
+              { id: "1080p", label: "1080p Full HD", shortLabel: "1080p" },
+              { id: "720p", label: "720p HD", shortLabel: "720p" },
+              { id: "sd", label: "SD / Sonstige", shortLabel: "SD" }
+            ];
+        const quickQualitySelectHtml = vipCapable
+          ? ('<select id="ffQuickQualitySelect" class="sort-select quality-filter-select ' + (activeQuickQuality ? 'is-active' : '') + '" onchange="setQuickQualityFilterClient(this.value)" title="Stream-Qualität wählen (Alle, 4K/UHD, 1080p, 720p, SD)">' +
+              qualityOpts.map(qOpt =>
+                '<option value="' + esc(qOpt.id) + '"' + (activeQuickQuality === qOpt.id ? ' selected' : '') + '>' + esc(qOpt.shortLabel || qOpt.label) + '</option>'
+              ).join("") +
+            '</select>')
+          : '';
+        const quickDePillHtml = vipCapable
+          ? ('<button type="button" id="ffQuickDeBtn" class="btn ff-quick-pill-btn ' + (s.quickFilterDe ? 'is-active' : '') + '" aria-pressed="' + (s.quickFilterDe ? 'true' : 'false') + '" onclick="toggleQuickFilterPillClient(\\'de\\')" title="Nur Streams mit deutscher Tonspur"><span class="ff-btn-label">DE</span></button>')
+          : '';
+
         const isFranchiseActive = !state.isSearchMode && (state.currentView === 'franchises' || isColView || isUniView || state.worldsTrayOpen);
         const totalActiveFilters = typeof countActiveUserFiltersClient === "function" ? countActiveUserFiltersClient() : 0;
+        const expectedOwnedFilterCount = isMatchingOwnedStandard
+          ? (ownedHasVip && ownedStreamPlats.length === 0 ? 1 : ownedStreamPlats.length)
+          : 0;
+        const hasNonDefaultFilters = Boolean(
+          totalActiveFilters > expectedOwnedFilterCount ||
+          (ownedPlats.length > 0 && !isMatchingOwnedStandard)
+        );
         const hasCustomSortOrMode = isVipDiscoverOnly
           ? Boolean(curSort && curSort !== "default" && curSort !== "added_desc")
           : Boolean(
               (curSort && curSort !== "default") ||
               (isDiscoverView && curMode && curMode !== "trend")
             );
-        const showQuickResetBtn = totalActiveFilters > 0 || hasCustomSortOrMode;
+        const showQuickResetBtn = hasNonDefaultFilters || hasCustomSortOrMode;
 
         if (typeof syncTopBarFilterIndicatorsClient === "function") {
           syncTopBarFilterIndicatorsClient();
         }
 
         const quickResetBtnHtml = showQuickResetBtn
-          ? ('<button type="button" class="btn ff-quick-reset-btn" onclick="resetAllCatalogFiltersAndSortQuickClient(event)" title="Alle aktiven Filter, Anbieter & Sortierung mit 1 Klick auf Standard zurücksetzen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg><span class="ff-btn-label">' + (totalActiveFilters > 0 ? ('Reset (' + totalActiveFilters + ')') : 'Standard') + '</span></button>')
+          ? ('<button type="button" class="btn ff-quick-reset-btn" onclick="resetAllCatalogFiltersAndSortQuickClient(event)" title="Filter & Sortierung auf Standard zurücksetzen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg><span class="ff-btn-label">' + (totalActiveFilters > expectedOwnedFilterCount ? ('Reset (' + (totalActiveFilters - expectedOwnedFilterCount) + ')') : 'Standard') + '</span></button>')
           : '';
 
         const worldsChevronSvg = state.worldsTrayOpen
@@ -1088,16 +1263,26 @@
         const controlsHtml =
           modeOrScopeHtml +
           providerSelectHtml +
+          quickQualitySelectHtml +
+          quickDePillHtml +
           sortGroupHtml +
           quickResetBtnHtml +
           (!state.isSearchMode ? '<button type="button" class="btn" onclick="triggerRandom()" title="Zufälligen Titel mit deinen aktiven Filtern ziehen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg><span class="ff-btn-label">Zufall</span></button>' : '') +
           (!state.isSearchMode ? '<button type="button" class="btn ' + (isFranchiseActive ? 'blue' : '') + '" aria-expanded="' + (state.worldsTrayOpen ? 'true' : 'false') + '" onclick="toggleWorldsTray()" title="Filmuniversen & Filmreihen Portal-Dock ein- oder ausklappen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg><span class="ff-btn-label">Welten & Reihen</span>' + worldsChevronSvg + '</button>' : '') +
           (state.isSearchMode ? '<button type="button" class="btn" onclick="goHome()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/></svg><span class="ff-btn-label">Hauptseite</span></button>' : '');
 
+        const fallbackBannerHtml = (state.isSearchMode && state._searchFallbackBannerText)
+          ? ('<div class="search-fallback-banner" role="status">' +
+              '<span class="search-fallback-banner-text">' + esc(state._searchFallbackBannerText) + '</span>' +
+              '<button type="button" class="btn search-fallback-banner-btn" onclick="onProviderFilterSelectChange(\\'all\\')">Auf Alle Anbieter wechseln</button>' +
+            '</div>')
+          : '';
+
         return '<div class="floating-filter-bar">' +
           '<div class="ff-controls-grid">' +
             controlsHtml +
           '</div>' +
+          fallbackBannerHtml +
           (state.worldsTrayOpen && !state.isSearchMode ? buildWorldsPortalTrayHtml() : '') +
           (pills.length > 0 ? (
             '<div class="ff-active-pills" style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(148,163,184,0.2)">' +
@@ -1124,13 +1309,16 @@
           (Array.isArray(s.excludedFsk) && s.excludedFsk.length > 0) ||
           s.showUnreleased ||
           s.onlyVipStreams ||
+          s.quickFilterQuality ||
           s.quickFilter4k ||
           s.quickFilterDe
         );
         if (s) {
           s.quickFilter4k = false;
+          s.quickFilterQuality = "";
           s.quickFilterDe = false;
         }
+        window._tpProviderExplicitOverride = false;
         state.currentCompanyId = null;
         state.currentCompanyName = "";
         state.genreId = "all";
@@ -2017,8 +2205,8 @@
           ? Array.from(new Set(state.settings.includedPlatforms.map(normalizePlatformIdClient).filter(Boolean)))
           : [];
         const providerTitleParts = [];
-        if (state.settings?.onlyVipStreams && isCurrentUserVip()) {
-          providerTitleParts.push(uiIcoClient("star", "ui-ico-sm") + 'VIP-Streams');
+        if ((state.settings?.onlyVipStreams || state.settings?.ownedVipUnion) && isCurrentUserVip()) {
+          providerTitleParts.push(uiIcoClient("star", "ui-ico-sm") + (state.settings?.ownedVipUnion ? 'VIP' : 'VIP-Streams'));
         }
         if (activeIncPlats.length === 1) {
           providerTitleParts.push(getPlatformIconSvgClient(activeIncPlats[0], "ui-ico-sm") + esc(getPlatformDisplayLabelClient(activeIncPlats[0])));

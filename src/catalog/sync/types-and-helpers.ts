@@ -325,6 +325,8 @@ export interface CatalogSyncResult {
   epochReset: boolean;
   dbEpochId: string;
   upserted: number;
+  newlyAdded?: number;
+  updatedExisting?: number;
   deleted: number;
   deletedMediaIds?: string[];
   totalLocal: number;

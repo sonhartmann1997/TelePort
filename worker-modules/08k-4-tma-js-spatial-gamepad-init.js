@@ -1272,7 +1272,11 @@
                     state.settings.includedFsk = Array.isArray(f.includedFsk) ? f.includedFsk.slice() : [];
                     state.settings.excludedFsk = Array.isArray(f.excludedFsk) ? f.excludedFsk.slice() : [];
                     state.settings.onlyVipStreams = Boolean(f.onlyVipStreams);
-                    state.settings.quickFilter4k = Boolean(f.quickFilter4k);
+                    const syncedQual = typeof normalizeQuickQualityKeyClient === "function"
+                      ? normalizeQuickQualityKeyClient(f.quickFilterQuality || (f.quickFilter4k ? "4k" : ""))
+                      : (f.quickFilter4k ? "4k" : "");
+                    state.settings.quickFilterQuality = syncedQual;
+                    state.settings.quickFilter4k = syncedQual === "4k";
                     state.settings.quickFilterDe = Boolean(f.quickFilterDe);
                     if (typeof f.filtersActive === "boolean") state.settings.filtersActive = f.filtersActive;
                     if (typeof f.showUnreleased === "boolean") state.settings.showUnreleased = f.showUnreleased;
@@ -2042,9 +2046,13 @@
 
         function getCompactFilterPayload() {
           const s = (state && state.settings) || {};
+          const activeSyncQual = typeof getActiveQuickQualityClient === "function"
+            ? getActiveQuickQualityClient(s)
+            : (s.quickFilter4k ? "4k" : "");
           const out = {
             onlyVipStreams: Boolean(s.onlyVipStreams),
-            quickFilter4k: Boolean(s.quickFilter4k),
+            quickFilter4k: activeSyncQual === "4k",
+            quickFilterQuality: activeSyncQual,
             quickFilterDe: Boolean(s.quickFilterDe),
             filtersActive: s.filtersActive !== false,
             showUnreleased: Boolean(s.showUnreleased)
@@ -2071,7 +2079,7 @@
             s.includedStudios || [], s.excludedStudios || [],
             s.includedFsk || [], s.excludedFsk || [],
             Boolean(s.onlyVipStreams),
-            Boolean(s.quickFilter4k),
+            typeof getActiveQuickQualityClient === "function" ? getActiveQuickQualityClient(s) : (s.quickFilter4k ? "4k" : ""),
             Boolean(s.quickFilterDe),
             s.filtersActive !== false,
             Boolean(s.showUnreleased)

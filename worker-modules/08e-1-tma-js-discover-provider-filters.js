@@ -517,7 +517,7 @@
       }
 
       async function onProviderFilterSelectChange(providerVal) {
-        if (!providerVal || providerVal === "__multi__") return;
+        if (!providerVal || providerVal === "__multi__" || providerVal === "__vip_combo__") return;
         if (sidebarFilterDebounceTimer) {
           clearTimeout(sidebarFilterDebounceTimer);
           sidebarFilterDebounceTimer = null;
@@ -528,19 +528,35 @@
         }
         window._tpLocalFilterSeq = (Number(window._tpLocalFilterSeq || 0) + 1);
         const rawVal = String(providerVal || "all");
-        const val = (rawVal === "all" || rawVal === "vip") ? rawVal : normalizePlatformIdClient(rawVal);
+        const val = (rawVal === "all" || rawVal === "vip" || rawVal === "__owned__") ? rawVal : normalizePlatformIdClient(rawVal);
 
         const s = state.settings || (state.settings = {});
         s.filtersActive = true;
         if (val === "all") {
-          s.onlyVipStreams = false;
+          window._tpProviderExplicitOverride = true;
           s.includedPlatforms = [];
+          s.onlyVipStreams = false;
+          s.ownedVipUnion = false;
+        } else if (val === "__owned__") {
+          window._tpProviderExplicitOverride = false;
+          const ownedList = typeof getOwnedPlatformsClient === "function" ? getOwnedPlatformsClient() : [];
+          if (typeof applyOwnedPlatformsSelectionToSettingsClient === "function") {
+            applyOwnedPlatformsSelectionToSettingsClient(ownedList, s);
+          } else {
+            s.includedPlatforms = ownedList.filter(x => x !== "vip");
+            s.onlyVipStreams = ownedList.includes("vip") && s.includedPlatforms.length === 0;
+            s.ownedVipUnion = ownedList.includes("vip") && s.includedPlatforms.length > 0;
+          }
         } else if (val === "vip") {
+          window._tpProviderExplicitOverride = true;
           s.onlyVipStreams = true;
+          s.ownedVipUnion = false;
           s.includedPlatforms = [];
           state.sort = "default";
         } else {
+          window._tpProviderExplicitOverride = true;
           s.onlyVipStreams = false;
+          s.ownedVipUnion = false;
           s.includedPlatforms = [val];
           s.excludedPlatforms = (Array.isArray(s.excludedPlatforms) ? s.excludedPlatforms : [])
             .map(normalizePlatformIdClient)
@@ -813,14 +829,16 @@
             return uniq.join(",");
           };
           const platNormFn = typeof normalizePlatformIdClient === "function" ? normalizePlatformIdClient : null;
-          const quick4k = Boolean(s.quickFilter4k);
+          const quickQuality = typeof getActiveQuickQualityClient === "function" ? getActiveQuickQualityClient(s) : (s.quickFilter4k ? "4k" : "");
           const quickDe = Boolean(s.quickFilterDe);
+          const ownedVipUnionFlag = Boolean(s.ownedVipUnion);
           const parts = [
             filtersActive ? "1" : "0",
             showUnreleased ? "1" : "0",
             onlyVipStreams ? "1" : "0",
-            quick4k ? "1" : "0",
+            quickQuality || "0",
             quickDe ? "1" : "0",
+            ownedVipUnionFlag ? "1" : "0",
             normArr(s.includedFsk),
             normArr(s.excludedFsk),
             normArr(s.includedGenres),
@@ -832,7 +850,7 @@
             normArr(s.includedPlatforms, platNormFn),
             normArr(s.excludedPlatforms, platNormFn)
           ];
-          if (parts[0] === "1" && parts[1] === "0" && parts[2] === "0" && parts[3] === "0" && parts[4] === "0" && parts.slice(5).every(x => x === "")) {
+          if (parts[0] === "1" && parts[1] === "0" && parts[2] === "0" && parts[3] === "0" && parts[4] === "0" && parts[5] === "0" && parts.slice(6).every(x => x === "")) {
             return "def";
           }
           const str = parts.join("|");
@@ -1975,6 +1993,8 @@
           }
         }
         else if (category === "reset_all") {
+          window._tpProviderExplicitOverride = false;
+          const ownedReset = typeof getOwnedPlatformsClient === "function" ? getOwnedPlatformsClient() : [];
           s.includedGenres = []; s.excludedGenres = [];
           s.includedPlatforms = []; s.excludedPlatforms = [];
           s.includedEras = []; s.excludedEras = [];
@@ -1982,8 +2002,13 @@
           s.includedFsk = []; s.excludedFsk = [];
           s.showUnreleased = false;
           s.onlyVipStreams = false;
+          s.ownedVipUnion = false;
           s.quickFilter4k = false;
+          s.quickFilterQuality = "";
           s.quickFilterDe = false;
+          if (ownedReset.length > 0 && typeof applyOwnedPlatformsSelectionToSettingsClient === "function") {
+            applyOwnedPlatformsSelectionToSettingsClient(ownedReset, s);
+          }
           state.newReleaseSource = "all";
           state.genreId = "all";
           state.currentCompanyId = null;
@@ -2294,6 +2319,11 @@
         if (typeof window.notifyTvSyncViewChangedClient === "function") {
           window.notifyTvSyncViewChangedClient("discover");
         }
+        if (!bypass && typeof applyOwnedPlatformsDefaultIfUnsetClient === "function") {
+          applyOwnedPlatformsDefaultIfUnsetClient(false);
+        }
+        state._tmdbIntersectNextPage = 0;
+        state._searchFallbackBannerText = "";
         const root = document.getElementById("appRoot");
         const companyQueryParam = state.currentCompanyId ? ("&companyId=" + encodeURIComponent(state.currentCompanyId)) : "";
         const isOnlyVipDiscover = Boolean(!bypass && state && state.settings && state.settings.onlyVipStreams);
@@ -2326,10 +2356,11 @@
               ? enrichUiItemWithTelePortV1BadgeClient(base, type)
               : base;
           });
-          // Im normalen Discover-Modus ("Alle Anbieter" / Streaming-Filter / Genre / Studio / FSK / Epoche):
-          // NIEMALS 40 lokale VIP-Titel vor die normalen TMDB-Ergebnisse setzen!
-          // Stattdessen bleiben alle normalen TMDB-Titel & aktiven Filter intakt und erhalten lediglich VIP-Badges,
-          // sofern sie im entschlüsselten lokalen Katalog vorhanden sind.
+          // Im normalen Discover-Modus ("Alle Anbieter" / Streaming-Filter / Genre / Studio / FSK / Epoche)
+          // sowie bei echten VIP × TMDB Schnittmengen: NIEMALS 40 lokale ungefilterte Titel voranschieben!
+          if (!useV1Fallback) {
+            return list;
+          }
           if (!isOnlyVipDiscover && list.length > 0 && !useV1Fallback) {
             return list;
           }
@@ -2359,14 +2390,18 @@
           const rawServerItems = isOnlyVipDiscover
             ? rawServerItemsAll.filter(it => Boolean(it && (it.vipQuality || it.hasVipStreams || it.isTelePortV1Catalog)))
             : rawServerItemsAll;
+          const isFromLocalTmdbRes = Boolean(res && res._fromLocalTmdbFallback);
+          const isIntersectionRes = Boolean(res && res._isIntersectionResult);
           const needsV1Page = Boolean(
-            isOnlyVipDiscover ||
-            (rawServerItems.length === 0 && !(Number(res?.rawCount) > 0))
+            !isIntersectionRes && (
+              isOnlyVipDiscover ||
+              (!isFromLocalTmdbRes && rawServerItems.length === 0 && !(Number(res?.rawCount) > 0))
+            )
           );
           const v1Page = needsV1Page
             ? (precomputedV1Page || getV1DiscoverPageClient())
             : { items: [], totalResults: 0, totalPages: 1, hasMore: false, pageNum, pageSize: TELEPORT_V1_PAGE_SIZE };
-          state._v1OnlyDiscoverMode = Boolean(!state.currentCompanyId && rawServerItems.length === 0 && (v1Page.totalResults > 0 || isOnlyVipDiscover) && !(Number(res?.rawCount) > 0));
+          state._v1OnlyDiscoverMode = Boolean(!isIntersectionRes && !isFromLocalTmdbRes && !state.currentCompanyId && rawServerItems.length === 0 && (v1Page.totalResults > 0 || isOnlyVipDiscover) && !(Number(res?.rawCount) > 0));
           const mergedDiscoverRaw = getMergedDiscoverItemsWithTelePortV1Client(rawServerItems, v1Page, needsV1Page);
           const delSetDisc = window._tpDeletedMediaIdsSet instanceof Set ? window._tpDeletedMediaIdsSet : null;
           const discoverWithoutTombstones = delSetDisc && delSetDisc.size > 0
@@ -2382,7 +2417,11 @@
             : discoverWithoutTombstones;
           const serverTotalPages = rawServerItems.length > 0 ? Math.max(1, Number(res?.totalPages) || 1) : 0;
           const serverTotalResults = rawServerItems.length > 0 ? Math.max(rawServerItems.length, Number(res?.totalResults) || rawServerItems.length) : 0;
-          if (!needsV1Page && rawServerItems.length > 0) {
+          if (isIntersectionRes) {
+            state.totalPages = Math.max(1, Number(res?.totalPages) || 1);
+            state.totalResults = Math.max(state.items.length, Number(res?.totalResults) || state.items.length);
+            state.hasMorePages = Boolean(res?.hasMore);
+          } else if (!needsV1Page && rawServerItems.length > 0) {
             state.totalPages = Math.max(1, serverTotalPages);
             state.totalResults = Math.max(state.items.length, serverTotalResults);
             state.hasMorePages = Boolean(res?.hasMore || (pageNum < state.totalPages));
@@ -2450,12 +2489,26 @@
           }
         };
 
-        // 1. ZERO-KNOWLEDGE-VORRANG: Wenn VIP-Streams oder lokale 4K-/Deutsch-Quick-Filter aktiv sind und der lokale E2E-Katalog entschlüsselt vorliegt,
-        // filtere strikt lokal im Browser gegen entschlüsselte Titel (0 Worker-Anfragen!).
+        // 1. ZERO-KNOWLEDGE-VORRANG & KOMBI-SCHNITTMENGE (VIP / Qualität / DE × Streaming-Anbieter / Studios):
+        const activeQualityDiscover = typeof getActiveQuickQualityClient === "function"
+          ? getActiveQuickQualityClient(state && state.settings)
+          : ((state && state.settings && state.settings.quickFilter4k) ? "4k" : "");
         const hasLocalQuickFilterDiscover = Boolean(
-          !bypass && state && state.settings && (state.settings.quickFilter4k || state.settings.quickFilterDe)
+          !bypass && state && state.settings && (Boolean(activeQualityDiscover) || state.settings.quickFilterDe)
         );
-        if ((isOnlyVipDiscover || hasLocalQuickFilterDiscover) && !state.currentCompanyId && localV1CatalogCount > 0) {
+        const hasLocalStreamFilterDiscover = Boolean(isOnlyVipDiscover || hasLocalQuickFilterDiscover);
+        const sDisc = (!bypass && state && state.settings && state.settings.filtersActive !== false) ? state.settings : null;
+        const hasTmdbProviderOrStudioFilterDiscover = Boolean(
+          sDisc && (
+            (Array.isArray(sDisc.includedPlatforms) && sDisc.includedPlatforms.length > 0) ||
+            (Array.isArray(sDisc.excludedPlatforms) && sDisc.excludedPlatforms.length > 0) ||
+            (Array.isArray(sDisc.includedStudios) && sDisc.includedStudios.length > 0) ||
+            (Array.isArray(sDisc.excludedStudios) && sDisc.excludedStudios.length > 0)
+          )
+        );
+
+        // Fall A: Reine lokale Stream-Filter OHNE Anbieter/Studio -> 0ms lokal im E2E-Katalog (0 Worker-/TMDB-Anfragen!)
+        if (hasLocalStreamFilterDiscover && !hasTmdbProviderOrStudioFilterDiscover && !state.currentCompanyId && localV1CatalogCount > 0) {
           window._tpSwrLocalBootRendered = false;
           const localVipPage = getV1DiscoverPageClient();
           state._v1OnlyDiscoverMode = true;
@@ -2467,6 +2520,70 @@
             totalResults: localVipPage.totalResults,
             hasMore: localVipPage.hasMore
           }, jumpToCards, localVipPage);
+          if (typeof dismissBootSplashscreen === "function") dismissBootSplashscreen();
+          return;
+        }
+
+        // Fall B: Gemischte Kombi (z. B. VIP + Disney+, 1080p + DE + Netflix) -> TMDB-Discover × lokale V1-Schnittmenge im RAM (+ Fallback)
+        if (hasLocalStreamFilterDiscover && hasTmdbProviderOrStudioFilterDiscover && localV1CatalogCount > 0) {
+          window._tpSwrLocalBootRendered = false;
+          const localFilterOpts = {
+            requireVip: true,
+            quality: activeQualityDiscover,
+            onlyDe: Boolean(state && state.settings && state.settings.quickFilterDe)
+          };
+          const hasLocalTmdbKeyNow = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
+          if (hasLocalTmdbKeyNow && typeof fetchLocalTmdbDiscoverIntersectedWithV1Client === "function") {
+            setBusyState(true, "⏳ Kombiniere Streaming-Anbieter mit deinen verfügbaren Streams...");
+            try {
+              const interRes = await fetchLocalTmdbDiscoverIntersectedWithV1Client(type, genreId, mode, sort, pageNum, state.currentCompanyId, bypass, localFilterOpts);
+              if (myReqSeq !== catalogViewReqSeq) return;
+              if (interRes && interRes.ok !== false) {
+                state._tmdbIntersectNextPage = Number(interRes._nextScanUiPage || (pageNum + 1));
+                state._v1OnlyDiscoverMode = false;
+                applyDiscoverResponseToDom(interRes, jumpToCards);
+                if (typeof dismissBootSplashscreen === "function") dismissBootSplashscreen();
+                return;
+              }
+            } catch (_interErr) {
+            } finally {
+              if (myReqSeq === catalogViewReqSeq) setBusyState(false);
+            }
+          }
+          // Server-Worker-Versuch für Kombi-Schnittmenge (falls Worker TMDB hat, ohne onlyVip=1 damit TMDB-Anbieter greifen!)
+          try {
+            const comboUrl = discoverUrl.replace(/&onlyVip=1/g, "");
+            const srvRes = await apiFetchJson(comboUrl, catalogSignal ? { signal: catalogSignal } : {});
+            if (myReqSeq !== catalogViewReqSeq) return;
+            if (srvRes && Array.isArray(srvRes.items) && srvRes.items.length > 0 && typeof doesItemMatchLocalStreamFiltersClient === "function") {
+              const intersected = srvRes.items
+                .map(it => doesItemMatchLocalStreamFiltersClient(it, type, localFilterOpts))
+                .filter(Boolean);
+              state._v1OnlyDiscoverMode = false;
+              applyDiscoverResponseToDom({
+                ...srvRes,
+                _fromLocalTmdbFallback: true,
+                items: intersected,
+                totalResults: intersected.length
+              }, jumpToCards);
+              if (typeof dismissBootSplashscreen === "function") dismissBootSplashscreen();
+              return;
+            }
+          } catch (_srvInterErr) {}
+          // Fallback: Keine TMDB-Quelle erreichbar -> lokale passende Streams anzeigen + klaren Hinweis geben
+          const fallbackLocalPage = getV1DiscoverPageClient();
+          state._v1OnlyDiscoverMode = true;
+          applyDiscoverResponseToDom({
+            ok: true,
+            items: [],
+            rawCount: 0,
+            totalPages: fallbackLocalPage.totalPages,
+            totalResults: fallbackLocalPage.totalResults,
+            hasMore: fallbackLocalPage.hasMore
+          }, jumpToCards, fallbackLocalPage);
+          if (typeof showHudToast === "function") {
+            showHudToast("Anbieter-/Studio-Kombi benötigt TMDB – zeige passende lokale Streams als Fallback.");
+          }
           if (typeof dismissBootSplashscreen === "function") dismissBootSplashscreen();
           return;
         }
@@ -2554,6 +2671,13 @@
           }
         }
 
+        const hasExistingMountedCards = Boolean(document.querySelector("#resultsGridContainer .card"));
+        if (hasExistingMountedCards) {
+          const fmPre = document.getElementById("floatingFilterMount");
+          if (fmPre && typeof buildFloatingFilterBarHtml === "function") {
+            tpMountSafeTemplateClient(fmPre, buildFloatingFilterBarHtml());
+          }
+        }
         let swrRenderedSig = "";
         if (swrHit && !swrHit.isFresh && swrHit.data && Array.isArray(swrHit.data.items) && swrHit.data.items.length > 0) {
           window._tpSwrLocalBootRendered = false;
@@ -2562,14 +2686,13 @@
           swrRenderedSig = swrMerged.map(it => it && it.id).join(",");
           applyDiscoverResponseToDom(swrHit.data, jumpToCards);
           if (typeof dismissBootSplashscreen === "function") dismissBootSplashscreen();
-        } else if (pageNum === 1 && !bypass && !state.currentCompanyId && !isInstantFromCache && localV1CatalogCount > 0) {
-          // 0-ms Stale-While-Revalidate aus lokal entschlüsseltem IndexedDB-Katalog:
-          // Falls tp:v1-catalog-hydrated bereits exakt diese lokale Seite gerendert hat, doppeltes DOM-Rendering vermeiden!
+        } else if (pageNum === 1 && !bypass && !state.currentCompanyId && !isInstantFromCache && localV1CatalogCount > 0 && !hasTmdbProviderOrStudioFilterDiscover && (!hasExistingMountedCards || window._tpSwrLocalBootRendered)) {
+          // 0-ms Stale-While-Revalidate aus lokal entschlüsseltem IndexedDB-Katalog nur beim Cold-Boot (nie beim Anbieter-/Filterwechsel!)
           const alreadyRenderedSameBoot = Boolean(
             window._tpSwrLocalBootRendered &&
             Array.isArray(state.items) &&
             state.items.length > 0 &&
-            document.querySelector("#resultsGridContainer .card")
+            hasExistingMountedCards
           );
           window._tpSwrLocalBootRendered = false;
           if (alreadyRenderedSameBoot) {
@@ -2593,7 +2716,7 @@
         } else if (!isInstantFromCache) {
           window._tpSwrLocalBootRendered = false;
           const existingGrid = document.getElementById("resultsGridContainer");
-          if (existingGrid) {
+          if (existingGrid && !hasExistingMountedCards) {
             tpMountSafeTemplateClient(existingGrid, buildSkeletonCardsHtml());
           }
           setBusyState(true, "⏳ Lade " + (type === "s" ? "Serien" : "Filme") + (pageNum > 1 ? (" (Seite " + pageNum + ")") : "") + "...");
@@ -2606,6 +2729,21 @@
             window._tpLastWorkerOffline = false;
             if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
             if (typeof rerenderMountedLocalTmdbCardsClient === "function") rerenderMountedLocalTmdbCardsClient();
+          }
+          const serverReturnedEmptyDiscover = Boolean(
+            !res ||
+            res.ok === false ||
+            ((!Array.isArray(res.items) || res.items.length === 0) && !(Number(res.rawCount) > 0))
+          );
+          if (serverReturnedEmptyDiscover && !isOnlyVipDiscover && hasLocalTmdbDiscover && typeof fetchLocalTmdbDiscoverFallbackClient === "function") {
+            try {
+              const localEmptyFallbackRes = await fetchLocalTmdbDiscoverFallbackClient(type, genreId, mode, sort, pageNum, state.currentCompanyId, bypass);
+              if (myReqSeq !== catalogViewReqSeq) return;
+              if (localEmptyFallbackRes && localEmptyFallbackRes.ok !== false && Array.isArray(localEmptyFallbackRes.items)) {
+                applyDiscoverResponseToDom(localEmptyFallbackRes, jumpToCards && !swrRenderedSig);
+                return;
+              }
+            } catch (_localEmptyFallbackErr) {}
           }
           if (res && Array.isArray(res.items) && res.items.length > 0) {
             if (!(window._tpServerTmdbConfigState && window._tpServerTmdbConfigState.fetched)) {

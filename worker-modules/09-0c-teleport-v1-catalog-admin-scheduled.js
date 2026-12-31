@@ -475,10 +475,14 @@
         };
 
     const responseEtag = hasMore ? canonicalEtag : headEtag;
+    const catalogTotalCount = typeof tpV1GetCatalogTotalCountCached === "function"
+      ? await tpV1GetCatalogTotalCountCached(rawDb, { db_epoch_id: dbEpochId, catalog_head_rev: effectiveHeadRev })
+      : 0;
     const snapshotPayload = {
       ok: true,
       db_epoch_id: dbEpochId,
       catalog_head_rev: effectiveHeadRev,
+      ...(catalogTotalCount > 0 ? { total_count: catalogTotalCount } : {}),
       head_etag: headEtag,
       current_key_version: currentKeyVersion,
       min_write_key_version: minWriteKeyVersion,

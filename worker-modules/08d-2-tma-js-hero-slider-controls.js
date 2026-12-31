@@ -2301,7 +2301,7 @@
         }
         if (state.currentCompanyId) count += 1;
         if (s.onlyVipStreams && isCurrentUserVip()) count += 1;
-        if (s.quickFilter4k) count += 1;
+        if ((typeof getActiveQuickQualityClient === "function" && getActiveQuickQualityClient(s)) || s.quickFilter4k) count += 1;
         if (s.quickFilterDe) count += 1;
         if (s.showUnreleased) count += 1;
         const addArr = (arr) => {

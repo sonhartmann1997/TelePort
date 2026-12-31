@@ -2277,7 +2277,8 @@
           }
         }
 
-        const totalCatFilters = gCount + pCount + eCount + stCount + fCount + (s.onlyVipStreams ? 1 : 0) + (s.quickFilter4k ? 1 : 0) + (s.quickFilterDe ? 1 : 0);
+        const activeQualCount = (typeof getActiveQuickQualityClient === "function" && getActiveQuickQualityClient(s)) ? 1 : (s.quickFilter4k ? 1 : 0);
+        const totalCatFilters = gCount + pCount + eCount + stCount + fCount + (s.onlyVipStreams ? 1 : 0) + activeQualCount + (s.quickFilterDe ? 1 : 0);
         const showLocalQuickSidebarFilters = Boolean(
           (typeof getLocalTeleportCatalogCountClient === "function" && getLocalTeleportCatalogCountClient() > 0) ||
           s.quickFilter4k ||
@@ -2358,7 +2359,15 @@
             if (rEl) rEl.textContent = active ? "AKTIV ✓" : "ALLE";
           };
           patchQuickToggleRow("sidebarVipStreamsOnlyBtn", Boolean(s.onlyVipStreams));
-          patchQuickToggleRow("sidebarQuickFilter4kBtn", Boolean(s.quickFilter4k));
+          const curQ = typeof getActiveQuickQualityClient === "function" ? getActiveQuickQualityClient(s) : (s.quickFilter4k ? "4k" : "");
+          const qBtn = document.getElementById("sidebarQuickFilter4kBtn");
+          if (qBtn) {
+            qBtn.classList.toggle("active", Boolean(curQ));
+            qBtn.classList.toggle("has-inc", Boolean(curQ));
+            qBtn.setAttribute("aria-pressed", curQ ? "true" : "false");
+            const qRight = qBtn.querySelector(".sidebar-menu-row-right");
+            if (qRight) qRight.textContent = curQ ? ((typeof getQuickQualityDisplayLabelClient === "function" ? getQuickQualityDisplayLabelClient(curQ, true) : curQ.toUpperCase()) + " ✓") : "ALLE";
+          }
           patchQuickToggleRow("sidebarQuickFilterDeBtn", Boolean(s.quickFilterDe));
           patchRightBadgeText("#sidebarSecBtn_design", themeBadge);
           patchRightBadgeText("#sidebarSecBtn_scale", scaleBadge);
@@ -2431,16 +2440,20 @@
                   '<span class="sidebar-menu-row-right">' + (s.onlyVipStreams ? 'AKTIV ✓' : 'ALLE') + '</span>' +
                 '</button>'
               ) : '') +
-              (showLocalQuickSidebarFilters ? (
-                '<button type="button" id="sidebarQuickFilter4kBtn" class="sidebar-menu-row ' + (s.quickFilter4k ? 'active has-inc' : '') + '" aria-pressed="' + (s.quickFilter4k ? 'true' : 'false') + '" onclick="toggleQuickFilterPillClient(\\'4k\\')" title="Lokal entschlüsselte Titel nach 4K / UHD filtern (0 Worker-Anfragen)">' +
-                  '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="2.2"/><path d="M6.5 9.5v3h3M9.5 9.5v5M13.5 9.5v5M17.5 9.5 14 12l3.5 2.5"/></svg>Nur 4K / UHD</span>' +
-                  '<span class="sidebar-menu-row-right">' + (s.quickFilter4k ? 'AKTIV ✓' : 'ALLE') + '</span>' +
+              (showLocalQuickSidebarFilters ? (() => {
+                const curQualKeySb = typeof getActiveQuickQualityClient === "function" ? getActiveQuickQualityClient(s) : (s.quickFilter4k ? "4k" : "");
+                const curQualBadgeSb = curQualKeySb
+                  ? ((typeof getQuickQualityDisplayLabelClient === "function" ? getQuickQualityDisplayLabelClient(curQualKeySb, true) : curQualKeySb.toUpperCase()) + " ✓")
+                  : "ALLE";
+                return '<button type="button" id="sidebarQuickFilter4kBtn" class="sidebar-menu-row ' + (curQualKeySb ? 'active has-inc' : '') + '" aria-pressed="' + (curQualKeySb ? 'true' : 'false') + '" onclick="cycleQuickQualityFilterClient()" title="Qualitätsfilter durchschalten (Alle, 4K/UHD, 1080p, 720p, SD)">' +
+                  '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="2.2"/><path d="M6.5 9.5v3h3M9.5 9.5v5M13.5 9.5v5M17.5 9.5 14 12l3.5 2.5"/></svg>Qualität (Stream)</span>' +
+                  '<span class="sidebar-menu-row-right">' + esc(curQualBadgeSb) + '</span>' +
                 '</button>' +
-                '<button type="button" id="sidebarQuickFilterDeBtn" class="sidebar-menu-row ' + (s.quickFilterDe ? 'active has-inc' : '') + '" aria-pressed="' + (s.quickFilterDe ? 'true' : 'false') + '" onclick="toggleQuickFilterPillClient(\\'de\\')" title="Lokal entschlüsselte Titel nach deutscher Tonspur filtern (0 Worker-Anfragen)">' +
+                '<button type="button" id="sidebarQuickFilterDeBtn" class="sidebar-menu-row ' + (s.quickFilterDe ? 'active has-inc' : '') + '" aria-pressed="' + (s.quickFilterDe ? 'true' : 'false') + '" onclick="toggleQuickFilterPillClient(\\'de\\')" title="Lokal entschlüsselte Titel nach deutscher Tonspur filtern">' +
                   '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>Nur Deutsch</span>' +
                   '<span class="sidebar-menu-row-right">' + (s.quickFilterDe ? 'AKTIV ✓' : 'ALLE') + '</span>' +
-                '</button>'
-              ) : '') +
+                '</button>';
+              })() : '') +
             '</div>' +
           '</div>' +
 
@@ -2554,12 +2567,25 @@
             } else if (curTab === "platforms") {
               subTitle = "Streaming-Anbieter";
               catActiveCount = pCount;
-              subContentHtml = '<div class="direct-filter-grid">' +
+              const isOnlyVipPlatHint = Boolean(s.onlyVipStreams);
+              const hasAnyTmdbSourceSb = Boolean(
+                (typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient()) ||
+                !state._v1OnlyDiscoverMode
+              );
+              const platModeHintHtml = !hasAnyTmdbSourceSb
+                ? '<div class="sidebar-sub-hint" style="margin-bottom:8px;padding:8px 10px;border-radius:9px;border:1px solid rgba(245,158,11,0.36);background:rgba(245,158,11,0.10);font-size:calc(11.5px * var(--scale-text));line-height:1.4;color:var(--text-main)">Hinweis: Streaming-Anbieter-Filter benötigen eine aktive TMDB-Quelle (Server-Key oder lokaler TMDB-Key unter Einstellungen → Erweitert).</div>'
+                : (isOnlyVipPlatHint
+                    ? '<div class="sidebar-sub-hint" style="margin-bottom:8px;padding:8px 10px;border-radius:9px;border:1px solid rgba(16,185,129,0.40);background:rgba(16,185,129,0.10);font-size:calc(11.5px * var(--scale-text));line-height:1.4;color:var(--text-main)">Kombi-Modus aktiv: Gewählte Anbieter werden live mit deinen verfügbaren VIP-Streams geschnitten.</div>'
+                    : '');
+              subContentHtml = platModeHintHtml + '<div class="direct-filter-grid">' +
                 PLATFORM_OPTIONS_CLIENT.map(pl => {
                   const isInc = incPlatformsSet.has(pl.id);
                   const isExc = excPlatformsSet.has(pl.id);
                   return renderDirectFilterOptionCard("platform", pl.id, getPlatformIconSvgClient(pl.id) + '<span>' + esc(pl.label) + '</span>', isInc, isExc);
                 }).join("") +
+              '</div>' +
+              '<div class="sidebar-sub-divider">' +
+                '<button type="button" class="btn blue" style="width:100%;min-height:40px;justify-content:center;font-weight:700" onclick="saveCurrentProvidersAsOwnedStandardClient()">Aktuelle Auswahl als „Meine Abos“ (Standard) speichern</button>' +
               '</div>';
             } else if (curTab === "eras") {
               subTitle = "Epochen & Jahrzehnte";
@@ -2575,7 +2601,17 @@
             } else if (curTab === "studios") {
               subTitle = "Studios & Produktion";
               catActiveCount = stCount;
-              subContentHtml = '<div class="direct-filter-grid">' +
+              const isOnlyVipStudioHint = Boolean(s.onlyVipStreams);
+              const hasAnyTmdbSourceStudioSb = Boolean(
+                (typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient()) ||
+                !state._v1OnlyDiscoverMode
+              );
+              const studioModeHintHtml = !hasAnyTmdbSourceStudioSb
+                ? '<div class="sidebar-sub-hint" style="margin-bottom:8px;padding:8px 10px;border-radius:9px;border:1px solid rgba(245,158,11,0.36);background:rgba(245,158,11,0.10);font-size:calc(11.5px * var(--scale-text));line-height:1.4;color:var(--text-main)">Hinweis: Studio-Filter benötigen eine aktive TMDB-Quelle (Server-Key oder lokaler TMDB-Key unter Einstellungen → Erweitert).</div>'
+                : (isOnlyVipStudioHint
+                    ? '<div class="sidebar-sub-hint" style="margin-bottom:8px;padding:8px 10px;border-radius:9px;border:1px solid rgba(16,185,129,0.40);background:rgba(16,185,129,0.10);font-size:calc(11.5px * var(--scale-text));line-height:1.4;color:var(--text-main)">Kombi-Modus aktiv: Studio-Treffer werden live mit deinen verfügbaren VIP-Streams geschnitten.</div>'
+                    : '');
+              subContentHtml = studioModeHintHtml + '<div class="direct-filter-grid">' +
                 STUDIO_OPTIONS_CLIENT.map(st => {
                   const isInc = (s.includedStudios || []).includes(st.id);
                   const isExc = (s.excludedStudios || []).includes(st.id);
@@ -2585,7 +2621,10 @@
             } else if (curTab === "fsk") {
               subTitle = "Altersfreigabe (FSK)";
               catActiveCount = fCount;
-              subContentHtml = '<div class="direct-filter-grid">' +
+              const fskSeriesHintHtml = state.type === "s"
+                ? '<div class="sidebar-sub-hint" style="margin-bottom:8px;padding:8px 10px;border-radius:9px;border:1px solid rgba(56,189,248,0.30);background:rgba(14,165,233,0.09);font-size:calc(11.5px * var(--scale-text));line-height:1.4;color:var(--text-main)">Hinweis für Serien: TMDB liefert bei Serien-Listen keine deutschen FSK-Stufen — der Filter greift dort nur bei Titeln mit lokaler FSK-Angabe.</div>'
+                : '';
+              subContentHtml = fskSeriesHintHtml + '<div class="direct-filter-grid">' +
                 FSK_OPTIONS_CLIENT.map(f => {
                   const isInc = (s.includedFsk || []).includes(f);
                   const isExc = (s.excludedFsk || []).includes(f);

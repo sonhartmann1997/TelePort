@@ -3285,26 +3285,31 @@
           font-size: 16px;
         }
         .ff-controls-grid {
-          display: grid;
-          grid-template-columns: 1fr 1fr;
-          gap: 8px;
+          display: flex;
+          flex-wrap: nowrap;
+          overflow-x: auto;
+          overflow-y: hidden;
+          gap: 6px;
+          scrollbar-width: none;
+          -ms-overflow-style: none;
+          -webkit-overflow-scrolling: touch;
         }
         .ff-controls-grid > select,
         .ff-controls-grid > .btn {
-          width: 100%;
+          width: auto;
+          flex: 0 0 auto;
           min-width: 0;
           min-height: calc(42px * var(--scale-menu));
           height: calc(42px * var(--scale-menu));
           padding-left: 10px;
           padding-right: 10px;
           justify-content: center;
-          overflow: hidden;
-          text-overflow: ellipsis;
+          white-space: nowrap;
         }
         .ff-controls-grid > select {
-          padding-left: calc(24px * var(--scale-menu));
-          padding-right: calc(24px * var(--scale-menu));
-          line-height: normal;
+          padding-left: calc(10px * var(--scale-menu));
+          padding-right: calc(22px * var(--scale-menu));
+          line-height: calc(42px * var(--scale-menu) - 2px);
           text-align: center;
           text-align-last: center;
         }
@@ -3321,7 +3326,7 @@
           font-size: 16px;
           min-height: calc(42px * var(--scale-menu));
           height: calc(42px * var(--scale-menu));
-          line-height: normal;
+          line-height: calc(42px * var(--scale-menu) - 2px);
         }
         .tp-header-vip-badge {
           height: 22px;
@@ -3651,7 +3656,7 @@
           height: calc(44px * var(--scale-menu));
         }
         body:not([data-device="tv"]) :is(.sort-select, .mode-filter-select, .new-filter-select) {
-          line-height: normal;
+          line-height: calc(44px * var(--scale-menu) - 2px);
           padding-top: 0;
           padding-bottom: 0;
         }

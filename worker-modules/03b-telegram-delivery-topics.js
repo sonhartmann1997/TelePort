@@ -2351,6 +2351,10 @@
     excludedStudios: [],
     includedPlatforms: [],
     excludedPlatforms: [],
+    ownedPlatforms: [],
+    ownedPlatformsConfigured: false,
+    ownedVipUnion: false,
+    quickFilterQuality: "",
     showUnreleased: false,
     filtersActive: true,
     uiScale: { all: 100, text: 100, cover: 100, menu: 100 }

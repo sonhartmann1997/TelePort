@@ -2262,6 +2262,27 @@ export class TelePortCatalogSyncEngine {
     let lastTotalEstimate = 0;
     let completedAllDeltaPages = false;
     let hitMaxPages = false;
+    const runStartCursorRev = cursorRev;
+    let totalNewlyAdded = 0;
+    let totalUpdatedExisting = 0;
+
+    const computeSyncPct = (curRevVal: number, curLoadedVal: number): number => {
+      if (isInitialSync) {
+        if (lastTotalEstimate > 0) {
+          return Math.min(99, Math.max(1, Math.round((curLoadedVal / lastTotalEstimate) * 100)));
+        }
+        if (lastHeadRev > 0) {
+          return Math.min(99, Math.max(1, Math.round((curRevVal / lastHeadRev) * 100)));
+        }
+        return Math.min(95, Math.max(5, pageIndex * 15));
+      }
+      if (lastHeadRev > runStartCursorRev) {
+        const span = Math.max(1, lastHeadRev - runStartCursorRev);
+        const done = Math.max(0, curRevVal - runStartCursorRev);
+        return Math.min(99, Math.max(1, Math.round((done / span) * 100)));
+      }
+      return Math.min(95, Math.max(5, pageIndex * 15));
+    };
 
     try {
       while (pageIndex < MAX_PAGES) {
@@ -2408,11 +2429,10 @@ export class TelePortCatalogSyncEngine {
         if (typeof payload.catalog_head_rev === 'number' && Number.isFinite(payload.catalog_head_rev) && payload.catalog_head_rev > 0) {
           lastHeadRev = Math.max(lastHeadRev, payload.catalog_head_rev);
         }
+        // NIEMALS lastHeadRev (Revisionsnummer inkl. 80k+ Quellen-Revisionen!) als Titel-Anzahl verwenden!
         const serverTotalHint = Number(payload.total_count ?? payload.catalog_total ?? 0);
         if (Number.isFinite(serverTotalHint) && serverTotalHint > 0) {
-          lastTotalEstimate = Math.max(lastTotalEstimate, Math.round(serverTotalHint));
-        } else if (lastHeadRev > 0) {
-          lastTotalEstimate = Math.max(lastTotalEstimate, lastHeadRev);
+          lastTotalEstimate = Math.round(serverTotalHint);
         }
 
         const serverEpoch = String(payload.db_epoch_id || headerEpoch || '').trim();
@@ -2575,19 +2595,15 @@ export class TelePortCatalogSyncEngine {
 
           processedInPage++;
           if (processedInPage % 40 === 0 && !abortedByKcommitMismatch) {
-            const estimatedLoaded = this.catalogMap.size + upserts.length;
-            const effectiveTotal = Math.max(estimatedLoaded, lastTotalEstimate, lastHeadRev);
-            const livePct =
-              lastHeadRev > 0
-                ? Math.min(99, Math.max(2, Math.round((pageCursorRev / lastHeadRev) * 100)))
-                : effectiveTotal > 0
-                  ? Math.min(99, Math.max(2, Math.round((estimatedLoaded / effectiveTotal) * 100)))
-                  : Math.min(95, Math.max(5, pageIndex * 15));
+            const estimatedLoaded = isInitialSync ? (this.catalogMap.size + upserts.length) : this.catalogMap.size;
+            const liveUpserted = totalUpserted + upserts.length;
+            const effectiveTotal = lastTotalEstimate > 0 ? Math.max(estimatedLoaded, lastTotalEstimate) : 0;
+            const livePct = computeSyncPct(pageCursorRev, estimatedLoaded);
             this.emitSyncProgress({
               active: true,
               phase: 'decrypting',
-              loadedCount: this.catalogMap.size,
-              upsertedInRun: totalUpserted,
+              loadedCount: estimatedLoaded,
+              upsertedInRun: liveUpserted,
               currentRev: pageCursorRev,
               headRev: lastHeadRev,
               totalEstimate: effectiveTotal,
@@ -2612,7 +2628,7 @@ export class TelePortCatalogSyncEngine {
             upsertedInRun: totalUpserted,
             currentRev: cursorRev,
             headRev: lastHeadRev,
-            totalEstimate: Math.max(this.catalogMap.size, lastTotalEstimate, lastHeadRev),
+            totalEstimate: lastTotalEstimate > 0 ? Math.max(this.catalogMap.size, lastTotalEstimate) : 0,
             percent: 0,
             isInitialSync,
             errorCode: 'GCM_V2_KCOMMIT_MISMATCH',
@@ -2691,6 +2707,8 @@ export class TelePortCatalogSyncEngine {
           await this.storage.applyCatalogBatch(safeUpserts, appliedDeletes);
           // Mutate in-memory catalogMap ONLY after IndexedDB persistence succeeded, in exact same order!
           for (const entry of safeUpserts) {
+            if (this.catalogMap.has(entry.media_id)) totalUpdatedExisting++;
+            else totalNewlyAdded++;
             this.catalogMap.set(entry.media_id, entry);
             totalUpserted++;
           }
@@ -2725,8 +2743,8 @@ export class TelePortCatalogSyncEngine {
             upsertedInRun: totalUpserted,
             currentRev: cursorRev,
             headRev: lastHeadRev,
-            totalEstimate: Math.max(this.catalogMap.size, lastTotalEstimate, lastHeadRev),
-            percent: lastHeadRev > 0 ? Math.min(99, Math.round((cursorRev / lastHeadRev) * 100)) : 0,
+            totalEstimate: lastTotalEstimate > 0 ? Math.max(this.catalogMap.size, lastTotalEstimate) : 0,
+            percent: computeSyncPct(cursorRev, this.catalogMap.size),
             isInitialSync,
             errorCode: 'KEY_ROTATION_PENDING',
             kcommitMismatchCount: 0,
@@ -2810,9 +2828,7 @@ export class TelePortCatalogSyncEngine {
         const doneNow = !hasMore || rows.length === 0;
         const computedPercent = doneNow
           ? 100
-          : lastHeadRev > 0
-            ? Math.min(99, Math.max(5, Math.round((cursorRev / lastHeadRev) * 100)))
-            : Math.min(95, Math.max(10, pageIndex * 15));
+          : computeSyncPct(cursorRev, this.catalogMap.size);
 
         if (!doneNow) {
           await this.setMetaValuesAtomic([
@@ -2821,7 +2837,7 @@ export class TelePortCatalogSyncEngine {
             ['catalog_etag', ''],
             ...(dbEpochId ? ([['db_epoch_id', dbEpochId]] as Array<[string, string]>) : []),
           ]);
-          const effectiveTotal = Math.max(this.catalogMap.size, lastTotalEstimate, lastHeadRev);
+          const effectiveTotal = lastTotalEstimate > 0 ? Math.max(this.catalogMap.size, lastTotalEstimate) : 0;
           this.emitSyncProgress({
             active: true,
             phase: 'decrypting',
@@ -2892,8 +2908,8 @@ export class TelePortCatalogSyncEngine {
             upsertedInRun: totalUpserted,
             currentRev: cursorRev,
             headRev: Math.max(lastHeadRev, cursorRev),
-            totalEstimate: Math.max(this.catalogMap.size, lastTotalEstimate, lastHeadRev, cursorRev),
-            percent: lastHeadRev > 0 ? Math.min(99, Math.round((cursorRev / lastHeadRev) * 100)) : 0,
+            totalEstimate: lastTotalEstimate > 0 ? Math.max(this.catalogMap.size, lastTotalEstimate) : 0,
+            percent: computeSyncPct(cursorRev, this.catalogMap.size),
             isInitialSync,
             errorCode: hitMaxPages ? 'SYNC_MAX_PAGES_REACHED' : 'DECRYPT_INCOMPLETE',
             kcommitMismatchCount: 0,
@@ -2909,7 +2925,7 @@ export class TelePortCatalogSyncEngine {
             upsertedInRun: totalUpserted,
             currentRev: cursorRev,
             headRev: Math.max(lastHeadRev, cursorRev),
-            totalEstimate: Math.max(this.catalogMap.size, lastTotalEstimate, lastHeadRev, cursorRev),
+            totalEstimate: this.catalogMap.size,
             percent: 100,
             isInitialSync,
             errorCode: null,
@@ -2926,6 +2942,8 @@ export class TelePortCatalogSyncEngine {
         epochReset: epochResetOccurred,
         dbEpochId,
         upserted: totalUpserted,
+        newlyAdded: totalNewlyAdded,
+        updatedExisting: totalUpdatedExisting,
         deleted: totalDeleted,
         deletedMediaIds: allDeletedMediaIds,
         totalLocal: this.catalogMap.size,

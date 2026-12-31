@@ -767,6 +767,64 @@ function parseJsonObjectMaybe(raw: unknown, label: string): Record<string, unkno
   throw new Error(`INVALID_OBJECT:${label}`);
 }
 
+function rankSourceResolutionLabel(label: string): number {
+  const s = label.toLowerCase();
+  if (s.includes('2160') || s === '4k' || s.includes('uhd')) return 400;
+  if (s.includes('1080') || s === 'fhd' || s.includes('full hd')) return 300;
+  if (s.includes('720')) return 200;
+  if (s === 'hd') return 180;
+  if (s.includes('576') || s.includes('480') || s.includes('360') || s === 'sd') return 100;
+  return 50;
+}
+
+function extractResolutionsFromSourcesPayload(payload: Record<string, unknown> | null | undefined): string[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const out = new Set<string>();
+  const scanArr = (arr: unknown) => {
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const raw = String(rec.resolution ?? rec.quality ?? '').trim();
+      if (!raw || raw.toLowerCase() === 'unknown') continue;
+      out.add(raw);
+    }
+  };
+  scanArr((payload as { sources?: unknown }).sources);
+  const packed = (payload as { packed_episodes?: unknown }).packed_episodes;
+  if (packed && typeof packed === 'object' && !Array.isArray(packed)) {
+    for (const epArr of Object.values(packed as Record<string, unknown>)) {
+      scanArr(epArr);
+    }
+  }
+  return Array.from(out).sort((a, b) => rankSourceResolutionLabel(b) - rankSourceResolutionLabel(a) || a.localeCompare(b));
+}
+
+function enrichCatalogMetaWithResolutions(metaObj: Record<string, unknown>, resolutions: string[]): void {
+  if (!metaObj || resolutions.length === 0) return;
+  const existing = new Set<string>();
+  if (typeof metaObj.resolution === 'string' && metaObj.resolution.trim()) existing.add(metaObj.resolution.trim());
+  if (Array.isArray(metaObj.resolutions)) {
+    for (const r of metaObj.resolutions) {
+      const s = String(r || '').trim();
+      if (s) existing.add(s);
+    }
+  }
+  for (const r of resolutions) {
+    const s = String(r || '').trim();
+    if (s) existing.add(s);
+  }
+  const merged = Array.from(existing).sort((a, b) => rankSourceResolutionLabel(b) - rankSourceResolutionLabel(a) || a.localeCompare(b));
+  if (merged.length === 0) return;
+  metaObj.resolutions = merged;
+  if (!metaObj.resolution || typeof metaObj.resolution !== 'string' || !metaObj.resolution.trim()) {
+    metaObj.resolution = merged[0];
+  }
+  if (merged.some((r) => /(?:2160|4k|uhd)/i.test(r))) {
+    metaObj.is_4k = true;
+  }
+}
+
 export function normalizeRecord(
   raw: Record<string, unknown>,
   sanitizer: MediaIdSanitizer,
@@ -878,6 +936,9 @@ export function normalizeRecord(
         sources: rawSourcesField,
       };
       validateSourceNestedIds(payload, `record[${recordIndex}]`);
+      if (isDeleted === 0) {
+        enrichCatalogMetaWithResolutions(catalog.meta, extractResolutionsFromSourcesPayload(payload));
+      }
       sourcesOut.push({
         mediaId,
         tmdbId,
@@ -894,6 +955,9 @@ export function normalizeRecord(
         const season = parseNonNegSafeInt(parsedPayload.season ?? raw.season, 0, `record[${recordIndex}].season`);
         const episode = parseNonNegSafeInt(parsedPayload.episode ?? raw.episode, 0, `record[${recordIndex}].episode`);
         validateSourceNestedIds(parsedPayload, `record[${recordIndex}]`);
+        if (isDeleted === 0) {
+          enrichCatalogMetaWithResolutions(catalog.meta, extractResolutionsFromSourcesPayload(parsedPayload));
+        }
         sourcesOut.push({
           mediaId,
           tmdbId,
@@ -1920,44 +1984,72 @@ function buildZkSourceAllowlistSqlStatements(
   return stmts;
 }
 
+  const emitCatalogRow = async (catRow: NormalizedCatalogRow) => {
+    const stateKey = `cat:${catRow.mediaId}`;
+    if (seenStateKeys) seenStateKeys.add(stateKey);
+    const rowHash = deltaState
+      ? computeLocalDeltaHash({
+          kv: opts.keyVersion,
+          tmdbId: catRow.tmdbId,
+          mediaType: catRow.mediaType,
+          isDeleted: catRow.isDeleted,
+          meta: catRow.meta,
+        })
+      : '';
+    if (deltaState && deltaState.entries[stateKey] === rowHash) {
+      skippedUnchangedRows++;
+    } else {
+      const rev = nextRevision++;
+      const aad = buildCatalogAadV2(catRow.mediaId, opts.keyVersion, rev);
+      const encMeta = opts.dryRun
+        ? 'A'.repeat(1420) // deterministic 1-KiB-bucket envelope size estimate for dry-run chunk estimation
+        : await encryptGcmV2Envelope(
+            JSON.stringify(catRow.meta),
+            appKey!,
+            aad,
+            BUCKET_SIZE_CATALOG
+          );
+      pushCatalogTuple(buildCatalogValuesTuple(catRow, rev, opts.keyVersion, encMeta), stateKey);
+      catalogRows++;
+      uniqueCatalogKeys.add(catRow.mediaId);
+      if (deltaState) deltaState.entries[stateKey] = rowHash;
+    }
+  };
+
+  // Buffer TV catalog rows that don't yet carry meta.resolutions so separate episode source lines can enrich them before encryption
+  const pendingTvCatalogRows = new Map<string, NormalizedCatalogRow>();
+  const tvResolutionsByMediaId = new Map<string, Set<string>>();
+
   try {
     for await (const rawRecord of streamInputRecords(inputPath, resolvedFormat, opts.sqliteTable)) {
       const normalized = normalizeRecord(rawRecord, sanitizer, nowMs, totalInputRecords);
       totalInputRecords++;
 
       if (normalized.catalog) {
-        const stateKey = `cat:${normalized.catalog.mediaId}`;
-        if (seenStateKeys) seenStateKeys.add(stateKey);
-        const rowHash = deltaState
-          ? computeLocalDeltaHash({
-              kv: opts.keyVersion,
-              tmdbId: normalized.catalog.tmdbId,
-              mediaType: normalized.catalog.mediaType,
-              isDeleted: normalized.catalog.isDeleted,
-              meta: normalized.catalog.meta,
-            })
-          : '';
-        if (deltaState && deltaState.entries[stateKey] === rowHash) {
-          skippedUnchangedRows++;
+        const isUnenrichedTv =
+          normalized.catalog.mediaType === 'tv' &&
+          normalized.catalog.isDeleted === 0 &&
+          !normalized.catalog.meta.resolution &&
+          !Array.isArray(normalized.catalog.meta.resolutions);
+        if (isUnenrichedTv) {
+          pendingTvCatalogRows.set(normalized.catalog.mediaId, normalized.catalog);
         } else {
-          const rev = nextRevision++;
-          const aad = buildCatalogAadV2(normalized.catalog.mediaId, opts.keyVersion, rev);
-          const encMeta = opts.dryRun
-            ? 'A'.repeat(1420) // deterministic 1-KiB-bucket envelope size estimate for dry-run chunk estimation
-            : await encryptGcmV2Envelope(
-                JSON.stringify(normalized.catalog.meta),
-                appKey!,
-                aad,
-                BUCKET_SIZE_CATALOG
-              );
-          pushCatalogTuple(buildCatalogValuesTuple(normalized.catalog, rev, opts.keyVersion, encMeta), stateKey);
-          catalogRows++;
-          uniqueCatalogKeys.add(normalized.catalog.mediaId);
-          if (deltaState) deltaState.entries[stateKey] = rowHash;
+          await emitCatalogRow(normalized.catalog);
         }
       }
 
       for (const srcRow of normalized.sources) {
+        if (srcRow.isDeleted === 0) {
+          const srcRes = extractResolutionsFromSourcesPayload(srcRow.sourcesPayload);
+          if (srcRes.length > 0 && (srcRow.mediaId.startsWith('tv_') || pendingTvCatalogRows.has(srcRow.mediaId))) {
+            let rSet = tvResolutionsByMediaId.get(srcRow.mediaId);
+            if (!rSet) {
+              rSet = new Set<string>();
+              tvResolutionsByMediaId.set(srcRow.mediaId, rSet);
+            }
+            for (const r of srcRes) rSet.add(r);
+          }
+        }
         if (srcRow.isDeleted === 0 && needsFullZkAllowlistSeed) {
           collectCanonicalChannelIds(srcRow.sourcesPayload, discoveredStorageChannels);
           collectZkAllowlistSourceRefs(srcRow.sourcesPayload, discoveredZkSourceRefs);
@@ -2085,6 +2177,17 @@ function buildZkSourceAllowlistSqlStatements(
         sourcesPayload: packedPayload,
       });
     }
+
+    // Flush deferred TV catalog rows with aggregated source resolutions (4K / 1080p / 720p / 480p)
+    for (const [tvMid, tvCatRow] of pendingTvCatalogRows.entries()) {
+      const rSet = tvResolutionsByMediaId.get(tvMid);
+      if (rSet && rSet.size > 0) {
+        enrichCatalogMetaWithResolutions(tvCatRow.meta, Array.from(rSet));
+      }
+      await emitCatalogRow(tvCatRow);
+    }
+    pendingTvCatalogRows.clear();
+    tvResolutionsByMediaId.clear();
 
     flushCatalogBatch();
     flushSourcesBatch();

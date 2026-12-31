@@ -471,6 +471,7 @@
         if (typeof cancelPendingLiveSearchClient === "function") cancelPendingLiveSearchClient();
         state.isSearchMode = false;
         state.searchQuery = "";
+        state._searchFallbackBannerText = "";
         state.filtersCollapsedInSearch = false;
         state.currentView = "discover";
         if (typeof updateFloatingImportStatusBarDom === "function") updateFloatingImportStatusBarDom();
@@ -519,6 +520,7 @@
         state.history = [];
         state.isSearchMode = false;
         state.searchQuery = "";
+        state._searchFallbackBannerText = "";
         state.openFilterDropdown = null;
         state.filtersCollapsedInSearch = false;
         state.currentView = "discover";
@@ -528,18 +530,28 @@
         state.currentCompanyId = null;
         state.currentCompanyName = "";
         state.genreId = "all";
+        const preservedOwned = typeof getOwnedPlatformsClient === "function" ? getOwnedPlatformsClient() : [];
+        const wasOwnedCfg = typeof isOwnedPlatformsConfiguredClient === "function" ? isOwnedPlatformsConfiguredClient() : false;
+        window._tpProviderExplicitOverride = false;
         state.settings = {
           includedGenres: [], excludedGenres: [],
           includedPlatforms: [], excludedPlatforms: [],
+          ownedPlatforms: preservedOwned.slice(),
+          ownedPlatformsConfigured: wasOwnedCfg,
+          ownedVipUnion: false,
           includedEras: [], excludedEras: [],
           includedStudios: [], excludedStudios: [],
           includedFsk: [], excludedFsk: [],
           showUnreleased: false,
           onlyVipStreams: false,
           quickFilter4k: false,
+          quickFilterQuality: "",
           quickFilterDe: false,
           filtersActive: true
         };
+        if (preservedOwned.length > 0 && typeof applyOwnedPlatformsSelectionToSettingsClient === "function") {
+          applyOwnedPlatformsSelectionToSettingsClient(preservedOwned, state.settings);
+        }
         const inp = document.getElementById("searchInput");
         if (inp) inp.value = "";
         updateSearchClearBtnVisibility();
@@ -690,6 +702,7 @@
 
         state.searchMatchedStudios = [];
         state.searchEntitiesExpanded = false;
+        state._searchFallbackBannerText = "";
         document.body.classList.remove("search-active-dim");
         closeAutocomplete();
         if (state.isSearchMode) {
@@ -2040,6 +2053,8 @@
         if (wasNonDiscoverView || !state.isSearchMode) {
           state.sort = "default";
         }
+        if (typeof catalogViewReqSeq === "number") ++catalogViewReqSeq;
+        if (typeof abortStaleCatalogViewRequestClient === "function") abortStaleCatalogViewRequestClient(true);
         state.isSearchMode = true;
         window._tpSwrLocalBootRendered = false;
         state.searchQuery = q;
@@ -2090,7 +2105,82 @@
           (document.body && document.body.dataset && document.body.dataset.device === "tv") ||
           (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())
         );
-        // ZERO-LEAK-DATENSCHUTZ: Wenn der lokale E2E-Katalog entschlüsselt vorliegt, wird JEDE Suche zu 100 % lokal beantwortet (180ms Debounce, 0 Worker- & 0 TMDB-Anfragen!)
+        // Simultan-Live-Suche: wenn Streaming-Anbieter (z. B. Netflix/Meine Abos) oder Studios aktiv sind UND ein lokaler TMDB-Key bereitliegt,
+        // suche simultan über TMDB + DE-Anbieter-Check + lokale Stream-Filter (VIP/Qualität/DE) inkl. Fallback!
+        const sLive = (!state.bypassFilters && state.settings && state.settings.filtersActive !== false) ? state.settings : null;
+        const hasProviderOrStudioLive = Boolean(
+          sLive && (
+            (Array.isArray(sLive.includedPlatforms) && sLive.includedPlatforms.length > 0) ||
+            (Array.isArray(sLive.excludedPlatforms) && sLive.excludedPlatforms.length > 0) ||
+            (Array.isArray(sLive.includedStudios) && sLive.includedStudios.length > 0) ||
+            (Array.isArray(sLive.excludedStudios) && sLive.excludedStudios.length > 0)
+          )
+        );
+        const hasLocalTmdbForLive = Boolean(
+          typeof hasLocalTmdbApiKeyClient === "function" &&
+          hasLocalTmdbApiKeyClient() &&
+          typeof fetchLocalTmdbSearchFallbackClient === "function"
+        );
+        const activeQualityLive = typeof getActiveQuickQualityClient === "function"
+          ? getActiveQuickQualityClient(state.settings)
+          : ((state.settings && state.settings.quickFilter4k) ? "4k" : "");
+        const qfSig = [
+          state.settings && state.settings.onlyVipStreams ? "v1" : "v0",
+          state.settings && state.settings.ownedVipUnion ? "u1" : "u0",
+          activeQualityLive || "q0",
+          state.settings && state.settings.quickFilterDe ? "de1" : "de0",
+          hasProviderOrStudioLive ? ("p:" + ((sLive.includedPlatforms || []).join(",")) + "|s:" + ((sLive.includedStudios || []).join(","))) : "p0"
+        ].join("_");
+
+        if (hasProviderOrStudioLive && hasLocalTmdbForLive) {
+          const liveProvKey = "tmdbprov::" + String(state.searchScope || "all") + "::" + String(state.genreId || "all") + "::" + qfSig + "::" + q.toLowerCase();
+          if (acBoxOpenNow && lastLiveAutocompleteAppliedKey === liveProvKey) return;
+          const myProvSeq = ++liveSearchReqSeq;
+          liveSearchDebounceTimer = setTimeout(async () => {
+            if (mySearchGen !== _tpLocalSearchGen || myProvSeq !== liveSearchReqSeq) return;
+            const curInp = document.getElementById("searchInput");
+            const curVal = curInp ? normalizeSearchQueryTextClient(curInp.value) : "";
+            if (curVal !== q) return;
+            try {
+              const provRes = await fetchLocalTmdbSearchFallbackClient(q, state.searchScope || "all", 1, {
+                applyUserFilters: true,
+                bypassFilters: Boolean(state.bypassFilters),
+                sort: state.sort || "default"
+              });
+              if (mySearchGen !== _tpLocalSearchGen || myProvSeq !== liveSearchReqSeq) return;
+              if (provRes && provRes.ok !== false) {
+                state._v1OnlySearchMode = false;
+                state._searchFallbackBannerText = provRes._providerFallbackUsed
+                  ? ('0 Treffer bei ' + String(provRes._providerFallbackLabel || 'deinen Abos') + ' für „' + q + '“ – zeige passende Treffer aus allen Anbietern (Fallback).')
+                  : '';
+                lastLiveAutocompleteAppliedKey = liveProvKey;
+                updateSearchInstantHitCountClient(provRes.totalResults || (provRes.items ? provRes.items.length : 0), true);
+                applyLiveSearchResultClient(q, { ...provRes, _alreadyStrictLocalV1: true });
+                return;
+              }
+            } catch (_liveProvErr) {}
+            // Fallback auf lokalen Katalog, falls TMDB nicht erreichbar
+            const fallbackPage = typeof window.getPaginatedTelePortV1SearchPageClient === "function"
+              ? window.getPaginatedTelePortV1SearchPageClient(q, state.searchScope || "all", state.sort || "default", Boolean(state.bypassFilters), 1, 40)
+              : { items: [], totalResults: 0, totalPages: 1, hasMore: false };
+            if (mySearchGen !== _tpLocalSearchGen || myProvSeq !== liveSearchReqSeq) return;
+            state._v1OnlySearchMode = true;
+            state._searchFallbackBannerText = 'Anbieter-Prüfung nicht erreichbar – zeige lokale Katalog-Treffer als Fallback.';
+            updateSearchInstantHitCountClient(fallbackPage.totalResults, true);
+            applyLiveSearchResultClient(q, {
+              ok: true,
+              items: Array.isArray(fallbackPage.items) ? fallbackPage.items : [],
+              collections: [], universes: [], persons: [], studios: [],
+              totalPages: Math.max(1, Number(fallbackPage.totalPages) || 1),
+              totalResults: Number(fallbackPage.totalResults) || 0,
+              hasMore: Boolean(fallbackPage.hasMore),
+              _alreadyStrictLocalV1: true
+            });
+          }, isTvSearchLive ? 520 : 320);
+          return;
+        }
+
+        // ZERO-LEAK-DATENSCHUTZ: Ohne Anbieter/Studio-Filter wird bei entschlüsseltem lokalem E2E-Katalog sofort lokal gesucht (+ TMDB-Fallback bei 0 Treffern)
         const hasStrictLocalCatalogLive = Boolean(
           typeof isStrictLocalCatalogSearchActiveClient === "function"
             ? isStrictLocalCatalogSearchActiveClient()
@@ -2103,17 +2193,12 @@
           const localChunkSize = (typeof TP_CATALOG_RENDER_CHUNK_SIZE === "number" && TP_CATALOG_RENDER_CHUNK_SIZE > 0)
             ? TP_CATALOG_RENDER_CHUNK_SIZE
             : 40;
-          const qfSig = [
-            state.settings && state.settings.onlyVipStreams ? "v1" : "v0",
-            state.settings && state.settings.quickFilter4k ? "4k1" : "4k0",
-            state.settings && state.settings.quickFilterDe ? "de1" : "de0"
-          ].join("_");
           const strictLocalKey = "strictv1::" + String(state.searchScope || "all") + "::" + String(state.genreId || "all") + "::" + qfSig + "::" + q.toLowerCase();
           if (acBoxOpenNow && lastLiveAutocompleteAppliedKey === strictLocalKey) {
             return;
           }
           const myStrictLocalSeq = ++liveSearchReqSeq;
-          liveSearchDebounceTimer = setTimeout(() => {
+          liveSearchDebounceTimer = setTimeout(async () => {
             if (mySearchGen !== _tpLocalSearchGen || myStrictLocalSeq !== liveSearchReqSeq) return;
             const curInp = document.getElementById("searchInput");
             const curVal = curInp ? normalizeSearchQueryTextClient(curInp.value) : "";
@@ -2122,7 +2207,31 @@
               ? window.getPaginatedTelePortV1SearchPageClient(q, state.searchScope || "all", state.sort || "default", Boolean(state.bypassFilters), 1, localChunkSize)
               : { items: [], totalResults: 0, totalPages: 1, hasMore: false };
             if (mySearchGen !== _tpLocalSearchGen || myStrictLocalSeq !== liveSearchReqSeq) return;
+            const isOnlyVipLiveZero = Boolean(state.settings && state.settings.onlyVipStreams);
+            const hasExplicitQualOrDeLive = Boolean(activeQualityLive || (state.settings && state.settings.quickFilterDe));
+            if (localPageRes.totalResults === 0 && !hasExplicitQualOrDeLive && hasLocalTmdbForLive) {
+              try {
+                const fbRes = await fetchLocalTmdbSearchFallbackClient(q, state.searchScope || "all", 1, {
+                  applyUserFilters: true,
+                  bypassFilters: Boolean(state.bypassFilters),
+                  ignoreOnlyVip: isOnlyVipLiveZero,
+                  sort: state.sort || "default"
+                });
+                if (mySearchGen !== _tpLocalSearchGen || myStrictLocalSeq !== liveSearchReqSeq) return;
+                if (fbRes && fbRes.ok !== false && Array.isArray(fbRes.items) && fbRes.items.length > 0) {
+                  state._v1OnlySearchMode = false;
+                  state._searchFallbackBannerText = isOnlyVipLiveZero
+                    ? ('0 Treffer in deinem VIP-Katalog für „' + q + '“ – zeige passende Treffer aus allen Anbietern (Fallback).')
+                    : '';
+                  lastLiveAutocompleteAppliedKey = strictLocalKey;
+                  updateSearchInstantHitCountClient(fbRes.totalResults || fbRes.items.length, true);
+                  applyLiveSearchResultClient(q, { ...fbRes, _alreadyStrictLocalV1: true });
+                  return;
+                }
+              } catch (_liveFbErr) {}
+            }
             state._v1OnlySearchMode = true;
+            state._searchFallbackBannerText = "";
             lastLiveAutocompleteAppliedKey = strictLocalKey;
             const strictLocalRes = {
               ok: true,
@@ -2224,9 +2333,16 @@
               );
             };
             try {
-              const localRes = await fetchLocalTmdbSearchFallbackClient(q, state.searchScope || "all", 1);
+              const localRes = await fetchLocalTmdbSearchFallbackClient(q, state.searchScope || "all", 1, {
+                applyUserFilters: true,
+                bypassFilters: Boolean(state.bypassFilters),
+                sort: state.sort || "default"
+              });
               if (!isOfflineQueryStillCurrent()) return;
               if (localRes && localRes.ok !== false) {
+                state._searchFallbackBannerText = localRes._providerFallbackUsed
+                  ? ('0 Treffer bei ' + String(localRes._providerFallbackLabel || 'deinen Abos') + ' für „' + q + '“ – zeige passende Treffer aus allen Anbietern (Fallback).')
+                  : '';
                 if (liveAutocompleteCache.has(localCacheKey)) {
                   liveAutocompleteCache.delete(localCacheKey);
                 } else if (liveAutocompleteCache.size >= LIVE_AUTOCOMPLETE_CACHE_MAX) {
@@ -2309,9 +2425,16 @@
             if (!isLiveQueryStillCurrent()) return;
             if (hasLocalTmdbLiveInput) {
               try {
-                const localRes = await fetchLocalTmdbSearchFallbackClient(q, state.searchScope || "all", 1);
+                const localRes = await fetchLocalTmdbSearchFallbackClient(q, state.searchScope || "all", 1, {
+                  applyUserFilters: true,
+                  bypassFilters: Boolean(state.bypassFilters),
+                  sort: state.sort || "default"
+                });
                 if (!isLiveQueryStillCurrent()) return;
                 if (localRes && localRes.ok !== false) {
+                  state._searchFallbackBannerText = localRes._providerFallbackUsed
+                    ? ('0 Treffer bei ' + String(localRes._providerFallbackLabel || 'deinen Abos') + ' für „' + q + '“ – zeige passende Treffer aus allen Anbietern (Fallback).')
+                    : '';
                   if (liveAutocompleteCache.has(cacheKey)) {
                     liveAutocompleteCache.delete(cacheKey);
                   } else if (liveAutocompleteCache.size >= LIVE_AUTOCOMPLETE_CACHE_MAX) {

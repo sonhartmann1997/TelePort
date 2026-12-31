@@ -2362,6 +2362,133 @@
         };
       }
 
+      async function fetchLocalTmdbDiscoverIntersectedWithV1Client(typeCode, genreId, mode, sort, startUiPage, companyId, bypassFilters, localFilterOpts) {
+        const tc = typeCode === "s" ? "s" : "m";
+        const startP = Math.max(1, Number(startUiPage) || 1);
+        const maxBatches = 5;
+        const targetMatches = 24;
+        const collected = [];
+        const seenIds = new Set();
+        let scanPage = startP;
+        let lastTotalPages = 1;
+        let reachedEnd = false;
+
+        for (let b = 0; b < maxBatches; b++) {
+          const pageRes = await fetchLocalTmdbDiscoverFallbackClient(tc, genreId, mode, sort, scanPage, companyId, bypassFilters);
+          if (!pageRes || pageRes.ok === false || !Array.isArray(pageRes.items)) {
+            if (b === 0) return null;
+            reachedEnd = true;
+            break;
+          }
+          lastTotalPages = Math.max(1, Number(pageRes.totalPages || 1));
+          for (let i = 0; i < pageRes.items.length; i++) {
+            const it = pageRes.items[i];
+            if (!it || !it.id || seenIds.has(it.id)) continue;
+            const matched = typeof doesItemMatchLocalStreamFiltersClient === "function"
+              ? doesItemMatchLocalStreamFiltersClient(it, tc, localFilterOpts)
+              : null;
+            if (matched) {
+              seenIds.add(it.id);
+              collected.push(matched);
+            }
+          }
+          scanPage += 1;
+          if (!pageRes.hasMore || scanPage > lastTotalPages || pageRes.items.length === 0) {
+            reachedEnd = true;
+            break;
+          }
+          if (collected.length >= targetMatches) break;
+        }
+
+        return {
+          ok: true,
+          _fromLocalTmdbFallback: true,
+          _isIntersectionResult: true,
+          _nextScanUiPage: scanPage,
+          items: collected,
+          totalPages: reachedEnd ? Math.max(1, startP) : Math.max(startP + 1, lastTotalPages),
+          totalResults: collected.length,
+          hasMore: !reachedEnd && scanPage <= lastTotalPages
+        };
+      }
+      window.fetchLocalTmdbDiscoverIntersectedWithV1Client = fetchLocalTmdbDiscoverIntersectedWithV1Client;
+
+      const _tpLocalTmdbProvMetaCache = new Map();
+
+      async function fetchLocalTmdbProviderAndStudioMetaClient(tc, tmdbId, needsStudios) {
+        const numId = Number(tmdbId);
+        if (!Number.isInteger(numId) || numId <= 0) return null;
+        const typeKey = tc === "s" ? "s" : "m";
+        const wantStudios = Boolean(needsStudios);
+        const cacheKey = typeKey + "_" + numId;
+        const cached = _tpLocalTmdbProvMetaCache.get(cacheKey);
+        if (cached && (Date.now() - cached.ts) < 30 * 60 * 1000 && (!wantStudios || cached.hasStudios)) {
+          return cached.data;
+        }
+        const pathType = typeKey === "s" ? "tv" : "movie";
+        const providerIds = new Set();
+        const companyIds = new Set();
+        const addProvList = (arr) => {
+          if (!Array.isArray(arr)) return;
+          for (let i = 0; i < arr.length; i++) {
+            const pid = Number(arr[i] && arr[i].provider_id);
+            if (Number.isFinite(pid) && pid > 0) providerIds.add(pid);
+          }
+        };
+
+        if (!wantStudios) {
+          // Direkt-Endpunkt /movie|tv/{id}/watch/providers (klein, blitzschnell, 100% eindeutig ohne append_to_response-Encoding)
+          const wp = await tpDirectTmdbFetchJsonClient("/" + pathType + "/" + numId + "/watch/providers", {}, {
+            ttlMs: 30 * 60 * 1000
+          }).catch(() => null);
+          if (!wp || typeof wp !== "object") return null;
+          const deProv = wp.results && wp.results.DE ? wp.results.DE : null;
+          if (deProv) {
+            addProvList(deProv.flatrate);
+            addProvList(deProv.free);
+            addProvList(deProv.ads);
+          }
+        } else {
+          const det = await tpDirectTmdbFetchJsonClient("/" + pathType + "/" + numId, {
+            language: "de-DE",
+            append_to_response: "watch/providers"
+          }, { ttlMs: 30 * 60 * 1000 }).catch(() => null);
+          if (!det || typeof det !== "object") return null;
+          const deProv = det["watch/providers"] && det["watch/providers"].results && det["watch/providers"].results.DE
+            ? det["watch/providers"].results.DE
+            : null;
+          if (deProv) {
+            addProvList(deProv.flatrate);
+            addProvList(deProv.free);
+            addProvList(deProv.ads);
+          }
+          if (Array.isArray(det.production_companies)) {
+            for (let i = 0; i < det.production_companies.length; i++) {
+              const cid = Number(det.production_companies[i] && det.production_companies[i].id);
+              if (Number.isFinite(cid) && cid > 0) companyIds.add(cid);
+            }
+          }
+          if (Array.isArray(det.networks)) {
+            for (let i = 0; i < det.networks.length; i++) {
+              const nid = Number(det.networks[i] && det.networks[i].id);
+              if (Number.isFinite(nid) && nid > 0) companyIds.add(nid);
+            }
+          }
+        }
+
+        const metaOut = {
+          providerIds: Array.from(providerIds),
+          companyIds: Array.from(companyIds)
+        };
+        if (_tpLocalTmdbProvMetaCache.size > 400) {
+          const oldest = _tpLocalTmdbProvMetaCache.keys().next().value;
+          if (oldest !== undefined) _tpLocalTmdbProvMetaCache.delete(oldest);
+        }
+        _tpLocalTmdbProvMetaCache.set(cacheKey, { ts: Date.now(), hasStudios: wantStudios, data: metaOut });
+        return metaOut;
+      }
+      window.fetchLocalTmdbProviderAndStudioMetaClient = fetchLocalTmdbProviderAndStudioMetaClient;
+
       async function fetchLocalTmdbSearchFallbackClient(query, scope, pageNum, opts) {
         const cleanQ = String(query || "").trim();
         if (!cleanQ) return null;
@@ -2467,6 +2594,9 @@
         }
 
         let filteredOutCount = 0;
+        let providerFallbackUsed = false;
+        let providerFallbackLabel = "";
+        let appliedStrictSearchFilter = false;
         const applyUserFilters = Boolean(opts && opts.applyUserFilters);
         const bypassFilters = Boolean(opts && opts.bypassFilters);
         if (applyUserFilters && !bypassFilters && items.length > 0 && state && state.settings && typeof state.settings === "object") {
@@ -2528,6 +2658,95 @@
             }
             return true;
           });
+
+          // Lokale Stream-Filter (VIP / Qualität / DE) vorab anwenden, damit wir nur relevante Kandidaten auf Anbieter prüfen
+          const activeQualitySrch = typeof getActiveQuickQualityClient === "function" ? getActiveQuickQualityClient(s) : (s.quickFilter4k ? "4k" : "");
+          const ignoreOnlyVipOpt = Boolean(opts && opts.ignoreOnlyVip);
+          const effectiveOnlyVipSrch = Boolean(!ignoreOnlyVipOpt && s.onlyVipStreams);
+          const hasLocalStreamSrch = Boolean(effectiveOnlyVipSrch || activeQualitySrch || s.quickFilterDe);
+          if (hasLocalStreamSrch) appliedStrictSearchFilter = true;
+          if (hasLocalStreamSrch && items.length > 0 && typeof doesItemMatchLocalStreamFiltersClient === "function") {
+            const matchedLocal = [];
+            for (let i = 0; i < items.length; i++) {
+              const m = doesItemMatchLocalStreamFiltersClient(items[i], items[i].typeCode || fallbackTc, {
+                requireVip: true,
+                quality: activeQualitySrch,
+                onlyDe: Boolean(s.quickFilterDe)
+              });
+              if (m) matchedLocal.push(m);
+            }
+            items = matchedLocal;
+          }
+
+          // Simultan-Prüfung für Streaming-Anbieter (z. B. Netflix / Disney+, oder Meine Abos: VIP ODER Netflix) & Studios inkl. Fallback
+          const normPlat = (v) => (typeof normalizePlatformIdClient === "function" ? normalizePlatformIdClient(v) : String(v || "").trim().toLowerCase());
+          const incPlats = filtersOn && Array.isArray(s.includedPlatforms) ? Array.from(new Set(s.includedPlatforms.map(normPlat).filter(Boolean))) : [];
+          const excPlats = filtersOn && Array.isArray(s.excludedPlatforms) ? Array.from(new Set(s.excludedPlatforms.map(normPlat).filter(Boolean))) : [];
+          const incStudios = filtersOn && Array.isArray(s.includedStudios) ? s.includedStudios.filter(Boolean) : [];
+          const excStudios = filtersOn && Array.isArray(s.excludedStudios) ? s.excludedStudios.filter(Boolean) : [];
+          const needsStudiosCheck = incStudios.length > 0 || excStudios.length > 0;
+          const needsProvCheck = incPlats.length > 0 || excPlats.length > 0 || needsStudiosCheck;
+          const allowVipUnionMatch = Boolean(s.ownedVipUnion && !hasLocalStreamSrch && incPlats.length > 0);
+          if (needsProvCheck) appliedStrictSearchFilter = true;
+
+          if (needsProvCheck && items.length > 0) {
+            const incProvIds = new Set();
+            const excProvIds = new Set();
+            if (Array.isArray(PLATFORM_OPTIONS_CLIENT)) {
+              PLATFORM_OPTIONS_CLIENT.forEach(pl => {
+                if (!pl || !Array.isArray(pl.providerIds)) return;
+                if (incPlats.includes(pl.id)) pl.providerIds.forEach(pid => incProvIds.add(Number(pid)));
+                if (excPlats.includes(pl.id)) pl.providerIds.forEach(pid => excProvIds.add(Number(pid)));
+              });
+            }
+            const incCompIds = new Set();
+            const excCompIds = new Set();
+            if (Array.isArray(STUDIO_OPTIONS_CLIENT)) {
+              STUDIO_OPTIONS_CLIENT.forEach(st => {
+                if (!st || !Array.isArray(st.companyIds)) return;
+                if (incStudios.includes(st.id)) st.companyIds.forEach(cid => incCompIds.add(Number(cid)));
+                if (excStudios.includes(st.id)) st.companyIds.forEach(cid => excCompIds.add(Number(cid)));
+              });
+            }
+
+            const preProviderItems = items.slice();
+            const toVerify = preProviderItems.slice(0, 18);
+            const verifiedItems = [];
+            for (let offset = 0; offset < toVerify.length; offset += 6) {
+              const chunk = toVerify.slice(offset, offset + 6);
+              const metas = await Promise.all(
+                chunk.map(it => fetchLocalTmdbProviderAndStudioMetaClient(it.typeCode || fallbackTc, it.id, needsStudiosCheck))
+              );
+              for (let j = 0; j < chunk.length; j++) {
+                const it = chunk[j];
+                const meta = metas[j];
+                const pIds = (meta && Array.isArray(meta.providerIds)) ? meta.providerIds : [];
+                const cIds = (meta && Array.isArray(meta.companyIds)) ? meta.companyIds : [];
+                if (excProvIds.size > 0 && pIds.some(pid => excProvIds.has(Number(pid)))) continue;
+                if (incCompIds.size > 0 && !cIds.some(cid => incCompIds.has(Number(cid)))) continue;
+                if (excCompIds.size > 0 && cIds.some(cid => excCompIds.has(Number(cid)))) continue;
+                const matchedProvider = incProvIds.size === 0 || pIds.some(pid => incProvIds.has(Number(pid)));
+                const matchedVipUnion = allowVipUnionMatch && typeof doesItemMatchLocalStreamFiltersClient === "function"
+                  ? Boolean(doesItemMatchLocalStreamFiltersClient(it, it.typeCode || fallbackTc, { requireVip: true }))
+                  : false;
+                if (!matchedProvider && !matchedVipUnion) continue;
+                verifiedItems.push(it);
+              }
+            }
+            if (verifiedItems.length > 0) {
+              items = verifiedItems;
+            } else if (preProviderItems.length > 0 && incPlats.length > 0 && !(opts && opts.noProviderFallback)) {
+              // Sauberer Fallback: Wenn der Titel z. B. nicht bei Netflix/Meine Abos verfügbar ist, trotzdem Treffer anzeigen + transparenten Hinweis einblenden
+              providerFallbackUsed = true;
+              const platNames = incPlats
+                .map(id => (typeof getPlatformDisplayLabelClient === "function" ? getPlatformDisplayLabelClient(id) : id))
+                .join(", ");
+              providerFallbackLabel = allowVipUnionMatch ? ("VIP-Katalog, " + platNames) : platNames;
+              items = preProviderItems;
+            } else {
+              items = verifiedItems;
+            }
+          }
           filteredOutCount = Math.max(0, beforeLen - items.length);
         }
 
@@ -2548,18 +2767,26 @@
         }
 
         const totalPages = Math.min(500, Math.max(1, Number(data.total_pages || 1)));
+        const effectiveTotalResults = (providerFallbackUsed || appliedStrictSearchFilter)
+          ? items.length
+          : Number(data.total_results || items.length);
+        const effectiveTotalPages = providerFallbackUsed
+          ? 1
+          : (appliedStrictSearchFilter ? (p < totalPages && items.length > 0 ? Math.min(totalPages, p + 1) : p) : totalPages);
         return {
           ok: true,
           _fromLocalTmdbFallback: true,
+          _providerFallbackUsed: providerFallbackUsed,
+          _providerFallbackLabel: providerFallbackLabel,
           items,
           persons: persons.slice(0, 6),
           collections: [],
           universes: [],
           studios: [],
           filteredOutCount,
-          totalPages,
-          totalResults: Number(data.total_results || items.length),
-          hasMore: p < totalPages
+          totalPages: effectiveTotalPages,
+          totalResults: effectiveTotalResults,
+          hasMore: !providerFallbackUsed && p < effectiveTotalPages
         };
       }
 

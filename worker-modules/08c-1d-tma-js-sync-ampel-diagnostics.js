@@ -76,23 +76,33 @@
 
       function formatTeleportCatalogSyncProgressDisplayClient(progress) {
         const loadedCount = Math.max(0, Number((progress && progress.loadedCount) || 0));
-        const headRev = Math.max(0, Number((progress && progress.headRev) || 0));
-        const totalEstimate = Math.max(loadedCount, Number((progress && progress.totalEstimate) || 0), headRev);
+        const upsertedInRun = Math.max(0, Number((progress && progress.upsertedInRun) || 0));
+        // NIEMALS headRev (Revisionsnummer inkl. Quellen-Revisionen!) als Titel-Gesamtanzahl anzeigen!
+        const rawTotalEstimate = Math.max(0, Number((progress && progress.totalEstimate) || 0));
+        const totalEstimate = rawTotalEstimate > 0 ? Math.max(loadedCount, rawTotalEstimate) : 0;
         const rawPct = Number((progress && progress.percent) || 0);
-        const computedPct = totalEstimate > 0 && rawPct <= 0
-          ? Math.round((loadedCount / totalEstimate) * 100)
-          : Math.round(rawPct);
+        const computedPct = rawPct > 0
+          ? Math.round(rawPct)
+          : (totalEstimate > 0 ? Math.round((loadedCount / totalEstimate) * 100) : 0);
         const pct = Math.max(1, Math.min(99, computedPct));
         const chunkIndex = Math.max(0, Number((progress && progress.chunkIndex) || 0));
         const chunkTotal = Math.max(0, Number((progress && progress.chunkTotal) || 0));
         const isTurbo = Boolean(progress && (progress.mode === "r2_turbo" || (progress.mode === "snapshot" && chunkTotal > 0)));
-        const hasDeterminatePct = (isTurbo && chunkTotal > 0) || (totalEstimate > 0 && pct >= 1);
+        const isDeltaUpdate = Boolean(progress && progress.isInitialSync === false && loadedCount > 0);
+        const hasDeterminatePct = (isTurbo && chunkTotal > 0) || rawPct > 0 || (totalEstimate > 0 && pct >= 1);
         const loadedStr = loadedCount.toLocaleString("de-DE");
-        const labelText = (isTurbo && chunkTotal > 0)
-          ? ("Lade VIP-Katalog im Turbo-Modus: Paket " + Math.max(1, chunkIndex) + " / " + chunkTotal + " · " + pct + " %")
-          : (totalEstimate > 0
-              ? ("Katalog wird lokal entschlüsselt: " + loadedStr + " / " + totalEstimate.toLocaleString("de-DE") + " Titel (" + pct + " %)")
-              : ("Katalog wird lokal entschlüsselt: " + loadedStr + " Titel geladen…"));
+        let labelText = "";
+        if (isTurbo && chunkTotal > 0) {
+          labelText = "Lade VIP-Katalog im Turbo-Modus: Paket " + Math.max(1, chunkIndex) + " / " + chunkTotal + " · " + pct + " %";
+        } else if (isDeltaUpdate) {
+          labelText = upsertedInRun > 0
+            ? ("Katalog wird aktualisiert: " + upsertedInRun.toLocaleString("de-DE") + " Änderungen geladen (" + loadedStr + " Titel bereit)")
+            : ("Prüfe Katalog-Updates (" + loadedStr + " Titel bereit)…");
+        } else if (totalEstimate > 0) {
+          labelText = "Katalog wird lokal entschlüsselt: " + loadedStr + " / " + totalEstimate.toLocaleString("de-DE") + " Titel (" + pct + " %)";
+        } else {
+          labelText = "Katalog wird lokal entschlüsselt: " + loadedStr + " Titel geladen…";
+        }
         return {
           loadedCount,
           totalEstimate,
@@ -779,11 +789,11 @@
         const rs = window._tpCatalogSyncResumeState;
         if (!rs || !rs.interrupted || rs.dismissed || syncActive) return "";
         if (!st || !st.keyReady) return "";
-        const curNum = Math.max(0, Number(rs.currentRev || rs.loadedCount || 0));
-        const headNum = Math.max(curNum, Number(rs.headRev || rs.totalEstimate || 0));
-        const progressLabel = headNum > 0
-          ? ("Sync fortsetzen (ab " + curNum.toLocaleString("de-DE") + " / " + headNum.toLocaleString("de-DE") + ")")
-          : (curNum > 0 ? ("Sync fortsetzen (ab " + curNum.toLocaleString("de-DE") + ")") : "Sync fortsetzen");
+        const curLoaded = Math.max(0, Number(rs.loadedCount || 0));
+        const totEst = Math.max(0, Number(rs.totalEstimate || 0));
+        const progressLabel = (totEst > 0 && curLoaded > 0)
+          ? ("Sync fortsetzen (" + curLoaded.toLocaleString("de-DE") + " / " + Math.max(curLoaded, totEst).toLocaleString("de-DE") + " Titel)")
+          : (curLoaded > 0 ? ("Sync fortsetzen (" + curLoaded.toLocaleString("de-DE") + " Titel geladen)") : "Sync fortsetzen");
         const isOfflineReason = rs.reason === "offline" || (typeof navigator !== "undefined" && navigator.onLine === false);
         const descText = isOfflineReason
           ? "Verbindung während des Katalog-Syncs unterbrochen — setzt nahtlos ab dem letzten Stand fort, sobald Netz verfügbar ist."

@@ -1188,7 +1188,8 @@ export async function testItem14VipStreamsZeroKnowledgeAndFallbackHardening(): P
   assert.ok(detailSrc.includes('randomOnlyVipParam = isOnlyVipActiveRandom ? "&onlyVip=1" : ""'), 'triggerRandom must pass explicit onlyVip=1');
   assert.ok(
     detailSrc.includes('if (isOnlyVipDiscover && !state.currentCompanyId && localV1CatalogCount > 0)') ||
-      detailSrc.includes('if ((isOnlyVipDiscover || hasLocalQuickFilterDiscover) && !state.currentCompanyId && localV1CatalogCount > 0)'),
+      detailSrc.includes('if ((isOnlyVipDiscover || hasLocalQuickFilterDiscover) && !state.currentCompanyId && localV1CatalogCount > 0)') ||
+      detailSrc.includes('if (hasLocalStreamFilterDiscover && !hasTmdbProviderOrStudioFilterDiscover && !state.currentCompanyId && localV1CatalogCount > 0)'),
     'loadDiscover must prioritize strictly local Zero-Knowledge filtering when local catalog is decrypted'
   );
   assert.ok(

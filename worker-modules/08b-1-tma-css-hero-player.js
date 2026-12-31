@@ -1151,8 +1151,19 @@
       .ff-controls-grid {
         display: flex;
         align-items: center;
-        gap: 8px;
-        flex-wrap: wrap;
+        gap: 6px;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        overflow-y: hidden;
+        scrollbar-width: none;
+        -ms-overflow-style: none;
+        -webkit-overflow-scrolling: touch;
+      }
+      .ff-controls-grid::-webkit-scrollbar {
+        display: none;
+      }
+      .ff-controls-grid > * {
+        flex: 0 0 auto;
       }
       .ff-controls-grid > .btn {
         height: calc(34px * var(--scale-menu));
@@ -1164,11 +1175,11 @@
         font-size: calc(12px * var(--scale-menu));
         font-weight: 700;
         letter-spacing: -0.005em;
-        padding: 0 13px;
+        padding: 0 10px;
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        gap: 6px;
+        gap: 5px;
         white-space: nowrap;
       }
       .ff-controls-grid > .btn .ff-btn-label {
@@ -1228,7 +1239,7 @@
         vertical-align: middle;
         align-self: center;
         font-family: inherit;
-        line-height: 1;
+        line-height: calc(34px * var(--scale-menu) - 2px);
         text-align: center;
         text-align-last: center;
         appearance: none !important;
@@ -1236,13 +1247,13 @@
         -moz-appearance: none !important;
         background-color: rgba(255, 255, 255, 0.06);
         background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23cbd5e1' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-        background-position: right 9px center;
+        background-position: right 7px center;
         background-size: 12px 12px;
         background-repeat: no-repeat;
         color: #e2e8f0;
         border: 1px solid rgba(255, 255, 255, 0.12);
         border-radius: 9px;
-        padding: 0 calc(24px * var(--scale-menu));
+        padding: 0 calc(22px * var(--scale-menu)) 0 calc(10px * var(--scale-menu));
         font-size: calc(12px * var(--scale-menu));
         font-weight: 700;
         letter-spacing: -0.005em;
@@ -1294,6 +1305,133 @@
         outline-offset: 2px;
         box-shadow: 0 0 0 2px #38bdf8;
         color: #ffffff;
+      }
+
+      /* Option-1 Schnellauswahl-Pills (VIP, Qualität, DE) nahtlos in .ff-controls-grid */
+      .ff-controls-grid > .btn.ff-quick-pill-btn {
+        padding: 0 9px;
+        gap: 5px;
+        transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+      }
+      .ff-quick-vip-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: rgba(148, 163, 184, 0.65);
+        flex-shrink: 0;
+        transition: background-color 0.14s ease, box-shadow 0.14s ease;
+      }
+      .ff-controls-grid > .btn.ff-quick-pill-btn.is-active {
+        background: rgba(14, 165, 233, 0.22);
+        border-color: rgba(56, 189, 248, 0.62);
+        color: #ffffff;
+      }
+      .ff-controls-grid > .btn.ff-quick-pill-btn.is-vip.is-active {
+        background: rgba(16, 185, 129, 0.22);
+        border-color: rgba(52, 211, 153, 0.72);
+        color: #ecfdf5;
+      }
+      .ff-controls-grid > .btn.ff-quick-pill-btn.is-vip.is-active .ff-quick-vip-dot {
+        background: #34d399;
+        box-shadow: 0 0 8px rgba(52, 211, 153, 0.85);
+      }
+      body[data-theme="light"] .ff-controls-grid > .btn.ff-quick-pill-btn.is-active {
+        background: #e0f2fe;
+        border-color: #0284c7;
+        color: #0c4a6e;
+      }
+      body[data-theme="light"] .ff-controls-grid > .btn.ff-quick-pill-btn.is-vip.is-active {
+        background: #d1fae5;
+        border-color: #059669;
+        color: #065f46;
+      }
+      body[data-theme="cyberpunk"] .ff-controls-grid > .btn.ff-quick-pill-btn.is-active {
+        background: linear-gradient(135deg, rgba(0, 240, 255, 0.24) 0%, rgba(255, 30, 142, 0.24) 100%);
+        border-color: #00f0ff;
+        color: #ffffff;
+      }
+      body[data-theme="cyberpunk"] .ff-controls-grid > .btn.ff-quick-pill-btn.is-vip.is-active {
+        background: rgba(0, 245, 160, 0.22);
+        border-color: #00f5a0;
+        color: #d8ffef;
+      }
+      body[data-theme="cyberpunk"] .ff-controls-grid > .btn.ff-quick-pill-btn.is-vip.is-active .ff-quick-vip-dot {
+        background: #00f5a0;
+        box-shadow: 0 0 10px rgba(0, 245, 160, 0.9);
+      }
+      body[data-device="tv"] .ff-quick-vip-dot {
+        box-shadow: none !important;
+      }
+      .ff-controls-grid > .sort-select.quality-filter-select.is-active {
+        border-color: rgba(56, 189, 248, 0.56);
+        background-color: rgba(14, 165, 233, 0.18);
+        color: #ffffff;
+      }
+      body[data-theme="light"] .ff-controls-grid > .sort-select.quality-filter-select.is-active {
+        border-color: #0284c7;
+        background-color: #e0f2fe;
+        color: #0c4a6e;
+      }
+      body[data-theme="cyberpunk"] .ff-controls-grid > .sort-select.quality-filter-select.is-active {
+        border-color: #00f0ff;
+        background-color: rgba(0, 240, 255, 0.22);
+        color: #ffffff;
+      }
+      .search-fallback-banner {
+        margin-top: 8px;
+        padding: 7px 11px;
+        border-radius: 9px;
+        border: 1px solid rgba(245, 158, 11, 0.44);
+        background: rgba(245, 158, 11, 0.13);
+        color: #fef3c7;
+        font-size: calc(12px * var(--scale-text));
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: nowrap;
+      }
+      .search-fallback-banner-text {
+        min-width: 0;
+        flex: 1 1 auto;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .search-fallback-banner-btn {
+        flex: 0 0 auto;
+        min-height: 28px;
+        height: 28px;
+        padding: 0 10px;
+        font-size: 11.5px;
+        white-space: nowrap;
+      }
+      body[data-theme="light"] .search-fallback-banner {
+        background: #fffbeb;
+        border-color: #f59e0b;
+        color: #92400e;
+      }
+      body[data-theme="cyberpunk"] .search-fallback-banner {
+        background: rgba(255, 196, 0, 0.12);
+        border-color: rgba(255, 196, 0, 0.65);
+        color: #fef08a;
+      }
+      .tp-owned-sub-grid {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 7px;
+        margin-top: 8px;
+      }
+      .tp-owned-sub-chip {
+        min-height: 36px;
+        padding: 0 11px;
+        border-radius: 9px;
+        font-size: 12px;
+        font-weight: 700;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        cursor: pointer;
       }
 
       /* Direkt-Auswahl-Grid in der Sidebar (Farbkennung für Aktiviert vs. Gesperrt, 100% Zoom-fest) */
@@ -1405,7 +1543,19 @@
         display: flex;
         align-items: center;
         gap: 5px;
-        flex-wrap: wrap;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        overflow-y: hidden;
+        scrollbar-width: none;
+        -ms-overflow-style: none;
+        -webkit-overflow-scrolling: touch;
+      }
+      .ff-active-pills::-webkit-scrollbar {
+        display: none;
+      }
+      .ff-active-pills > * {
+        flex: 0 0 auto;
+        white-space: nowrap;
       }
       /* Reine Farbkennung bei aktiven Filtern (ohne überflüssiges Text-Präfix) */
       .f-pill {

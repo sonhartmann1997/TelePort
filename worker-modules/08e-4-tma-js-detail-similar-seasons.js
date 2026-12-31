@@ -971,17 +971,24 @@
         const mode = rawMode === "dir_asc"
           ? ((vm === "top" || vm === "gems" || vm === "secret")
               ? "rating_asc"
-              : ((vm === "new" || vm === "now_playing") ? "year_asc" : (isOnlyVipSort ? "added_asc" : "pop_asc")))
+              : ((vm === "new" || vm === "now_playing") ? "year_asc" : (vm === "pop" ? "pop_asc" : (isOnlyVipSort ? "added_asc" : "added_asc"))))
           : (rawMode === "default"
               ? ((vm === "top" || vm === "gems" || vm === "secret")
                   ? "rating_desc"
                   : ((vm === "new" || vm === "now_playing")
                       ? "year_desc"
-                      : (vm === "pop" ? "pop_desc" : (isOnlyVipSort ? "added_desc" : "pop_desc"))))
+                      : (vm === "pop" ? "pop_desc" : (isOnlyVipSort ? "added_desc" : "added_desc"))))
               : rawMode);
         const getEntryYear = (m) => Number(m.year || String(m.release_date || m.first_air_date || "").slice(0, 4) || 0);
         const getEntryDateStr = (m) => String(m.release_date || m.first_air_date || (m.year ? (String(m.year) + "-01-01") : "") || "");
-        const getEntryPop = (e, m) => Number(m.popularity || m.vote_count || e.updated_at || m.updated_at || 0);
+        const getEntryPop = (e, m) => {
+          const explicitPop = Number(m.popularity || m.vote_count || 0);
+          if (explicitPop > 0) return explicitPop;
+          const rating = Number(m.vote_average || 0);
+          const yr = getEntryYear(m);
+          const recency = yr >= 1950 ? Math.max(0, yr - 1950) * 0.04 : 0;
+          return (rating > 0 ? (rating * 10 + recency) : recency);
+        };
         const getEntryAdded = (e, m) => Number(e.updated_at || m.updated_at || e.added_at || m.added_at || 0);
         entries.sort((a, b) => {
           const ma = (a && a.meta && typeof a.meta === "object") ? a.meta : {};
@@ -1097,7 +1104,9 @@
         const incPlatOpts = incPlatIdsRaw.length > 0 ? platOpts.filter(pl => pl && incPlatIdsRaw.includes(pl.id)) : [];
         const excPlatOpts = excPlatIdsRaw.length > 0 ? platOpts.filter(pl => pl && excPlatIdsRaw.includes(pl.id)) : [];
 
-        const only4kQuick = Boolean(s.quickFilter4k);
+        const activeQualityQuick = typeof getActiveQuickQualityClient === "function"
+          ? getActiveQuickQualityClient(s)
+          : (s.quickFilter4k ? "4k" : "");
         const onlyDeQuick = Boolean(s.quickFilterDe);
         const kidsProfileActive = typeof window.isKidsProfileActiveClient === "function" && window.isKidsProfileActiveClient();
         const hasTombstonesSet = window._tpDeletedMediaIdsSet instanceof Set && window._tpDeletedMediaIdsSet.size > 0;
@@ -1106,7 +1115,7 @@
           kidsProfileActive ||
           hasTombstonesSet ||
           !showUnreleased ||
-          only4kQuick ||
+          Boolean(activeQualityQuick) ||
           onlyDeQuick ||
           movieG.inc.ids.size > 0 || movieG.inc.names.size > 0 || movieG.exc.ids.size > 0 || movieG.exc.names.size > 0 ||
           seriesG.inc.ids.size > 0 || seriesG.inc.names.size > 0 || seriesG.exc.ids.size > 0 || seriesG.exc.names.size > 0 ||
@@ -1129,7 +1138,7 @@
             }
           }
           const meta = (entry && entry.meta && typeof entry.meta === "object") ? entry.meta : {};
-          if (only4kQuick && !entryMatchesQuick4kClient(entry)) {
+          if (activeQualityQuick && !entryMatchesQuickQualityClient(entry, activeQualityQuick)) {
             return false;
           }
           if (onlyDeQuick && !entryMatchesQuickGermanClient(entry)) {
@@ -1234,7 +1243,7 @@
             requirePlayableSources ||
             kidsActive ||
             hasTombstonesSet ||
-            (sObj && (sObj.quickFilter4k || sObj.quickFilterDe || !sObj.showUnreleased)) ||
+            (sObj && (sObj.quickFilterQuality || sObj.quickFilter4k || sObj.quickFilterDe || !sObj.showUnreleased)) ||
             (fOn && (
               (Array.isArray(sObj.includedGenres) && sObj.includedGenres.length > 0) ||
               (Array.isArray(sObj.excludedGenres) && sObj.excludedGenres.length > 0) ||
@@ -1380,6 +1389,24 @@
             if (userFilterMatcher && !userFilterMatcher(entry, targetTc)) continue;
             matchedEntries.push(entry);
           }
+          if (!bypass && matchedEntries.length > 0) {
+            if (curViewMode === "new" || curViewMode === "now_playing") {
+              const minNewYr = new Date().getFullYear() - 2;
+              const recentSlice = matchedEntries.filter(e => {
+                const m = (e && e.meta && typeof e.meta === "object") ? e.meta : {};
+                const yr = Number(m.year || String(m.release_date || m.first_air_date || "").slice(0, 4) || 0);
+                return yr >= minNewYr;
+              });
+              if (recentSlice.length > 0) matchedEntries = recentSlice;
+            } else if (curViewMode === "gems" || curViewMode === "secret") {
+              const gemSlice = matchedEntries.filter(e => {
+                const m = (e && e.meta && typeof e.meta === "object") ? e.meta : {};
+                const r = Number(m.vote_average || 0);
+                return r >= 7.0 && r <= 8.2;
+              });
+              if (gemSlice.length > 0) matchedEntries = gemSlice;
+            }
+          }
           if (matchedEntries.length > 1) {
             sortTelePortV1RawEntriesClient(matchedEntries, sort, curViewMode);
           }
@@ -1509,6 +1536,7 @@
           g: activeGenreIdStr,
           vip: requirePlayableSources,
           q4k: Boolean(state && state.settings && state.settings.quickFilter4k),
+          qq: typeof getActiveQuickQualityClient === "function" ? getActiveQuickQualityClient(state && state.settings) : "",
           qde: Boolean(state && state.settings && state.settings.quickFilterDe),
           fa: Boolean(state && state.settings && state.settings.filtersActive !== false),
           su: Boolean(state && state.settings && state.settings.showUnreleased),
@@ -1647,23 +1675,399 @@
           .trim();
       }
 
+      const QUALITY_FILTER_OPTIONS_CLIENT = [
+        { id: "", label: "Alle Qualitäten", shortLabel: "Qualität" },
+        { id: "4k", label: "4K / UHD", shortLabel: "4K / UHD" },
+        { id: "1080p", label: "1080p Full HD", shortLabel: "1080p" },
+        { id: "720p", label: "720p HD", shortLabel: "720p" },
+        { id: "sd", label: "SD / Sonstige", shortLabel: "SD" }
+      ];
+      window.QUALITY_FILTER_OPTIONS_CLIENT = QUALITY_FILTER_OPTIONS_CLIENT;
+
+      function normalizeQuickQualityKeyClient(rawVal) {
+        const v = String(rawVal || "").trim().toLowerCase();
+        if (v === "4k" || v === "2160p" || v === "uhd") return "4k";
+        if (v === "1080p" || v === "fhd" || v === "fullhd") return "1080p";
+        if (v === "720p" || v === "hd") return "720p";
+        if (v === "sd" || v === "480p" || v === "other") return "sd";
+        return "";
+      }
+      window.normalizeQuickQualityKeyClient = normalizeQuickQualityKeyClient;
+
+      function getActiveQuickQualityClient(settingsObj) {
+        const s = (settingsObj && typeof settingsObj === "object") ? settingsObj : (state && state.settings ? state.settings : {});
+        const explicit = normalizeQuickQualityKeyClient(s.quickFilterQuality || "");
+        if (explicit) return explicit;
+        return s.quickFilter4k ? "4k" : "";
+      }
+      window.getActiveQuickQualityClient = getActiveQuickQualityClient;
+
+      function getQuickQualityDisplayLabelClient(qKey, shortForm) {
+        const k = normalizeQuickQualityKeyClient(qKey);
+        const opt = QUALITY_FILTER_OPTIONS_CLIENT.find(o => o.id === k) || QUALITY_FILTER_OPTIONS_CLIENT[0];
+        return shortForm ? opt.shortLabel : opt.label;
+      }
+      window.getQuickQualityDisplayLabelClient = getQuickQualityDisplayLabelClient;
+
+      function collectEntryQualityTokensClient(entry) {
+        if (!entry || typeof entry !== "object") return [];
+        const meta = (entry.meta && typeof entry.meta === "object") ? entry.meta : {};
+        const raw = [];
+        if (typeof extractTelePortV1QualityBadgesClient === "function") {
+          const qb = extractTelePortV1QualityBadgesClient(entry);
+          if (Array.isArray(qb)) raw.push(...qb);
+        }
+        if (meta.resolution) raw.push(String(meta.resolution));
+        if (meta.quality) raw.push(String(meta.quality));
+        if (Array.isArray(meta.resolutions)) raw.push(...meta.resolutions.map(String));
+        if (Array.isArray(meta.qualities)) raw.push(...meta.qualities.map(String));
+        if (Array.isArray(meta.badges)) raw.push(...meta.badges.map(String));
+        const tokens = [];
+        for (let i = 0; i < raw.length; i++) {
+          const parts = String(raw[i] || "").split(/[|,;/]+/);
+          for (let j = 0; j < parts.length; j++) {
+            const t = parts[j].trim();
+            if (t) tokens.push(t);
+          }
+        }
+        return tokens;
+      }
+
+      function collectEntryQualityPoolStrClient(entry) {
+        return collectEntryQualityTokensClient(entry).join(" ");
+      }
+
       function entryMatchesQuick4kClient(entry) {
         if (!entry || typeof entry !== "object") return false;
         const meta = (entry.meta && typeof entry.meta === "object") ? entry.meta : {};
         if (meta.is_4k === true) return true;
-        const pool = [];
-        if (typeof extractTelePortV1QualityBadgesClient === "function") {
-          const qb = extractTelePortV1QualityBadgesClient(entry);
-          if (Array.isArray(qb) && qb.length > 0) pool.push(qb.join(" "));
-        }
-        if (meta.resolution) pool.push(String(meta.resolution));
-        if (meta.quality) pool.push(String(meta.quality));
-        if (Array.isArray(meta.resolutions)) pool.push(meta.resolutions.join(" "));
-        if (Array.isArray(meta.qualities)) pool.push(meta.qualities.join(" "));
-        if (Array.isArray(meta.badges)) pool.push(meta.badges.join(" "));
-        return /(?:\\b4k\\b|2160p|\\buhd\\b)/i.test(pool.join(" "));
+        return collectEntryQualityTokensClient(entry).some(t => /(?:^|\\b)(?:4k|2160p|uhd)(?:\\b|$)/i.test(t));
       }
       window.entryMatchesQuick4kClient = entryMatchesQuick4kClient;
+
+      function entryMatchesQuickQualityClient(entry, qualityKey) {
+        const k = normalizeQuickQualityKeyClient(qualityKey);
+        if (!k) return true;
+        if (!entry || typeof entry !== "object") return false;
+        if (k === "4k") return entryMatchesQuick4kClient(entry);
+        const tokens = collectEntryQualityTokensClient(entry);
+        if (k === "1080p") {
+          return tokens.some(t => /(?:1080p|\\bfhd\\b|full\\s*hd)/i.test(t));
+        }
+        if (k === "720p") {
+          return tokens.some(t => /720p/i.test(t) || /^hd$/i.test(t));
+        }
+        if (k === "sd") {
+          return tokens.some(t => /(?:480p|576p|360p|\\bdvd\\b|\\bsd\\b|xvid|divx|\\bcam\\b)/i.test(t));
+        }
+        return true;
+      }
+      window.entryMatchesQuickQualityClient = entryMatchesQuickQualityClient;
+
+      function doesItemMatchLocalStreamFiltersClient(item, fallbackType, opts) {
+        if (!item || typeof item !== "object" || !item.id) return null;
+        const isTv = item.typeCode === "s" || item.media_type === "tv" || item.media_type === "s" || (!item.typeCode && !item.media_type && fallbackType === "s");
+        const tc = isTv ? "s" : "m";
+        const v1Lookup = typeof lookupTelePortV1CatalogEntryClient === "function"
+          ? lookupTelePortV1CatalogEntryClient(tc, item.id)
+          : null;
+        if (!v1Lookup || !v1Lookup.entry) return null;
+        const entry = v1Lookup.entry;
+        const cfg = (opts && typeof opts === "object") ? opts : {};
+        const reqPlayable = cfg.requireVip !== false;
+        if (reqPlayable && typeof hasTelePortV1PlayableSourcesClient === "function" && !hasTelePortV1PlayableSourcesClient(entry)) {
+          return null;
+        }
+        const qKey = normalizeQuickQualityKeyClient(cfg.quality || "");
+        if (qKey && !entryMatchesQuickQualityClient(entry, qKey)) return null;
+        if (cfg.onlyDe && !entryMatchesQuickGermanClient(entry)) return null;
+        if (typeof window.isKidsProfileActiveClient === "function" && window.isKidsProfileActiveClient()) {
+          if (typeof window.isMediaAllowedByActiveProfileClient === "function" && !window.isMediaAllowedByActiveProfileClient(entry, tc, entry.tmdb_id)) {
+            return null;
+          }
+        }
+        return typeof enrichUiItemWithTelePortV1BadgeClient === "function"
+          ? enrichUiItemWithTelePortV1BadgeClient(item, tc)
+          : item;
+      }
+      window.doesItemMatchLocalStreamFiltersClient = doesItemMatchLocalStreamFiltersClient;
+
+      const TP_OWNED_PLATFORMS_STORAGE_KEY = "tma_owned_platforms_v1";
+
+      function hasVipCatalogUnlockedForDefaultClient() {
+        const count = typeof getLocalTeleportCatalogCountClient === "function" ? getLocalTeleportCatalogCountClient() : 0;
+        if (count > 0) return true;
+        if (typeof hasCatalogKeyVipClient === "function" && hasCatalogKeyVipClient()) return true;
+        return false;
+      }
+      window.hasVipCatalogUnlockedForDefaultClient = hasVipCatalogUnlockedForDefaultClient;
+
+      function isOwnedPlatformsConfiguredClient() {
+        if (state && state.settings && state.settings.ownedPlatformsConfigured === true) return true;
+        if (state && state.settings && Array.isArray(state.settings.ownedPlatforms) && state.settings.ownedPlatforms.length > 0) return true;
+        try {
+          if (localStorage.getItem(TP_OWNED_PLATFORMS_STORAGE_KEY) !== null) return true;
+        } catch (_e) {}
+        return false;
+      }
+      window.isOwnedPlatformsConfiguredClient = isOwnedPlatformsConfiguredClient;
+
+      function normalizeOwnedSubscriptionListClient(rawList) {
+        const normFn = typeof normalizePlatformIdClient === "function"
+          ? normalizePlatformIdClient
+          : (v => String(v || "").trim().toLowerCase());
+        const validIds = new Set(Array.isArray(PLATFORM_OPTIONS_CLIENT) ? PLATFORM_OPTIONS_CLIENT.map(p => p.id) : []);
+        const vipCap = Boolean(
+          (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ||
+          hasVipCatalogUnlockedForDefaultClient()
+        );
+        const out = [];
+        const seen = new Set();
+        let hasVip = false;
+        (Array.isArray(rawList) ? rawList : []).forEach(v => {
+          const id = normFn(v);
+          if (!id || seen.has(id)) return;
+          if (id === "vip") {
+            if (vipCap) {
+              hasVip = true;
+              seen.add("vip");
+            }
+            return;
+          }
+          if (validIds.size === 0 || validIds.has(id)) {
+            seen.add(id);
+            out.push(id);
+          }
+        });
+        return hasVip ? ["vip", ...out] : out;
+      }
+
+      function getOwnedPlatformsClient() {
+        let rawList = null;
+        if (state && state.settings && (state.settings.ownedPlatformsConfigured === true || (Array.isArray(state.settings.ownedPlatforms) && state.settings.ownedPlatforms.length > 0))) {
+          rawList = Array.isArray(state.settings.ownedPlatforms) ? state.settings.ownedPlatforms : [];
+        } else {
+          try {
+            const stored = localStorage.getItem(TP_OWNED_PLATFORMS_STORAGE_KEY);
+            if (stored !== null) {
+              const parsed = JSON.parse(stored);
+              if (Array.isArray(parsed)) rawList = parsed;
+            }
+          } catch (_e) {}
+        }
+        if (rawList === null) {
+          // Automatischer Standard: Sobald der VIP-Katalog entschlüsselt ist, gilt VIP automatisch als Standard-Abo!
+          return hasVipCatalogUnlockedForDefaultClient() ? ["vip"] : [];
+        }
+        return normalizeOwnedSubscriptionListClient(rawList);
+      }
+      window.getOwnedPlatformsClient = getOwnedPlatformsClient;
+
+      function saveOwnedPlatformsClient(nextList) {
+        const clean = normalizeOwnedSubscriptionListClient(nextList);
+        const s = (state && state.settings) ? state.settings : (state.settings = {});
+        s.ownedPlatforms = clean;
+        s.ownedPlatformsConfigured = true;
+        try {
+          // Immer speichern (auch "[]"), damit bewusstes Abwählen von VIP dauerhaft gemerkt wird!
+          localStorage.setItem(TP_OWNED_PLATFORMS_STORAGE_KEY, JSON.stringify(clean));
+          localStorage.removeItem("tma_cached_settings");
+        } catch (_e) {}
+        return clean;
+      }
+      window.saveOwnedPlatformsClient = saveOwnedPlatformsClient;
+
+      function arePlatformListsEqualClient(a, b) {
+        const normFn = typeof normalizePlatformIdClient === "function"
+          ? normalizePlatformIdClient
+          : (v => String(v || "").trim().toLowerCase());
+        const sa = Array.from(new Set((Array.isArray(a) ? a : []).map(normFn).filter(Boolean))).sort();
+        const sb = Array.from(new Set((Array.isArray(b) ? b : []).map(normFn).filter(Boolean))).sort();
+        if (sa.length !== sb.length) return false;
+        for (let i = 0; i < sa.length; i++) if (sa[i] !== sb[i]) return false;
+        return true;
+      }
+      window.arePlatformListsEqualClient = arePlatformListsEqualClient;
+
+      function applyOwnedPlatformsSelectionToSettingsClient(ownedList, targetSettings) {
+        const normFn = typeof normalizePlatformIdClient === "function"
+          ? normalizePlatformIdClient
+          : (v => String(v || "").trim().toLowerCase());
+        const s = (targetSettings && typeof targetSettings === "object")
+          ? targetSettings
+          : ((state && state.settings) ? state.settings : (state.settings = {}));
+        const cleanOwned = normalizeOwnedSubscriptionListClient(ownedList);
+        const hasVip = cleanOwned.includes("vip");
+        const streamPlats = cleanOwned.filter(id => id !== "vip");
+        s.ownedPlatforms = cleanOwned;
+        if (hasVip && streamPlats.length === 0) {
+          s.onlyVipStreams = true;
+          s.ownedVipUnion = false;
+          s.includedPlatforms = [];
+        } else if (hasVip && streamPlats.length > 0) {
+          s.onlyVipStreams = false;
+          s.ownedVipUnion = true;
+          s.includedPlatforms = streamPlats.slice();
+        } else {
+          s.onlyVipStreams = false;
+          s.ownedVipUnion = false;
+          s.includedPlatforms = streamPlats.slice();
+        }
+        s.excludedPlatforms = (Array.isArray(s.excludedPlatforms) ? s.excludedPlatforms : [])
+          .map(normFn)
+          .filter(x => x && !streamPlats.includes(x));
+        s.filtersActive = true;
+        return cleanOwned;
+      }
+      window.applyOwnedPlatformsSelectionToSettingsClient = applyOwnedPlatformsSelectionToSettingsClient;
+
+      function isCurrentSettingsMatchingOwnedStandardClient(settingsObj) {
+        const owned = getOwnedPlatformsClient();
+        if (owned.length === 0) return false;
+        const s = (settingsObj && typeof settingsObj === "object")
+          ? settingsObj
+          : ((state && state.settings) || {});
+        const normFn = typeof normalizePlatformIdClient === "function"
+          ? normalizePlatformIdClient
+          : (v => String(v || "").trim().toLowerCase());
+        const inc = (Array.isArray(s.includedPlatforms) ? s.includedPlatforms : []).map(normFn).filter(Boolean);
+        const hasVip = owned.includes("vip");
+        const streamPlats = owned.filter(id => id !== "vip");
+        if (hasVip && streamPlats.length === 0) {
+          return Boolean(s.onlyVipStreams && inc.length === 0);
+        }
+        if (hasVip && streamPlats.length > 0) {
+          return Boolean(!s.onlyVipStreams && s.ownedVipUnion && arePlatformListsEqualClient(inc, streamPlats));
+        }
+        return Boolean(!s.onlyVipStreams && !s.ownedVipUnion && arePlatformListsEqualClient(inc, streamPlats));
+      }
+      window.isCurrentSettingsMatchingOwnedStandardClient = isCurrentSettingsMatchingOwnedStandardClient;
+
+      function formatOwnedStandardDropdownLabelClient(ownedList) {
+        const list = Array.isArray(ownedList) ? ownedList : getOwnedPlatformsClient();
+        if (list.length === 0) return "Alle Anbieter";
+        const lblFor = (id) => {
+          if (id === "vip") return "VIP";
+          const pl = Array.isArray(PLATFORM_OPTIONS_CLIENT) ? PLATFORM_OPTIONS_CLIENT.find(p => p && p.id === id) : null;
+          if (pl && pl.shortLabel) return pl.shortLabel;
+          return typeof getPlatformDisplayLabelClient === "function" ? getPlatformDisplayLabelClient(id) : id;
+        };
+        if (list.length === 1) return "Meine Abos (" + lblFor(list[0]) + ")";
+        if (list.length === 2) return "Meine Abos (" + lblFor(list[0]) + " + " + lblFor(list[1]) + ")";
+        return "Meine Abos (" + list.length + ")";
+      }
+      window.formatOwnedStandardDropdownLabelClient = formatOwnedStandardDropdownLabelClient;
+
+      function applyOwnedPlatformsDefaultIfUnsetClient(forceApply) {
+        const owned = getOwnedPlatformsClient();
+        const s = (state && state.settings) ? state.settings : (state.settings = {});
+        s.ownedPlatforms = owned;
+        if (owned.length === 0) return false;
+        if (!forceApply && window._tpProviderExplicitOverride) return false;
+        const curInc = Array.isArray(s.includedPlatforms) ? s.includedPlatforms : [];
+        const hasNoActiveProviderYet = !Boolean(s.onlyVipStreams) && !Boolean(s.ownedVipUnion) && curInc.length === 0;
+        if (forceApply || hasNoActiveProviderYet) {
+          applyOwnedPlatformsSelectionToSettingsClient(owned, s);
+          return true;
+        }
+        return false;
+      }
+      window.applyOwnedPlatformsDefaultIfUnsetClient = applyOwnedPlatformsDefaultIfUnsetClient;
+
+      async function toggleOwnedPlatformInProfileClient(platId) {
+        const normFn = typeof normalizePlatformIdClient === "function"
+          ? normalizePlatformIdClient
+          : (v => String(v || "").trim().toLowerCase());
+        const pid = normFn(platId);
+        if (!pid) return;
+        const cur = getOwnedPlatformsClient();
+        const exists = cur.includes(pid);
+        const next = exists ? cur.filter(x => x !== pid) : [...cur, pid];
+        const saved = saveOwnedPlatformsClient(next);
+        window._tpProviderExplicitOverride = false;
+        const s = state.settings || (state.settings = {});
+        applyOwnedPlatformsSelectionToSettingsClient(saved, s);
+        window._tpLocalFilterSeq = (Number(window._tpLocalFilterSeq || 0) + 1);
+        _tpV1DiscoverResultCache = { key: "", entries: [] };
+        _tpV1SearchResultCache = { key: "", entries: [] };
+        if (typeof scheduleDebouncedSettingsPersistClient === "function") {
+          scheduleDebouncedSettingsPersistClient({ action: "set_owned_platforms" }, 900);
+        }
+        if (typeof showHudToast === "function") {
+          const label = pid === "vip"
+            ? "VIP-Katalog"
+            : (typeof getPlatformDisplayLabelClient === "function" ? getPlatformDisplayLabelClient(pid) : pid);
+          showHudToast(exists
+            ? (label + " aus deinen Standard-Abos entfernt")
+            : (label + " als Standard-Abo gespeichert"));
+        }
+        if (state.currentView === "settings" && typeof loadSettingsView === "function") {
+          await loadSettingsView(true);
+        } else {
+          renderQuickFilterPillsBarClient();
+          if (state.isSearchMode && state.searchQuery && typeof runSearch === "function") {
+            await runSearch(false, state.searchQuery, state.searchScope || "all", false, 1);
+          } else if (typeof loadDiscover === "function") {
+            await loadDiscover(state.type || "m", state.genreId || "all", state.mode || "trend", state.sort || "default", false, false, 1);
+          }
+        }
+      }
+      window.toggleOwnedPlatformInProfileClient = toggleOwnedPlatformInProfileClient;
+
+      async function saveCurrentProvidersAsOwnedStandardClient() {
+        const s = state.settings || (state.settings = {});
+        const curInc = Array.isArray(s.includedPlatforms) ? s.includedPlatforms.slice() : [];
+        if (s.onlyVipStreams || s.ownedVipUnion) curInc.unshift("vip");
+        const saved = saveOwnedPlatformsClient(curInc);
+        window._tpProviderExplicitOverride = false;
+        applyOwnedPlatformsSelectionToSettingsClient(saved, s);
+        if (typeof scheduleDebouncedSettingsPersistClient === "function") {
+          scheduleDebouncedSettingsPersistClient({ action: "set_owned_platforms" }, 800);
+        }
+        renderQuickFilterPillsBarClient();
+        if (typeof showHudToast === "function") {
+          showHudToast(saved.length > 0
+            ? (formatOwnedStandardDropdownLabelClient(saved) + " als Standard gespeichert")
+            : "Standard-Abos zurückgesetzt (Alle Anbieter)");
+        }
+      }
+      window.saveCurrentProvidersAsOwnedStandardClient = saveCurrentProvidersAsOwnedStandardClient;
+
+      async function setQuickQualityFilterClient(qVal) {
+        if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("light");
+        if (typeof window.bumpLocalSearchGenClient === "function") window.bumpLocalSearchGenClient();
+        const s = (state && state.settings) ? state.settings : (state.settings = {});
+        const normQ = normalizeQuickQualityKeyClient(qVal);
+        s.quickFilterQuality = normQ;
+        s.quickFilter4k = normQ === "4k";
+        s.filtersActive = true;
+        state.bypassFilters = false;
+        if (typeof sanitizeSortForCurrentContextClient === "function") {
+          state.sort = sanitizeSortForCurrentContextClient(state.sort);
+        }
+        window._tpLocalFilterSeq = (Number(window._tpLocalFilterSeq || 0) + 1);
+        _tpV1DiscoverResultCache = { key: "", entries: [] };
+        _tpV1SearchResultCache = { key: "", entries: [] };
+        try { localStorage.removeItem("tma_cached_settings"); } catch (_lsErr) {}
+        renderQuickFilterPillsBarClient();
+        if (state.currentView === "settings" && typeof loadSettingsView === "function") {
+          await loadSettingsView(true);
+        } else if (state.isSearchMode && state.searchQuery && typeof runSearch === "function") {
+          await runSearch(false, state.searchQuery, state.searchScope || "all", false, 1);
+        } else if (typeof loadDiscover === "function") {
+          await loadDiscover(state.type || "m", state.genreId || "all", state.mode || "trend", state.sort || "default", false, false, 1);
+        }
+      }
+      window.setQuickQualityFilterClient = setQuickQualityFilterClient;
+
+      async function cycleQuickQualityFilterClient() {
+        const cur = getActiveQuickQualityClient(state && state.settings);
+        const order = ["", "4k", "1080p", "720p", "sd"];
+        const idx = order.indexOf(cur);
+        const next = order[(idx + 1) % order.length];
+        await setQuickQualityFilterClient(next);
+      }
+      window.cycleQuickQualityFilterClient = cycleQuickQualityFilterClient;
 
       function entryMatchesQuickGermanClient(entry) {
         if (!entry || typeof entry !== "object") return false;
@@ -1763,7 +2167,11 @@
           return;
         }
         if (pillId === "4k" || pillId === "de") {
-          if (pillId === "4k") s.quickFilter4k = !Boolean(s.quickFilter4k);
+          if (pillId === "4k") {
+            const next4k = !Boolean(s.quickFilter4k);
+            s.quickFilter4k = next4k;
+            s.quickFilterQuality = next4k ? "4k" : "";
+          }
           if (pillId === "de") s.quickFilterDe = !Boolean(s.quickFilterDe);
           s.filtersActive = true;
           state.bypassFilters = false;
@@ -1789,18 +2197,29 @@
       window.toggleQuickFilterPillClient = toggleQuickFilterPillClient;
 
       // Stale-While-Revalidate (0-ms-Start) & dezentes klickbares Delta-Sync Mini-Badge
-      window._tpPendingDeltaSyncBadgeState = window._tpPendingDeltaSyncBadgeState || { upserted: 0, deleted: 0 };
+      window._tpPendingDeltaSyncBadgeState = window._tpPendingDeltaSyncBadgeState || { upserted: 0, newlyAdded: 0, updated: 0, deleted: 0 };
 
       function renderDeltaSyncUpdateBadgeClient() {
         const mount = document.getElementById("tpDeltaSyncBadgeMount");
         if (!mount) return;
-        const st = window._tpPendingDeltaSyncBadgeState || { upserted: 0, deleted: 0 };
+        const st = window._tpPendingDeltaSyncBadgeState || { upserted: 0, newlyAdded: 0, updated: 0, deleted: 0 };
         const count = Math.max(0, Number(st.upserted || 0));
+        const newlyAdded = Math.max(0, Number(st.newlyAdded || 0));
+        const updated = Math.max(0, Number(st.updated || 0));
         if (count <= 0) {
           tpClearElClient(mount);
           return;
         }
-        const label = "+" + count.toLocaleString("de-DE") + (count === 1 ? " neuer Titel · Aktualisieren" : " neue Titel · Aktualisieren");
+        let label = "";
+        if (newlyAdded > 0 && updated === 0) {
+          label = "+" + newlyAdded.toLocaleString("de-DE") + (newlyAdded === 1 ? " neuer Titel · Aktualisieren" : " neue Titel · Aktualisieren");
+        } else if (newlyAdded > 0 && updated > 0) {
+          label = "+" + newlyAdded.toLocaleString("de-DE") + " neue & " + updated.toLocaleString("de-DE") + " aktualisierte Titel · Anzeigen";
+        } else if (updated > 0) {
+          label = "Katalog aktualisiert (" + updated.toLocaleString("de-DE") + " Titel) · Aktualisieren";
+        } else {
+          label = "Katalog aktualisiert (" + count.toLocaleString("de-DE") + ") · Aktualisieren";
+        }
         const btn = tpElClient("button", {
           type: "button",
           id: "tpDeltaSyncMiniBadge",
@@ -1862,6 +2281,10 @@
       function handleTelePortCatalogHydratedSwrClient(detail) {
         if (typeof window === "undefined" || typeof document === "undefined") return;
         const localCount = Number(detail?.catalogCount || 0) || (typeof getLocalTeleportCatalogCountClient === "function" ? getLocalTeleportCatalogCountClient() : 0);
+        let appliedOwnedDefaultNow = false;
+        if (localCount > 0 && !state.bypassFilters && typeof applyOwnedPlatformsDefaultIfUnsetClient === "function") {
+          appliedOwnedDefaultNow = applyOwnedPlatformsDefaultIfUnsetClient(false);
+        }
         if (typeof renderQuickFilterPillsBarClient === "function") {
           try { renderQuickFilterPillsBarClient(); } catch (_e) {}
         }
@@ -1873,6 +2296,10 @@
             try { window.mountContinueWatchingRowClient(); } catch (_cwe) {}
           }
           if (typeof dismissBootSplashscreen === "function") dismissBootSplashscreen();
+          // Falls der VIP-Katalog gerade erst nach dem ersten TMDB-Paint entschlüsselt wurde, einmalig sauber auf Meine Abos (VIP) wechseln:
+          if (appliedOwnedDefaultNow && !window._tpProviderExplicitOverride && state.currentView === "discover" && !state.isSearchMode && typeof loadDiscover === "function") {
+            try { loadDiscover(state.type || "m", state.genreId || "all", state.mode || "trend", state.sort || "default", false, false, 1); } catch (_ld) {}
+          }
           return;
         }
         const targetType = state.type || "m";
@@ -1930,8 +2357,12 @@
         if (hasRenderedCards && !hasMountedVipEmpty && !hasEpochOrDeletionChange) {
           if (deltaUpserted > 0 && syncRes && !syncRes._tpBadgeConsumed) {
             syncRes._tpBadgeConsumed = true;
-            window._tpPendingDeltaSyncBadgeState = window._tpPendingDeltaSyncBadgeState || { upserted: 0, deleted: 0 };
+            const deltaNew = Math.max(0, Number(syncRes.newlyAdded || 0));
+            const deltaUpd = Math.max(0, Number(syncRes.updatedExisting || 0));
+            window._tpPendingDeltaSyncBadgeState = window._tpPendingDeltaSyncBadgeState || { upserted: 0, newlyAdded: 0, updated: 0, deleted: 0 };
             window._tpPendingDeltaSyncBadgeState.upserted = Number(window._tpPendingDeltaSyncBadgeState.upserted || 0) + deltaUpserted;
+            window._tpPendingDeltaSyncBadgeState.newlyAdded = Number(window._tpPendingDeltaSyncBadgeState.newlyAdded || 0) + deltaNew;
+            window._tpPendingDeltaSyncBadgeState.updated = Number(window._tpPendingDeltaSyncBadgeState.updated || 0) + (deltaNew === 0 && deltaUpd === 0 ? deltaUpserted : deltaUpd);
             renderDeltaSyncUpdateBadgeClient();
           }
           return;
@@ -2468,8 +2899,10 @@
         if (s.onlyVipStreams && isCurrentUserVip()) {
           chips.push('<span class="detail-active-filter-chip muted">' + uiIcoClient("star", "ui-ico-xs") + 'Nur Streams</span>');
         }
-        if (s.quickFilter4k) {
-          chips.push('<span class="detail-active-filter-chip muted">4K</span>');
+        const activeDetailQual = typeof getActiveQuickQualityClient === "function" ? getActiveQuickQualityClient(s) : (s.quickFilter4k ? "4k" : "");
+        if (activeDetailQual) {
+          const qualChipLbl = typeof getQuickQualityDisplayLabelClient === "function" ? getQuickQualityDisplayLabelClient(activeDetailQual) : "4K";
+          chips.push('<span class="detail-active-filter-chip muted">' + esc(qualChipLbl) + '</span>');
         }
         if (s.quickFilterDe) {
           chips.push('<span class="detail-active-filter-chip muted">Deutsch</span>');

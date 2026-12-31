@@ -3564,6 +3564,42 @@
             ) : '') +
             '</div>' +
             '<div data-settings-sec="general" style="display:' + showSec('general') + '">' +
+            (() => {
+              const vipEligibleOwned = Boolean(
+                (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ||
+                (typeof hasVipCatalogUnlockedForDefaultClient === "function" && hasVipCatalogUnlockedForDefaultClient())
+              );
+              const ownedIds = typeof getOwnedPlatformsClient === "function" ? getOwnedPlatformsClient() : [];
+              const ownedSet = new Set(ownedIds);
+              const ownedSummaryText = ownedIds.length > 0
+                ? ownedIds.map(id => (id === "vip" ? "VIP-Katalog" : (typeof getPlatformDisplayLabelClient === "function" ? getPlatformDisplayLabelClient(id) : id))).join(", ")
+                : "Alle Anbieter";
+              const vipOwnedChipHtml = vipEligibleOwned
+                ? ('<button type="button" class="btn tp-owned-sub-chip ' + (ownedSet.has("vip") ? 'green' : '') + '" data-settings-focus-id="owned_plat_vip" aria-pressed="' + (ownedSet.has("vip") ? 'true' : 'false') + '" onclick="toggleOwnedPlatformInProfileClient(\\'vip\\')">' +
+                    '<span class="ff-quick-vip-dot" style="' + (ownedSet.has("vip") ? 'background:#34d399' : '') + '" aria-hidden="true"></span>' +
+                    '<span>VIP-Katalog</span>' +
+                    (ownedSet.has("vip") ? '<span>✓</span>' : '') +
+                  '</button>')
+                : '';
+              return '<div class="panel-box" id="tpSettingsOwnedPlatformsCard">' +
+                '<div class="section-title">' +
+                  '<span class="ui-inline">' + uiIcoClient("tv", "ui-ico-sm") + '<span>Meine Streaming-Abos (Standard)</span></span>' +
+                  '<span style="font-size:11.5px;color:var(--muted);font-weight:700">Standard: <b style="color:var(--text)">' + esc(ownedSummaryText) + '</b></span>' +
+                '</div>' +
+                '<p style="font-size:12px;color:var(--muted);margin:0 0 6px">Sobald dein <b>VIP-Katalog</b> entschlüsselt ist, gilt er automatisch als Standard-Abo. Wähle hier zusätzlich oder alternativ deine Streaming-Anbieter (z. B. Netflix, Disney+) – Katalog &amp; Suche richten sich automatisch danach (inkl. Fallback auf alle Anbieter).</p>' +
+                '<div class="tp-owned-sub-grid">' +
+                  vipOwnedChipHtml +
+                  (Array.isArray(PLATFORM_OPTIONS_CLIENT) ? PLATFORM_OPTIONS_CLIENT.map(pl => {
+                    const isOwned = ownedSet.has(pl.id);
+                    return '<button type="button" class="btn tp-owned-sub-chip ' + (isOwned ? 'blue' : '') + '" data-settings-focus-id="owned_plat_' + esc(pl.id) + '" aria-pressed="' + (isOwned ? 'true' : 'false') + '" onclick="toggleOwnedPlatformInProfileClient(\\'' + escJs(pl.id) + '\\')">' +
+                      (typeof getPlatformIconSvgClient === "function" ? getPlatformIconSvgClient(pl.id) : '') +
+                      '<span>' + esc(pl.label) + '</span>' +
+                      (isOwned ? '<span>✓</span>' : '') +
+                    '</button>';
+                  }).join("") : '') +
+                '</div>' +
+              '</div>';
+            })() +
             (isAuth ? (
               '<div class="panel-box">' +
                 '<div class="section-title"><span class="ui-inline">' + uiIcoClient("globe", "ui-ico-sm") + '<span>Optionale TMDB-Konto Synchronisierung</span></span>' +

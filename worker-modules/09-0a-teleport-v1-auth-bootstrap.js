@@ -1244,6 +1244,9 @@ let tpV1CatalogHeadCache = {
   catalog_head_rev: 0,
   current_key_version: 1,
   min_write_key_version: 1,
+  catalog_total: 0,
+  catalog_total_rev: -1,
+  catalog_total_epoch: "",
 };
 const tpV1CatalogSnapRamCache = new Map();
 let tpV1BotUsernameCache = { expiresAt: 0, username: "", tokenSig: "" };
@@ -1255,7 +1258,33 @@ let tpV1BotBridgeFloodUntil = 0;
 
 function tpV1InvalidateCatalogHeadCache() {
   tpV1CatalogHeadCache.expiresAt = 0;
+  tpV1CatalogHeadCache.catalog_total_rev = -1;
   tpV1CatalogSnapRamCache.clear();
+}
+
+async function tpV1GetCatalogTotalCountCached(rawDb, headMeta) {
+  const rev = Number(headMeta && headMeta.catalog_head_rev || 0);
+  const ep = String(headMeta && headMeta.db_epoch_id || "");
+  if (
+    tpV1CatalogHeadCache.catalog_total > 0 &&
+    tpV1CatalogHeadCache.catalog_total_rev === rev &&
+    tpV1CatalogHeadCache.catalog_total_epoch === ep
+  ) {
+    return tpV1CatalogHeadCache.catalog_total;
+  }
+  try {
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const row = await rawDb
+      .prepare("SELECT COUNT(1) AS c FROM media_catalog WHERE is_deleted = 0")
+      .first();
+    const count = Math.max(0, Number(row && row.c || 0));
+    tpV1CatalogHeadCache.catalog_total = count;
+    tpV1CatalogHeadCache.catalog_total_rev = rev;
+    tpV1CatalogHeadCache.catalog_total_epoch = ep;
+    return count;
+  } catch (_cntErr) {
+    return Math.max(0, Number(tpV1CatalogHeadCache.catalog_total || 0));
+  }
 }
 
 async function tpV1GetCatalogHeadMeta(rawDb, fallbackCaller = null) {
