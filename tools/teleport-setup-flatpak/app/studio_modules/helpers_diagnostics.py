@@ -613,6 +613,14 @@ def translate_teleport_cli_error(raw_output: str, fallback: str = "Aktion fehlge
             "Die Schlüssel-Version ist veraltet — bitte Geräteliste aktualisieren und den Vorgang erneut starten.",
         ),
         (
+            "D1_DAILY_READ_" + "LIMIT_EXCEEDED",
+            "Cloudflare-Tageslimit für Datenbank-Lesezugriffe (5 Mio. Zeilen/Tag) erreicht — bitte nach dem täglichen Reset (01:00 Uhr MEZ / 02:00 Uhr MESZ) erneut versuchen oder den Paid-Plan aktivieren.",
+        ),
+        (
+            "DAILY ROW READ " + "LIMIT",
+            "Cloudflare-Tageslimit für Datenbank-Lesezugriffe (5 Mio. Zeilen/Tag) erreicht — bitte nach 01:00 Uhr MEZ / 02:00 Uhr MESZ erneut versuchen.",
+        ),
+        (
             "D1_DAILY_WRITE_" + "LIMIT_EXCEEDED",
             "Cloudflare-Tageslimit für Datenbank-Änderungen erreicht — bitte nach dem täglichen Reset (01:00 Uhr MEZ / 02:00 Uhr MESZ) erneut versuchen.",
         ),
@@ -764,8 +772,11 @@ def is_d1_daily_write_quota_output(raw_text: str) -> bool:
         return False
     return bool(
         "d1_daily_write_limit_exceeded" in txt
+        or "d1_daily_read_limit_exceeded" in txt
         or "daily row write limit" in txt
+        or "daily row read limit" in txt
         or "free tier daily row write limit" in txt
+        or "free tier daily row read limit" in txt
         or "exceeded d1's free tier" in txt
         or re.search(r"\bcode:\s*7500\b", txt)
     )

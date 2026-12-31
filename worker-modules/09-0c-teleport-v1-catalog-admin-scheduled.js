@@ -475,9 +475,19 @@
         };
 
     const responseEtag = hasMore ? canonicalEtag : headEtag;
-    const catalogTotalCount = typeof tpV1GetCatalogTotalCountCached === "function"
-      ? await tpV1GetCatalogTotalCountCached(rawDb, { db_epoch_id: dbEpochId, catalog_head_rev: effectiveHeadRev })
-      : 0;
+    const isFirstCatalogPage = sinceRevision === 0 && rawCursorRev === 0 && !rawCursorId;
+    const catalogTotalCount =
+      isFirstCatalogPage && typeof tpV1GetCatalogTotalCountCached === "function"
+        ? await tpV1GetCatalogTotalCountCached(rawDb, { db_epoch_id: dbEpochId, catalog_head_rev: effectiveHeadRev })
+        : Math.max(
+            0,
+            typeof tpV1CatalogHeadCache === "object" &&
+              tpV1CatalogHeadCache &&
+              tpV1CatalogHeadCache.catalog_total_rev === effectiveHeadRev &&
+              tpV1CatalogHeadCache.catalog_total_epoch === dbEpochId
+              ? Number(tpV1CatalogHeadCache.catalog_total || 0)
+              : 0
+          );
     const snapshotPayload = {
       ok: true,
       db_epoch_id: dbEpochId,

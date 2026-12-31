@@ -711,11 +711,35 @@ const TP_V1_LAST_SEEN_THROTTLE_MS = 15 * 60 * 1000;
 const TP_V1_LAST_USED_THROTTLE_MS = 5 * 60 * 1000;
 const TP_V1_D1_WRITE_LIMIT_DETAIL =
   "Cloudflare D1 Free-Tier Tages-Schreiblimit erreicht (Reset um 00:00 UTC / 01:00 MEZ).";
+const TP_V1_D1_READ_LIMIT_DETAIL =
+  "Cloudflare D1 Free-Tier Tages-Leselimit (5 Mio. gelesene Zeilen/Tag) erreicht (Reset um 00:00 UTC / 01:00 MEZ).";
 
 function tpV1IsD1DailyWriteLimitError(err) {
   const msg = String(err?.message || err?.cause?.message || err || "");
   return /free tier daily row write limit|daily.*row.*write.*limit|daily.*write.*limit|D1_DAILY_WRITE_LIMIT_EXCEEDED/i.test(
     msg
+  );
+}
+
+function tpV1IsD1DailyReadLimitError(err) {
+  const msg = String(err?.message || err?.cause?.message || err || "");
+  return /free tier daily row read limit|daily.*row.*read.*limit|daily.*read.*limit|D1_DAILY_READ_LIMIT_EXCEEDED/i.test(
+    msg
+  );
+}
+
+function tpV1D1DailyReadLimitResponse(request, url, env) {
+  return tpV1JsonResponse(
+    request,
+    url,
+    env,
+    {
+      ok: false,
+      error: "D1_DAILY_READ_LIMIT_EXCEEDED",
+      detail: TP_V1_D1_READ_LIMIT_DETAIL,
+    },
+    503,
+    { "Retry-After": "300" }
   );
 }
 
@@ -1318,6 +1342,9 @@ async function tpV1GetCatalogHeadMeta(rawDb, fallbackCaller = null) {
       catalog_head_rev: callerRev,
       current_key_version: callerKv,
       min_write_key_version: callerMinKv,
+      catalog_total: tpV1CatalogHeadCache.catalog_total || 0,
+      catalog_total_rev: tpV1CatalogHeadCache.catalog_total_rev ?? -1,
+      catalog_total_epoch: tpV1CatalogHeadCache.catalog_total_epoch || "",
     };
     return tpV1CatalogHeadCache;
   }
@@ -1348,6 +1375,9 @@ async function tpV1GetCatalogHeadMeta(rawDb, fallbackCaller = null) {
     catalog_head_rev: nextRev,
     current_key_version: nextKv,
     min_write_key_version: nextMinKv,
+    catalog_total: tpV1CatalogHeadCache.catalog_total || 0,
+    catalog_total_rev: tpV1CatalogHeadCache.catalog_total_rev ?? -1,
+    catalog_total_epoch: tpV1CatalogHeadCache.catalog_total_epoch || "",
   };
   return tpV1CatalogHeadCache;
 }
@@ -1654,6 +1684,14 @@ async function tpV1VerifyAdminEd25519Gate(request, url, env, rawDb, rawBodyBytes
       .bind(namespacedNonce, now + 300000, now)
       .run();
   } catch (err) {
+    if (tpV1IsD1DailyReadLimitError(err)) {
+      return {
+        ok: false,
+        status: 503,
+        error: "D1_DAILY_READ_LIMIT_EXCEEDED",
+        detail: TP_V1_D1_READ_LIMIT_DETAIL,
+      };
+    }
     if (tpV1IsD1DailyWriteLimitError(err)) {
       return {
         ok: false,
@@ -1685,6 +1723,9 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
         { ok: false, error: "SERVER_MISCONFIGURED_PEPPER" },
         500
       );
+    }
+    if (tpV1IsD1DailyReadLimitError(err)) {
+      return tpV1D1DailyReadLimitResponse(request, url, env);
     }
     if (tpV1IsD1DailyWriteLimitError(err)) {
       return tpV1D1DailyWriteLimitResponse(request, url, env);
