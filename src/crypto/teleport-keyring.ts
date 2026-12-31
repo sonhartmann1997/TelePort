@@ -4379,6 +4379,17 @@ export class TelePortClientKeyring {
     if (this.isExplicitLogoutActive()) {
       return false;
     }
+    const prevRl = this.lastSelfEnvelopesResult;
+    if (
+      prevRl &&
+      !prevRl.ok &&
+      (prevRl.status === 429 || prevRl.status === 503) &&
+      prevRl.retryAfterMs > 0 &&
+      prevRl.checkedAt > 0 &&
+      Date.now() < prevRl.checkedAt + prevRl.retryAfterMs
+    ) {
+      return false;
+    }
     const opEpoch = this.sessionMutationEpoch;
     const task = (async (): Promise<boolean> => {
       const dev = await this.ensureDeviceKeypair();
@@ -4483,6 +4494,7 @@ export class TelePortClientKeyring {
             : 0;
         const errCode = String(data?.error || '').trim();
         const errCodeUpper = errCode.toUpperCase();
+        let effectiveRetryAfterMs = retryAfterMs;
         if (
           res.status === 403 &&
           (errCodeUpper === 'DEVICE_REVOKED' ||
@@ -4495,6 +4507,7 @@ export class TelePortClientKeyring {
           const isD1WriteLimit = errCodeUpper.includes('D1_DAILY_WRITE_LIMIT_EXCEEDED');
           if (res.status === 429 || isD1WriteLimit || (res.status === 503 && retryAfterMs > 0)) {
             const effMs = Math.max(retryAfterMs, isD1WriteLimit ? 60_000 : 10_000);
+            effectiveRetryAfterMs = effMs;
             emitKeyringWindowEvent('tp:v1-rate-limit', {
               status: res.status,
               code: isD1WriteLimit ? 'D1_DAILY_WRITE_LIMIT_EXCEEDED' : (errCode || 'RATE_LIMITED'),
@@ -4525,7 +4538,7 @@ export class TelePortClientKeyring {
           unwrapErrors: 0,
           hasLiveAppKey: this.hasLiveAppKey(),
           deviceRegistered: this.deviceRegisteredOnServer,
-          retryAfterMs,
+          retryAfterMs: effectiveRetryAfterMs,
           checkedAt: Date.now(),
         };
         return false;

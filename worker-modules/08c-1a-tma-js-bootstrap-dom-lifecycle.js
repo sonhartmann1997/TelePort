@@ -1836,16 +1836,29 @@
       }
       function notifyTelePortRateLimitClient(info) {
         if (!info || typeof info !== "object") return;
+        const nowMs = Date.now();
         const status = Number(info.status || 429);
         const code = String(info.code || (status === 503 ? "D1_DAILY_WRITE_LIMIT_EXCEEDED" : "RATE_LIMITED")).trim();
         const isD1 = code.toUpperCase().includes("D1_DAILY_WRITE_LIMIT_EXCEEDED");
         const retryMs = Math.max(3000, Math.min(300000, Number(info.retryAfterMs || (isD1 ? 60000 : 15000))));
-        const nextUntil = Math.max(Date.now() + 3000, Number(info.untilMs || (Date.now() + retryMs)));
+        const nextUntil = Math.max(nowMs + 3000, Number(info.untilMs || (nowMs + retryMs)));
         const st = window._tpRateLimitCooldownState;
+        const prevUntil = Number(st.untilMs || 0);
+        const alreadyActive = Boolean(st.active && prevUntil > nowMs);
+        const prevIsD1 = String(st.code || "").toUpperCase().includes("D1_DAILY_WRITE_LIMIT_EXCEEDED");
+        // Verhindert, dass parallele/überlappende 429-Antworten den laufenden Countdown
+        // immer wieder vor 0 zurücksetzen (nur echte Eskalationen wie D1-503 oder deutlich
+        // längeres Retry-After dürfen den aktiven Timer verlängern).
+        if (alreadyActive && !(isD1 && !prevIsD1) && nextUntil < prevUntil + 15000) {
+          if (!_tpRateLimitCountdownInterval) {
+            _tpRateLimitCountdownInterval = setInterval(paintTelePortRateLimitCountdownNodesClient, 1000);
+          }
+          return;
+        }
         st.active = true;
         st.status = status;
         st.code = isD1 ? "D1_DAILY_WRITE_LIMIT_EXCEEDED" : code;
-        st.untilMs = Math.max(Number(st.untilMs || 0), nextUntil);
+        st.untilMs = Math.max(prevUntil, nextUntil);
         st.message = String(info.message || "").trim();
         st.source = String(info.source || "").trim();
         window._tpStatusBannerDismissed = false;
@@ -1856,7 +1869,7 @@
           refreshTeleportStatusAmpelBannerClient();
         }
         if (status === 429 || /RATE_LIMIT|FLOOD/i.test(code)) {
-          activateBotDeliveryCooldownClient(Math.max(1000, st.untilMs - Date.now()), "429");
+          activateBotDeliveryCooldownClient(Math.max(1000, st.untilMs - nowMs), "429");
         }
         paintTelePortRateLimitCountdownNodesClient();
       }
