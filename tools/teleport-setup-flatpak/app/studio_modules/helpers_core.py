@@ -954,6 +954,7 @@ from studio_modules.helpers_channel_scan import (  # noqa: E402, F401
     GITHUB_REPO_FULL_RE,
     MAX_AUTO_DETECTED_CHANNELS,
     TMDB_JWT_RE,
+    _RE_CHANNEL_ID_CANON,
     build_storage_channels_insert_ignore_sql,
     build_storage_channels_upsert_sql,
     detect_android_apk_version,
