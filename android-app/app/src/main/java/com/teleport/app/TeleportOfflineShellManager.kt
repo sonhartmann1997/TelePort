@@ -133,19 +133,24 @@ class TeleportOfflineShellManager(
         synchronized(fileLock) {
             val dir = offlineShellDir()
             val target = File(dir, MIRRORED_INDEX_FILE)
-            if (forceBuiltinOfflineGui || !target.exists() || target.length() < 64L) {
-                val baseOrigin = resolveEffectiveSecureOrigin(configuredServerOrigin)
-                val html = if (forceBuiltinOfflineGui) {
-                    buildEmbeddedOfflineCinemaGuiHtml(baseOrigin)
-                } else {
-                    readBundledKinoShellHtmlOrNull(baseOrigin) ?: buildEmbeddedOfflineCinemaGuiHtml(baseOrigin)
-                }
+            val baseOrigin = resolveEffectiveSecureOrigin(configuredServerOrigin)
+            val desiredHtml = if (forceBuiltinOfflineGui) {
+                buildEmbeddedOfflineCinemaGuiHtml(baseOrigin)
+            } else {
+                readBundledKinoShellHtmlOrNull(baseOrigin) ?: buildEmbeddedOfflineCinemaGuiHtml(baseOrigin)
+            }
+            val desiredBytes = desiredHtml.toByteArray(Charsets.UTF_8)
+            val needsWrite = forceBuiltinOfflineGui ||
+                !target.exists() ||
+                target.length() != desiredBytes.size.toLong() ||
+                runCatching { !target.readBytes().contentEquals(desiredBytes) }.getOrDefault(true)
+            if (needsWrite) {
                 val tmp = File(dir, "$MIRRORED_INDEX_FILE.tmp")
                 try {
                     TeleportKeystoreVault.atomicWriteBytes(
                         target = target,
                         tmp = tmp,
-                        bytes = html.toByteArray(Charsets.UTF_8)
+                        bytes = desiredBytes
                     )
                 } catch (_e: Exception) {}
             }

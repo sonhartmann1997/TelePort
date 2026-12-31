@@ -206,6 +206,17 @@
           state.totalPages = Math.max(1, serverTotalPages, Number(v1SearchPage.totalPages) || 1);
           state.totalResults = Math.max(state.items.length, serverTotalResults, Number(v1SearchPage.totalResults) || 0);
           state.hasMorePages = Boolean((rawServerItems.length > 0 && res?.hasMore) || v1SearchPage.hasMore || (pageNum < state.totalPages));
+          const fullTypoSugg = typeof window.resolveSearchTypoSuggestionClient === "function"
+            ? window.resolveSearchTypoSuggestionClient(q, {
+                items: mergedSearchItems,
+                persons: state.searchMatchedPersons,
+                collections: state.searchMatchedCollections,
+                universes: state.searchMatchedUniverses,
+                studios: state.searchMatchedStudios,
+                totalResults: state.totalResults
+              })
+            : null;
+          state._searchTypoSuggestion = fullTypoSugg ? String(fullTypoSugg.suggestedQuery || "") : "";
           if (typeof window.updateSearchInstantHitCountClient === "function") {
             window.updateSearchInstantHitCountClient(state.totalResults, true);
           }
@@ -1317,7 +1328,7 @@
           sortGroupHtml +
           quickResetBtnHtml +
           (!state.isSearchMode ? '<button type="button" class="btn" onclick="triggerRandom()" title="Zufälligen Titel mit deinen aktiven Filtern ziehen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg><span class="ff-btn-label">Zufall</span></button>' : '') +
-          (!state.isSearchMode ? '<button type="button" class="btn ' + (isFranchiseActive ? 'blue' : '') + '" aria-expanded="' + (state.worldsTrayOpen ? 'true' : 'false') + '" onclick="toggleWorldsTray()" title="Filmuniversen & Filmreihen Portal-Dock ein- oder ausklappen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg><span class="ff-btn-label">Welten & Reihen</span>' + worldsChevronSvg + '</button>' : '') +
+          (!state.isSearchMode ? '<button type="button" class="btn ff-worlds-btn ' + (isFranchiseActive ? 'blue ' : '') + (state.worldsTrayOpen ? 'is-worlds-open' : '') + '" aria-expanded="' + (state.worldsTrayOpen ? 'true' : 'false') + '" onclick="toggleWorldsTray()" title="Filmuniversen & Filmreihen Portal-Dock ein- oder ausklappen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg><span class="ff-btn-label">Welten &amp; Reihen</span>' + worldsChevronSvg + '</button>' : '') +
           (state.isSearchMode ? '<button type="button" class="btn" onclick="goHome()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/></svg><span class="ff-btn-label">Hauptseite</span></button>' : '');
 
         const fallbackBannerHtml = (state.isSearchMode && state._searchFallbackBannerText)
@@ -1327,11 +1338,19 @@
             '</div>')
           : '';
 
+        const typoBannerHtml = (state.isSearchMode && state._searchTypoSuggestion)
+          ? ('<div class="search-typo-banner" role="status" data-typo-suggestion="' + esc(state._searchTypoSuggestion) + '">' +
+              '<span class="search-typo-banner-text">' + uiIcoClient("sparkles", "ui-ico-xs") + '<span>Meintest du <b>„' + esc(state._searchTypoSuggestion) + '“</b>?</span></span>' +
+              '<button type="button" class="btn search-typo-banner-btn" onclick="applySearchTypoSuggestionClient(\\'' + escJs(state._searchTypoSuggestion) + '\\',true)">Mit „' + esc(state._searchTypoSuggestion) + '“ suchen</button>' +
+            '</div>')
+          : '';
+
         return '<div class="floating-filter-bar">' +
           '<div class="ff-controls-grid">' +
             controlsHtml +
           '</div>' +
           fallbackBannerHtml +
+          typoBannerHtml +
           (state.worldsTrayOpen && !state.isSearchMode ? buildWorldsPortalTrayHtml() : '') +
           (pills.length > 0 ? (
             '<div class="ff-active-pills" style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(148,163,184,0.2)">' +
@@ -2369,6 +2388,9 @@
                   '</div>' +
                 '</div>';
               }
+              const emptyTypoBtnHtml = (state.isSearchMode && state._searchTypoSuggestion)
+                ? ('<button type="button" class="btn search-typo-banner-btn" onclick="applySearchTypoSuggestionClient(\\'' + escJs(state._searchTypoSuggestion) + '\\',true)">' + uiIcoClient("sparkles", "ui-ico-sm") + 'Meintest du „' + esc(state._searchTypoSuggestion) + '“?</button>')
+                : "";
               if (isOnlyVipEmptyView && localCatalogCountEmpty > 0) {
                 const localVipHeading = state.isSearchMode
                   ? ('Keine abspielbaren Treffer in deiner Bibliothek für „' + esc(state.searchQuery || "") + '“')
@@ -2377,6 +2399,7 @@
                   '<div class="section-title"><span class="ui-inline">' + uiIcoClient("alert", "ui-ico") + localVipHeading + '</span></div>' +
                   '<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">Lokal entschlüsselt: ' + localCatalogCountEmpty.toLocaleString("de-DE") + ' Titel (Zero-Leak lokal durchsucht). Passe Genre, Medientyp oder Suchbegriff an — oder wünsche dir den Titel direkt E2E-verschlüsselt:</div>' +
                   '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                    emptyTypoBtnHtml +
                     emptyWishBoardBtnHtml +
                     (curPage > 1 ? '<button type="button" class="btn blue" onclick="jumpToPage(1)">' + uiIcoClient("arrow_left", "ui-ico-sm") + 'Zu Seite 1</button>' : '') +
                     (state.isSearchMode ? '<button type="button" class="btn" onclick="goHome()">' + uiIcoClient("home", "ui-ico-sm") + 'Zurück zum Katalog</button>' : '') +
@@ -2402,6 +2425,7 @@
                 '<div class="section-title"><span class="ui-inline">' + uiIcoClient("alert", "ui-ico") + emptyHeading + '</span></div>' +
                 '<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">' + emptySub + '</div>' +
                 '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                  emptyTypoBtnHtml +
                   emptyWishBoardBtnHtml +
                   (curPage > 1 ? '<button type="button" class="btn blue" onclick="jumpToPage(1)">' + uiIcoClient("arrow_left", "ui-ico-sm") + 'Zu Seite 1</button>' : '') +
                   ((state.isSearchMode || isSpecialEmpty) ? '<button type="button" class="btn" onclick="goHome()">' + uiIcoClient("home", "ui-ico-sm") + 'Zurück zum Katalog</button>' : '') +

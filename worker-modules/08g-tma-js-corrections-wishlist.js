@@ -1100,9 +1100,6 @@
                     '<button type="button" class="btn" aria-pressed="' + (isSavedEp ? 'true' : 'false') + '" data-ep-story-save-key="' + storyEpSaveKey + '" onclick="toggleEpisodeSave(' + Number(st.seriesId) + ',' + Number(st.season) + ',' + Number(st.episode) + ')">' +
                       (isSavedEp ? '✓ Gemerkt' : '🔖 Folge merken') +
                     '</button>' +
-                    (st.telegraphUrl ? (
-                      '<a href="' + esc(safeHttpUrl(st.telegraphUrl)) + '" target="_blank" rel="noopener noreferrer" class="btn" style="text-decoration:none" title="Ausführlichen Telegraph-Guide im Browser/Telegram öffnen">📖 Telegraph ↗</a>'
-                    ) : '') +
                   '</div>' +
 
                   '<div style="display:flex;gap:6px;align-items:center">' +
@@ -1181,7 +1178,6 @@
           stillPath: String((hasFreshStoryHit && cachedStoryHit.episode?.still_path) || cachedEp?.still_path || ""),
           voteAverage: Number((hasFreshStoryHit && cachedStoryHit.episode?.vote_average) || cachedEp?.vote_average || 0),
           runtime: Number((hasFreshStoryHit && cachedStoryHit.episode?.runtime) || cachedEp?.runtime || 0),
-          telegraphUrl: String((hasFreshStoryHit && cachedStoryHit.telegraphUrl) || ""),
           loading: !skipServerEpStory
         };
         renderEpisodeStoryModalDomClient();
@@ -1222,7 +1218,6 @@
           const r = await p;
           const hasStoryPayload = Boolean(
             r && r.ok && (
-              (r.telegraphUrl && String(r.telegraphUrl).trim()) ||
               (r.episode && String(r.episode.overview || "").trim())
             )
           );
@@ -1233,7 +1228,6 @@
             }
             clientEpisodeStoryCache.set(epStoryCacheKey, {
               ts: Date.now(),
-              telegraphUrl: r.telegraphUrl ? String(r.telegraphUrl) : "",
               episode: r.episode || null
             });
           }
@@ -1244,7 +1238,6 @@
             Number(activeEpisodeStoryState.episode) === Number(episode)
           ) {
             activeEpisodeStoryState.loading = false;
-            if (r?.telegraphUrl) activeEpisodeStoryState.telegraphUrl = String(r.telegraphUrl);
             if (r?.episode) {
               if (r.episode.name) activeEpisodeStoryState.epName = String(r.episode.name);
               if (r.episode.overview) activeEpisodeStoryState.overview = String(r.episode.overview);
@@ -2566,18 +2559,17 @@
         const seriesCount = enabledItems.filter(i => i.contentType === "series" || i.contentType === "episode").length;
 
         const folderBtns = [
-          '<button class="btn ui-inline '+(cur==='root'?'active':'')+'" onclick="loadWishlist(\\'root\\')">' + uiIcoClient("folder", "ui-ico-xs") + '<span>Alle ('+enabledItems.length+')</span></button>',
-          '<button class="btn ui-inline '+(cur==='cat_movies'?'active':'')+'" onclick="loadWishlist(\\'cat_movies\\')">' + uiIcoClient("film", "ui-ico-xs") + '<span>Filme ('+moviesCount+')</span></button>',
-          '<button class="btn ui-inline '+(cur==='cat_series'?'active':'')+'" onclick="loadWishlist(\\'cat_series\\')">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Serien ('+seriesCount+')</span></button>',
+          '<button type="button" class="rm-pl-chip '+(cur==='root'?'active':'')+'" onclick="loadWishlist(\\'root\\')">Alle <span class="rm-pl-chip-count">'+enabledItems.length+'</span></button>',
+          '<button type="button" class="rm-pl-chip '+(cur==='cat_movies'?'active':'')+'" onclick="loadWishlist(\\'cat_movies\\')">Filme <span class="rm-pl-chip-count">'+moviesCount+'</span></button>',
+          '<button type="button" class="rm-pl-chip '+(cur==='cat_series'?'active':'')+'" onclick="loadWishlist(\\'cat_series\\')">Serien <span class="rm-pl-chip-count">'+seriesCount+'</span></button>',
           ...folders.map(f => {
             const isEn = f.enabled !== false;
             const fCount = allItems.filter(i => i.folderId === f.id).length;
             const fIconLead = f.icon
               ? ('<span>' + esc(f.icon) + '</span>')
               : uiIcoClient(!isEn ? 'radio_off' : ((f.type === 'playlist' || f.isJsonPlaylist) ? 'music' : 'folder'), "ui-ico-xs");
-            return '<button class="btn ui-inline '+(cur===f.id?'active':'')+'" style="'+(isEn?'':'opacity:0.65;border-style:dashed')+'" onclick="loadWishlist(\\''+escJs(f.id)+'\\')">' + fIconLead + '<span>' + esc(f.name) + ' (' + fCount + ')</span></button>';
-          }),
-          '<button type="button" class="btn blue ui-inline" onclick="openPlaylistCreatorModalClient()"><span>+ Neue Playlist</span></button>'
+            return '<button type="button" class="rm-pl-chip '+(cur===f.id?'active':'')+'" style="'+(isEn?'':'opacity:0.65;border-style:dashed')+'" onclick="loadWishlist(\\''+escJs(f.id)+'\\')">' + fIconLead + '<span>' + esc(f.name) + '</span><span class="rm-pl-chip-count">' + fCount + '</span></button>';
+          })
         ].join(" ");
 
         const smartPlaylistsPanelHtml = isManageOpen ? (
@@ -2694,7 +2686,7 @@
               '<button type="button" class="btn close-slate tp-close-btn" onclick="const q=(document.getElementById(\\'searchInput\\')?.value||\\'\\').trim();if(q){state.currentView=\\'discover\\';runSearch(false,q);}else{goHome();}" title="Ansicht schließen · Zurück zum Katalog" aria-label="Ansicht schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
             '</div>' +
           '</div>' +
-          '<div class="chip-grid" style="margin-bottom:8px">' + folderBtns + '</div>' +
+          '<div class="rm-playlist-bar" style="margin-bottom:10px" role="tablist" aria-label="Merkliste & Playlisten">' + folderBtns + '</div>' +
           smartPlaylistsPanelHtml +
           activeFolderBannerHtml +
           quickFilterBarHtml +

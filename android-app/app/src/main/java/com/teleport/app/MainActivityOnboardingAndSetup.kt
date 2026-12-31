@@ -2757,10 +2757,8 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
         )
     }
 
-    val threeStepHeader = buildOnboardingThreeStepHeader(activeStep = 1)
-
     val heading = TextView(this).apply {
-        text = "Willkommen bei TelePort · Schritt 1: Server-URL prüfen"
+        text = "TelePort verbinden"
         setTextColor(Color.WHITE)
         textSize = if (isTvSetup) 22f else 20f
         typeface = Typeface.DEFAULT_BOLD
@@ -2769,9 +2767,10 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
         val devLabel = when (platformName) {
             "FireTV" -> "Amazon Fire TV"
             "AndroidTV" -> "Android TV"
-            else -> "Android Smartphone"
+            else -> "Android"
         }
-        text = "$devLabel · v${BuildConfig.VERSION_NAME} · In 3 Schritten startklar: 1. Server-URL prüfen → 2. QR/Code koppeln → 3. Erster Katalog-Sync. Auf TV kannst du die URL per Handy-QR ohne Tippen senden."
+        val tvHint = if (isTvSetup) " Auf dem TV kannst du die Adresse auch per Handy-QR ohne Tippen senden." else ""
+        text = "$devLabel · v${BuildConfig.VERSION_NAME} · Gib deine TelePort-Server-URL ein, um direkt deine Mediathek zu öffnen.$tvHint"
         setTextColor(Color.parseColor("#94A3B8"))
         textSize = 13.5f
         setPadding(0, dp(6), 0, dp(14))
@@ -2861,8 +2860,8 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
                 if (ok && tofuResetFailureMsg == null) {
                     ServerConfigStore.saveActiveUrl(this@showServerSetupScreen, normalized)
                     configuredServerOrigin = nextOrigin
-                    Toast.makeText(this@showServerSetupScreen, "Server geprüft ✓ — weiter zu Schritt 2 …", Toast.LENGTH_SHORT).show()
-                    loadTelePortUrl(normalized, autoStartWizardIfUnpaired = true)
+                    Toast.makeText(this@showServerSetupScreen, "Server verbunden ✓", Toast.LENGTH_SHORT).show()
+                    loadTelePortUrl(normalized, autoStartWizardIfUnpaired = false)
                 } else if (ok && tofuResetFailureMsg != null) {
                     if (tofuResetClockNotSynced) {
                         scheduleClockSyncBootstrapRetry()
@@ -2911,7 +2910,7 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
         }
     }
 
-    val connectBtn = createCinemaButton("Server prüfen & weiter (Schritt 2)", primary = true) {
+    val connectBtn = createCinemaButton("Verbinden", primary = true) {
         triggerConnect(urlInput.text.toString(), receivedFromPhoneQr = false)
     }
     connectBtnRef = connectBtn
@@ -2981,7 +2980,6 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
         }
     }
 
-    card.addView(threeStepHeader)
     card.addView(heading)
     card.addView(sub)
     card.addView(urlInput)

@@ -508,6 +508,53 @@
             return;
           }
 
+          // Klickbares Studio / Streaming-Plattform / Land / FSK / Top-Bewertet aus der Detailkarte
+          if (startParam.startsWith("stu_")) {
+            const parts = startParam.split("_");
+            const originId = parts.length >= 4 ? (parts[parts.length - 1] || "") : "";
+            const typeCode = parts.length >= 3 && parts[parts.length - 2] === "s" ? "s" : "m";
+            const companyId = parts.slice(1, parts.length >= 4 ? -2 : undefined).join("_");
+            if (companyId) {
+              await showFacetBrowseList(env, chatId, "studio", companyId, typeCode, 1, originId, null);
+              return;
+            }
+          }
+          if (startParam.startsWith("plat_")) {
+            const parts = startParam.split("_");
+            const originId = parts.length >= 4 ? (parts[parts.length - 1] || "") : "";
+            const typeCode = parts.length >= 3 && parts[parts.length - 2] === "s" ? "s" : "m";
+            const platKey = parts.slice(1, parts.length >= 4 ? -2 : undefined).join("_");
+            if (platKey) {
+              await showFacetBrowseList(env, chatId, "platform", platKey, typeCode, 1, originId, null);
+              return;
+            }
+          }
+          if (startParam.startsWith("ctry_")) {
+            const parts = startParam.split("_");
+            const isoCode = String(parts[1] || "").toUpperCase();
+            const typeCode = parts[2] === "s" ? "s" : "m";
+            const originId = parts[3] || "";
+            if (isoCode) {
+              await showFacetBrowseList(env, chatId, "country", isoCode, typeCode, 1, originId, null);
+              return;
+            }
+          }
+          if (startParam.startsWith("fskf_")) {
+            const parts = startParam.split("_");
+            const cert = parts[1] || "12";
+            const typeCode = parts[2] === "s" ? "s" : "m";
+            const originId = parts[3] || "";
+            await showFacetBrowseList(env, chatId, "fsk", cert, typeCode, 1, originId, null);
+            return;
+          }
+          if (startParam.startsWith("gtop_")) {
+            const parts = startParam.split("_");
+            const typeCode = parts[1] === "s" ? "s" : "m";
+            const genreId = parts[2] || "all";
+            await showGenreBrowseList(env, chatId, typeCode, genreId, "top", 1, null);
+            return;
+          }
+
           // Serien-Episodenliste öffnen: ep_SERIESID_SEASON_VIEWMODE_PAGE
           if (startParam.startsWith("ep_")) {
             const parts = startParam.split("_");
@@ -539,32 +586,15 @@
             return;
           }
 
-          // Einzelne Episode Telegraph-Artikel erstellen, automatisch als Instant-View-Vorschau einblenden & zurück zur Übersicht springen: eptg_SERIESID_SEASON_EPISODE_PAGE
-          if (startParam.startsWith("eptg_")) {
+          // Native 4.096-Zeichen MarkdownV2 Episoden-Detailkarte mit Szenenbild (ersetzt Telegraph; eptg_ als Legacy-Alias erhalten)
+          if (startParam.startsWith("epdet_") || startParam.startsWith("eptg_")) {
             const parts = startParam.split("_");
             const seriesId = parts[1];
             const parsedSeasonNum = parseInt(parts[2], 10);
             const seasonNum = Number.isFinite(parsedSeasonNum) && parsedSeasonNum >= 0 ? parsedSeasonNum : 1;
             const epNum = parseInt(parts[3], 10) || 1;
             const explicitPage = parseInt(parts[4], 10) || 1;
-            const listCtx = memoryFallback.get(`active_list_ctx_${chatId}`);
-            const viewMode = listCtx?.viewMode || "all";
-            const [sDetails, seasonData] = await Promise.all([
-              fetchSeriesDetails(env, seriesId),
-              fetchSeasonDetails(env, seriesId, seasonNum)
-            ]);
-            const epObj = (seasonData?.episodes || []).find(e => Number(e.episode_number) === Number(epNum)) || {
-              episode_number: epNum,
-              season_number: seasonNum,
-              name: `Folge ${epNum}`
-            };
-            const tgUrl = await ensureEpisodeTelegraphUrl(env, seriesId, sDetails, seasonNum, epObj);
-            const codeStr = `S${String(seasonNum).padStart(2, "0")}E${String(epNum).padStart(2, "0")}`;
-            const epTitleClean = (epObj.name || `Folge ${epNum}`).replace(/^(?:S\d+E\d+\s*[–-]\s*)/i, "").trim();
-            const flash = tgUrl
-              ? `📖 *Story bereit (${codeStr} – ${escapeMd(epTitleClean)}):* 👉 *[Jetzt im Instant-View öffnen](${tgUrl})*`
-              : `⚠️ _Telegraph-Artikel für ${codeStr} konnte momentan nicht erstellt werden._`;
-            await showSeriesEpisodes(env, chatId, seriesId, seasonNum, viewMode, explicitPage, null, flash, tgUrl);
+            await showEpisodeDetailCard(env, chatId, seriesId, seasonNum, epNum, explicitPage, null);
             return;
           }
 
@@ -729,14 +759,15 @@
             await sendItemCard(env, chatId, { id: itemId }, typeCode, null, null, loadingMsgId, null, null);
             return;
           }
-          // 2. Detailkarte aus Suche: sdet_m_12345
+          // 2. Detailkarte aus Suche / Facette / Liste: sdet_m_12345
           if (startParam.startsWith("sdet_")) {
             const parts = startParam.split("_");
             const typeCode = parts[1] || "m";
             const itemId = parts[2] || "";
             const targetName = memoryFallback.get(`title_cache_${typeCode}_${itemId}`) || `Titel #${itemId}`;
             const loadingMsgId = await sendLoadingPlaceholder(env, chatId, `sdet_${typeCode}_${itemId}`, targetName);
-            await sendItemCard(env, chatId, { id: itemId }, typeCode, null, null, loadingMsgId, null, "search");
+            const hasOrigin = memoryFallback.has(`card_origin_${chatId}_${typeCode}_${itemId}`);
+            await sendItemCard(env, chatId, { id: itemId }, typeCode, null, null, loadingMsgId, null, hasOrigin ? "keep_origin" : "search");
             return;
           }
           // 3. Filmreihe (Collection): col_12345_m_67890
@@ -1994,7 +2025,7 @@
           await showUniverseDetails(env, chatId, uniId, 1, msgId);
           return;
         }
-        if (data.startsWith("ufilt_fsk_") || data.startsWith("ufilt_gen_") || data.startsWith("ufilt_era_")) {
+        if (data.startsWith("ufilt_fsk_") || data.startsWith("ufilt_gen_") || data.startsWith("ufilt_era_") || data.startsWith("ufilt_stu_") || data.startsWith("ufilt_pla_")) {
           const parts = data.split("_");
           const kind = parts[1];
           const uniId = parts.slice(2).join("_");
@@ -2002,6 +2033,8 @@
           await answerCallbackQuery(cq.id);
           if (kind === "fsk") await showFskDashboard(env, chatId, msgId, false);
           else if (kind === "gen") await showGenreDashboard(env, chatId, msgId, false);
+          else if (kind === "stu") await showStudioDashboard(env, chatId, msgId, false);
+          else if (kind === "pla") await showPlatformDashboard(env, chatId, msgId, false);
           else await showEraDashboard(env, chatId, msgId, false);
           return;
         }
@@ -2029,8 +2062,8 @@
           const sortAction = parts[2];
           const sortKey = `col_sort_${chatId}_${colId}`;
           const prevSort = memoryFallback.get(sortKey) || "year_asc";
-          const { nextSort, label } = resolveNextSort(prevSort, sortAction);
-          await answerCallbackQuery(cq.id, label);
+          const { nextSort, label, toast } = resolveNextSort(prevSort, sortAction);
+          await answerCallbackQuery(cq.id, toast || label);
           await showCollectionDetails(env, chatId, colId, "m", "", msgId, nextSort);
           return;
         }
@@ -2045,28 +2078,18 @@
           await showCollectionDetails(env, chatId, colId, "m", "", msgId);
           return;
         }
-        if (data.startsWith("cfilt_fsk_")) {
-          const colId = data.replace("cfilt_fsk_", "");
+        if (data.startsWith("cfilt_fsk_") || data.startsWith("cfilt_gen_") || data.startsWith("cfilt_era_") || data.startsWith("cfilt_stu_") || data.startsWith("cfilt_pla_")) {
+          const parts = data.split("_");
+          const kind = parts[1];
+          const colId = parts.slice(2).join("_");
           memoryFallback.set(`active_col_${chatId}`, colId);
           memoryFallback.set(`active_list_ctx_${chatId}`, { type: "col", id: colId });
           await answerCallbackQuery(cq.id);
-          await showFskDashboard(env, chatId, msgId, false);
-          return;
-        }
-        if (data.startsWith("cfilt_gen_")) {
-          const colId = data.replace("cfilt_gen_", "");
-          memoryFallback.set(`active_col_${chatId}`, colId);
-          memoryFallback.set(`active_list_ctx_${chatId}`, { type: "col", id: colId });
-          await answerCallbackQuery(cq.id);
-          await showGenreDashboard(env, chatId, msgId, false);
-          return;
-        }
-        if (data.startsWith("cfilt_era_")) {
-          const colId = data.replace("cfilt_era_", "");
-          memoryFallback.set(`active_col_${chatId}`, colId);
-          memoryFallback.set(`active_list_ctx_${chatId}`, { type: "col", id: colId });
-          await answerCallbackQuery(cq.id);
-          await showEraDashboard(env, chatId, msgId, false);
+          if (kind === "fsk") await showFskDashboard(env, chatId, msgId, false);
+          else if (kind === "gen") await showGenreDashboard(env, chatId, msgId, false);
+          else if (kind === "stu") await showStudioDashboard(env, chatId, msgId, false);
+          else if (kind === "pla") await showPlatformDashboard(env, chatId, msgId, false);
+          else await showEraDashboard(env, chatId, msgId, false);
           return;
         }
 
@@ -2128,8 +2151,8 @@
           // Wenn derselbe Tab (z.B. 💎 Geheimtipps, 🆕 Neueste, 🌟 Beliebt) noch einmal angetippt wird -> Sortierreihenfolge umkehren!
           if (prevCtx && prevCtx.type === "gbr" && prevCtx.id === `${typeCode}_${genreId}_${mode}_${pageNum}`) {
             const inverted = invertSortDirection(prevSort);
-            nextSortOverride = inverted.nextSort;
-            await answerCallbackQuery(cq.id, `🔄 Sortierung umgekehrt (${inverted.arrow})`);
+            nextSortOverride = typeof inverted === "string" ? inverted : inverted.nextSort;
+            await answerCallbackQuery(cq.id, "🔄 Sortierung umgekehrt");
           } else {
             await answerCallbackQuery(cq.id, "🎬 Lade Entdecker-Liste...");
           }
@@ -2148,8 +2171,8 @@
           const sortKey = `gbr_sort_${chatId}_${typeCode}_${genreId}_${mode}`;
           const defaultSort = mode === "new" ? "year_desc" : (mode === "top" || mode === "gems") ? "rating_desc" : "pop_desc";
           const prevSort = memoryFallback.get(sortKey) || defaultSort;
-          const { nextSort, label } = resolveNextSort(prevSort, sortAction);
-          await answerCallbackQuery(cq.id, label);
+          const { nextSort, toast, label } = resolveNextSort(prevSort, sortAction);
+          await answerCallbackQuery(cq.id, toast || label);
           await showGenreBrowseList(env, chatId, typeCode, genreId, mode, pageNum, msgId, nextSort);
           return;
         }
@@ -2165,7 +2188,7 @@
           await showGenreBrowseList(env, chatId, typeCode || "m", genreId || "all", mode || "trend", parseInt(pageStr, 10) || 1, msgId);
           return;
         }
-        if (data.startsWith("gfilt_fsk_") || data.startsWith("gfilt_gen_") || data.startsWith("gfilt_era_")) {
+        if (data.startsWith("gfilt_fsk_") || data.startsWith("gfilt_gen_") || data.startsWith("gfilt_era_") || data.startsWith("gfilt_stu_") || data.startsWith("gfilt_pla_")) {
           const parts = data.split("_");
           const kind = parts[1];
           const ctxKey = parts.slice(2).join("_");
@@ -2173,6 +2196,8 @@
           await answerCallbackQuery(cq.id);
           if (kind === "fsk") await showFskDashboard(env, chatId, msgId, false);
           else if (kind === "gen") await showGenreDashboard(env, chatId, msgId, false);
+          else if (kind === "stu") await showStudioDashboard(env, chatId, msgId, false);
+          else if (kind === "pla") await showPlatformDashboard(env, chatId, msgId, false);
           else await showEraDashboard(env, chatId, msgId, false);
           return;
         }
@@ -2208,8 +2233,8 @@
 
           if (prevCtx && prevCtx.type === "ybr" && (prevCtx.id === `${typeCode}_${year}_${mode}_${pageNum}` || prevCtx.id === `${typeCode}_${year}_${mode}_${pageNum}_${originId}`)) {
             const inverted = invertSortDirection(prevSort);
-            nextSortOverride = inverted.nextSort;
-            await answerCallbackQuery(cq.id, `🔄 Sortierung umgekehrt (${inverted.arrow})`);
+            nextSortOverride = typeof inverted === "string" ? inverted : inverted.nextSort;
+            await answerCallbackQuery(cq.id, "🔄 Sortierung umgekehrt");
           } else {
             await answerCallbackQuery(cq.id, `📅 Lade Jahrgang ${year}...`);
           }
@@ -2227,8 +2252,8 @@
           const sortKey = `ybr_sort_${chatId}_${typeCode}_${year}_${mode}`;
           const defaultSort = (mode === "top" || mode === "gems") ? "rating_desc" : "pop_desc";
           const prevSort = memoryFallback.get(sortKey) || defaultSort;
-          const { nextSort, label } = resolveNextSort(prevSort, sortAction);
-          await answerCallbackQuery(cq.id, label);
+          const { nextSort, label, toast } = resolveNextSort(prevSort, sortAction);
+          await answerCallbackQuery(cq.id, toast || label);
           await showYearBrowseList(env, chatId, typeCode, year, mode, pageNum, msgId, nextSort);
           return;
         }
@@ -2243,7 +2268,7 @@
           await showYearBrowseList(env, chatId, typeCode || "m", year || "2024", mode || "pop", parseInt(pageStr, 10) || 1, msgId);
           return;
         }
-        if (data.startsWith("yfilt_fsk_") || data.startsWith("yfilt_gen_") || data.startsWith("yfilt_era_")) {
+        if (data.startsWith("yfilt_fsk_") || data.startsWith("yfilt_gen_") || data.startsWith("yfilt_era_") || data.startsWith("yfilt_stu_") || data.startsWith("yfilt_pla_")) {
           const parts = data.split("_");
           const kind = parts[1];
           const ctxKey = parts.slice(2).join("_");
@@ -2251,6 +2276,77 @@
           await answerCallbackQuery(cq.id);
           if (kind === "fsk") await showFskDashboard(env, chatId, msgId, false);
           else if (kind === "gen") await showGenreDashboard(env, chatId, msgId, false);
+          else if (kind === "stu") await showStudioDashboard(env, chatId, msgId, false);
+          else if (kind === "pla") await showPlatformDashboard(env, chatId, msgId, false);
+          else await showEraDashboard(env, chatId, msgId, false);
+          return;
+        }
+
+        // --- KLICKBARE FACETTEN (Studio, Streaming-Plattform, Land, FSK) ---
+        if (data.startsWith("facet_")) {
+          const parts = data.split("_");
+          const kind = parts[1] || "studio";
+          const originId = parts.length >= 6 ? (parts[parts.length - 1] || "") : "";
+          const pageNum = parseInt(parts[parts.length - 2], 10) || 1;
+          const typeCode = parts[parts.length - 3] === "s" ? "s" : "m";
+          const val = parts.slice(2, -3).join("_");
+          await answerCallbackQuery(cq.id, "✨ Lade Liste…");
+          if (msgId && cq.message?.photo) {
+            await deleteMessage(chatId, msgId);
+            await showFacetBrowseList(env, chatId, kind, val, typeCode, pageNum, originId, null);
+          } else {
+            await showFacetBrowseList(env, chatId, kind, val, typeCode, pageNum, originId, msgId);
+          }
+          return;
+        }
+
+        if (data.startsWith("fsort_")) {
+          const parts = data.split("_");
+          const kind = parts[1] || "studio";
+          const sortAction = parts[parts.length - 1] || "pop";
+          const originId = parts[parts.length - 2] || "";
+          const pageNum = parseInt(parts[parts.length - 3], 10) || 1;
+          const typeCode = parts[parts.length - 4] === "s" ? "s" : "m";
+          const val = parts.slice(2, -4).join("_");
+          const sortKey = `fac_sort_${chatId}_${kind}_${val}_${typeCode}`;
+          const prevSort = memoryFallback.get(sortKey) || "pop_desc";
+          const { nextSort, toast, label } = resolveNextSort(prevSort, sortAction);
+          await answerCallbackQuery(cq.id, toast || label);
+          await showFacetBrowseList(env, chatId, kind, val, typeCode, pageNum, originId, msgId, nextSort);
+          return;
+        }
+
+        if (data.startsWith("ffilt_tog_")) {
+          const ctxKey = data.replace("ffilt_tog_", "");
+          const ctxParts = ctxKey.split("_");
+          const kind = ctxParts[0] || "studio";
+          const originId = ctxParts[ctxParts.length - 1] || "";
+          const pageNum = parseInt(ctxParts[ctxParts.length - 2], 10) || 1;
+          const typeCode = ctxParts[ctxParts.length - 3] === "s" ? "s" : "m";
+          const val = ctxParts.slice(1, -3).join("_");
+          const settings = await getUserSettings(env, chatId);
+          settings.filtersActive = !(settings.filtersActive !== false);
+          await saveUserSettings(env, chatId, settings);
+          await answerCallbackQuery(cq.id, settings.filtersActive ? "🟢 Listen-Filter AKTIV!" : "🔴 Listen-Filter AUS!");
+          await showFacetBrowseList(env, chatId, kind, val, typeCode, pageNum, originId, msgId);
+          return;
+        }
+
+        if (data.startsWith("ffilt_fsk_") || data.startsWith("ffilt_gen_") || data.startsWith("ffilt_era_") || data.startsWith("ffilt_stu_") || data.startsWith("ffilt_pla_")) {
+          const parts = data.split("_");
+          const kind = parts[1];
+          const ctxKey = parts.slice(2).join("_");
+          const prevCtx = memoryFallback.get(`active_list_ctx_${chatId}`);
+          memoryFallback.set(`active_list_ctx_${chatId}`, {
+            type: "facet",
+            id: ctxKey,
+            label: prevCtx?.label || "Liste"
+          });
+          await answerCallbackQuery(cq.id);
+          if (kind === "fsk") await showFskDashboard(env, chatId, msgId, false);
+          else if (kind === "gen") await showGenreDashboard(env, chatId, msgId, false);
+          else if (kind === "stu") await showStudioDashboard(env, chatId, msgId, false);
+          else if (kind === "pla") await showPlatformDashboard(env, chatId, msgId, false);
           else await showEraDashboard(env, chatId, msgId, false);
           return;
         }
@@ -2259,19 +2355,68 @@
           const parts = data.split("_");
           const typeCode = parts[1] || "m";
           const year = parts[2] || "2024";
-          await answerCallbackQuery(cq.id, `🎲 Suche Zufalls-Titel aus ${year}...`);
-          if (msgId) await deleteMessage(chatId, msgId);
-          const loadingMsgId = await sendLoadingPlaceholder(env, chatId, `yrand_${typeCode}_${year}`, `Jahrgang ${year}`);
+          const canEditInPlace = Boolean(msgId && !cq.message?.photo);
+          await answerCallbackQuery(cq.id, `🎲 Suche Zufalls-Titel aus ${year}…`);
+          let loadingMsgId = null;
+          if (!canEditInPlace) {
+            if (msgId) await deleteMessage(chatId, msgId);
+            loadingMsgId = await sendLoadingPlaceholder(env, chatId, `yrand_${typeCode}_${year}`, `Jahrgang ${year}`);
+          }
           const randPage = Math.floor(Math.random() * 3) + 1;
           const pageData = await fetchYearBrowsePage(env, typeCode, year, "pop", randPage);
           const list = pageData?.results || [];
           if (list.length > 0) {
             const pick = list[Math.floor(Math.random() * list.length)];
-            await sendItemCard(env, chatId, pick, typeCode, null, null, loadingMsgId, null, null);
+            await sendItemCard(
+              env,
+              chatId,
+              pick,
+              typeCode,
+              null,
+              null,
+              loadingMsgId,
+              null,
+              null,
+              canEditInPlace ? { editMessageId: msgId } : null
+            );
           } else {
             if (loadingMsgId) await deleteMessage(chatId, loadingMsgId);
-            await showYearActionMenu(env, chatId, year, typeCode, "", null);
+            await showYearActionMenu(env, chatId, year, typeCode, "", canEditInPlace ? msgId : null);
           }
+          return;
+        }
+
+        // --- NATIVE EPISODEN-DETAILKARTE (In-Place mit Szenenbild & Vor/Zurück) ---
+        if (data.startsWith("epdet_")) {
+          const parts = data.split("_");
+          const seriesId = parts[1];
+          const parsedSeasonNum = parseInt(parts[2], 10);
+          const seasonNum = Number.isFinite(parsedSeasonNum) && parsedSeasonNum >= 0 ? parsedSeasonNum : 1;
+          const epNum = parseInt(parts[3], 10) || 1;
+          const returnPage = parseInt(parts[4], 10) || 1;
+          await answerCallbackQuery(cq.id, "📖 Lade Episode…");
+          if (msgId && cq.message?.photo) {
+            await deleteMessage(chatId, msgId);
+            await showEpisodeDetailCard(env, chatId, seriesId, seasonNum, epNum, returnPage, null);
+          } else {
+            await showEpisodeDetailCard(env, chatId, seriesId, seasonNum, epNum, returnPage, msgId);
+          }
+          return;
+        }
+
+        if (data.startsWith("epdetsv_")) {
+          const parts = data.split("_");
+          const seriesId = parts[1];
+          const parsedSeasonNum = parseInt(parts[2], 10);
+          const seasonNum = Number.isFinite(parsedSeasonNum) && parsedSeasonNum >= 0 ? parsedSeasonNum : 1;
+          const epNum = parseInt(parts[3], 10) || 1;
+          const returnPage = parseInt(parts[4], 10) || 1;
+          const res = await saveEpisodeById(env, chatId, seriesId, seasonNum, epNum);
+          await answerCallbackQuery(
+            cq.id,
+            res.saved ? `⭐ "${res.title}" gespeichert!` : `🗑️ "${res.title}" entfernt.`
+          );
+          await showEpisodeDetailCard(env, chatId, seriesId, seasonNum, epNum, returnPage, cq.message?.photo ? null : msgId);
           return;
         }
 
@@ -2407,7 +2552,12 @@
           const originType = parts[3] || "m";
           const originId = parts[4] || "";
           await answerCallbackQuery(cq.id, "🎬 Lade Filmografie...");
-          await displayPersonCredits(env, chatId, personId, pageNum, originType, originId, msgId);
+          if (msgId && cq.message?.photo) {
+            await deleteMessage(chatId, msgId);
+            await displayPersonCredits(env, chatId, personId, pageNum, originType, originId, null);
+          } else {
+            await displayPersonCredits(env, chatId, personId, pageNum, originType, originId, msgId);
+          }
           return;
         }
 
@@ -2425,6 +2575,38 @@
           return;
         }
 
+        // Rollen- & VIP-Filter in Person-Filmografie: pfilt_role_PERSONID_ROLE_TYPE_ORIGIN | pfilt_vip_PERSONID_TYPE_ORIGIN
+        if (data.startsWith("pfilt_role_")) {
+          const parts = data.split("_");
+          const personId = parts[2];
+          const roleVal = ["all", "cast", "crew"].includes(parts[3]) ? parts[3] : "all";
+          const originType = parts[4] || "m";
+          const originId = parts[5] || "";
+          memoryFallback.set(`per_role_${chatId}_${personId}`, roleVal);
+          const roleMsg = roleVal === "cast" ? "🎭 Nur Schauspiel" : roleVal === "crew" ? "🎬 Nur Regie" : "📋 Alle Rollen";
+          await answerCallbackQuery(cq.id, roleMsg);
+          await displayPersonCredits(env, chatId, personId, 1, originType, originId, cq.message?.photo ? null : msgId);
+          return;
+        }
+
+        if (data.startsWith("pfilt_vip_")) {
+          const isBotVip = typeof canSeeBotVipInfo === "function" ? await canSeeBotVipInfo(env, chatId) : false;
+          if (!isBotVip) {
+            await answerCallbackQuery(cq.id, "Nicht verfügbar.");
+            return;
+          }
+          const parts = data.split("_");
+          const personId = parts[2];
+          const originType = parts[3] || "m";
+          const originId = parts[4] || "";
+          const vipKey = `per_vip_${chatId}_${personId}`;
+          const nextVip = !Boolean(memoryFallback.get(vipKey));
+          memoryFallback.set(vipKey, nextVip);
+          await answerCallbackQuery(cq.id, nextVip ? "★ Nur VIP-Katalog aktiv!" : "★ Alle Titel sichtbar");
+          await displayPersonCredits(env, chatId, personId, 1, originType, originId, cq.message?.photo ? null : msgId);
+          return;
+        }
+
         // Filter in Person-Filmografie: pfilt_...
         if (data.startsWith("pfilt_tog_")) {
           const perId = data.replace("pfilt_tog_", "");
@@ -2435,7 +2617,7 @@
           await displayPersonCredits(env, chatId, perId, 1, "m", "", msgId);
           return;
         }
-        if (data.startsWith("pfilt_fsk_") || data.startsWith("pfilt_gen_") || data.startsWith("pfilt_era_")) {
+        if (data.startsWith("pfilt_fsk_") || data.startsWith("pfilt_gen_") || data.startsWith("pfilt_era_") || data.startsWith("pfilt_stu_") || data.startsWith("pfilt_pla_")) {
           const parts = data.split("_");
           const kind = parts[1];
           const perId = parts.slice(2).join("_");
@@ -2443,6 +2625,8 @@
           await answerCallbackQuery(cq.id);
           if (kind === "fsk") await showFskDashboard(env, chatId, msgId, false);
           else if (kind === "gen") await showGenreDashboard(env, chatId, msgId, false);
+          else if (kind === "stu") await showStudioDashboard(env, chatId, msgId, false);
+          else if (kind === "pla") await showPlatformDashboard(env, chatId, msgId, false);
           else await showEraDashboard(env, chatId, msgId, false);
           return;
         }
@@ -2903,19 +3087,42 @@
 
         if (data === "main_menu") {
           await answerCallbackQuery(cq.id);
-          await deleteMessage(chatId, msgId);
-          await initialMenu(env, chatId, cq.message.chat?.first_name || "Filmfreund");
+          const firstName = cq.message.chat?.first_name || "Filmfreund";
+          if (msgId && cq.message?.photo) {
+            await deleteMessage(chatId, msgId);
+            await initialMenu(env, chatId, firstName, null);
+          } else {
+            await initialMenu(env, chatId, firstName, msgId || null);
+          }
           return;
         }
 
         if (data === "trigger_search") {
           await answerCallbackQuery(cq.id);
-          await deleteMessage(chatId, msgId);
-          const sent = await sendMessage(chatId, `🔍 *TITEL SUCHEN*\n${SEP}\nSchreibe den gesuchten Film, die Serie oder Person in den Chat:`, {
+          const promptTextV2 =
+            `🔍 *${escapeMdV2("TITEL SUCHEN")}*\n` +
+            `${escapeMdV2(SEP)}\n` +
+            `${escapeMdV2("Schreibe den gesuchten Film, die Serie oder Person in den Chat:")}\n\n` +
+            `💡 _${escapeMdV2("Tipp: Auch direkt per @-Inline-Suche mit Vorschaubildern möglich.")}_`;
+          const promptOpts = {
+            parse_mode: "MarkdownV2",
+            link_preview_options: { is_disabled: true },
             reply_markup: {
-              inline_keyboard: [buildFooterRow(chatId, true)]
+              inline_keyboard: [
+                [{ text: "🔎 Direkt per Inline suchen", switch_inline_query_current_chat: "" }],
+                buildFooterRow(chatId, true)
+              ]
             }
-          });
+          };
+          if (msgId && !cq.message?.photo) {
+            const edited = await editMessageText(chatId, msgId, promptTextV2, promptOpts);
+            if (edited) {
+              await setUserPromptState(env, chatId, msgId, "search");
+              return;
+            }
+          }
+          if (msgId) await deleteMessage(chatId, msgId);
+          const sent = await sendMessage(chatId, promptTextV2, promptOpts);
           if (sent && sent.result) {
             await setUserPromptState(env, chatId, sent.result.message_id, "search");
           }
@@ -3001,14 +3208,29 @@
           return;
         }
 
-        if (data === "back_to_search") {
-          await answerCallbackQuery(cq.id);
-          await deleteMessage(chatId, msgId);
+        if (data === "smedia_only") {
+          await answerCallbackQuery(cq.id, "🔍 Lade Titel-Treffer...");
+          if (msgId && cq.message?.photo) {
+            await deleteMessage(chatId, msgId);
+          }
           const state = await getSearchState(env, chatId);
           if (state && state.query) {
-            await displaySearchResults(env, chatId, state.query, state.page || 1, null, state.sortBy, state.ignoreFilters);
+            await displaySearchResults(env, chatId, state.query, 1, (msgId && !cq.message?.photo) ? msgId : null, state.sortBy, state.ignoreFilters, true);
           } else {
             await initialMenu(env, chatId);
+          }
+          return;
+        }
+
+        if (data === "back_to_search") {
+          await answerCallbackQuery(cq.id);
+          const canEditInPlace = Boolean(msgId && !cq.message?.photo);
+          if (!canEditInPlace && msgId) await deleteMessage(chatId, msgId);
+          const state = await getSearchState(env, chatId);
+          if (state && state.query) {
+            await displaySearchResults(env, chatId, state.query, state.page || 1, canEditInPlace ? msgId : null, state.sortBy, state.ignoreFilters, true);
+          } else {
+            await initialMenu(env, chatId, cq.message.chat?.first_name || "Filmfreund", canEditInPlace ? msgId : null);
           }
           return;
         }
@@ -3018,14 +3240,30 @@
           const typeCode = parts[1];
           const itemId = parts[2];
 
-          let targetName = memoryFallback.get(`title_cache_${typeCode}_${itemId}`) || `Titel #${itemId}`;
-          await answerCallbackQuery(cq.id);
-          await deleteMessage(chatId, msgId);
-          const loadingMsgId = await sendLoadingPlaceholder(env, chatId, `sdet_${typeCode}_${itemId}`, targetName);
+          const targetName = memoryFallback.get(`title_cache_${typeCode}_${itemId}`) || `Titel #${itemId}`;
+          const canEditInPlace = Boolean(msgId && !cq.message?.photo);
+          await answerCallbackQuery(cq.id, canEditInPlace ? "🎬 Lade Titel…" : undefined);
+
+          let loadingMsgId = null;
+          if (!canEditInPlace) {
+            if (msgId) await deleteMessage(chatId, msgId);
+            loadingMsgId = await sendLoadingPlaceholder(env, chatId, `sdet_${typeCode}_${itemId}`, targetName);
+          }
 
           const mockItem = { id: itemId };
           const hasOrigin = memoryFallback.has(`card_origin_${chatId}_${typeCode}_${itemId}`);
-          await sendItemCard(env, chatId, mockItem, typeCode, null, cq.id, loadingMsgId, null, hasOrigin ? "keep_origin" : "search");
+          await sendItemCard(
+            env,
+            chatId,
+            mockItem,
+            typeCode,
+            null,
+            null,
+            loadingMsgId,
+            null,
+            hasOrigin ? "keep_origin" : "search",
+            canEditInPlace ? { editMessageId: msgId } : null
+          );
           return;
         }
 
@@ -3147,21 +3385,89 @@
           return;
         }
 
+        if (data === "toggle_vip_only") {
+          const isBotVip = typeof canSeeBotVipInfo === "function" ? await canSeeBotVipInfo(env, chatId) : false;
+          if (!isBotVip) {
+            await answerCallbackQuery(cq.id, "Nicht verfügbar.");
+            return;
+          }
+          const settings = await getUserSettings(env, chatId);
+          settings.onlyVipStreams = !Boolean(settings.onlyVipStreams);
+          await saveUserSettings(env, chatId, settings);
+          await answerCallbackQuery(
+            cq.id,
+            settings.onlyVipStreams ? "★ Nur VIP-Katalog-Titel aktiviert!" : "★ Alle Titel wieder sichtbar!"
+          );
+          await showSettingsOverview(env, chatId, msgId);
+          return;
+        }
+
+        if (data.startsWith("reset_filt_")) {
+          const cat = data.replace("reset_filt_", "");
+          const settings = await getUserSettings(env, chatId);
+          if (cat === "fsk") {
+            settings.includedFsk = [];
+            settings.excludedFsk = [];
+            await saveUserSettings(env, chatId, settings);
+            await answerCallbackQuery(cq.id, "🔄 FSK-Filter zurückgesetzt!");
+            await showFskDashboard(env, chatId, msgId);
+          } else if (cat === "genres") {
+            settings.includedGenres = [];
+            settings.excludedGenres = [];
+            await saveUserSettings(env, chatId, settings);
+            await answerCallbackQuery(cq.id, "🔄 Genre-Filter zurückgesetzt!");
+            await showGenreDashboard(env, chatId, msgId);
+          } else if (cat === "studios") {
+            settings.includedStudios = [];
+            settings.excludedStudios = [];
+            await saveUserSettings(env, chatId, settings);
+            await answerCallbackQuery(cq.id, "🔄 Studio-Filter zurückgesetzt!");
+            await showStudioDashboard(env, chatId, msgId);
+          } else if (cat === "platforms") {
+            settings.includedPlatforms = [];
+            settings.excludedPlatforms = [];
+            await saveUserSettings(env, chatId, settings);
+            await answerCallbackQuery(cq.id, "🔄 Plattform-Filter zurückgesetzt!");
+            await showPlatformDashboard(env, chatId, msgId);
+          } else if (cat === "eras") {
+            settings.includedEras = [];
+            settings.excludedEras = [];
+            await saveUserSettings(env, chatId, settings);
+            await answerCallbackQuery(cq.id, "🔄 Epochen-Filter zurückgesetzt!");
+            await showEraDashboard(env, chatId, msgId);
+          } else {
+            settings.includedFsk = [];
+            settings.excludedFsk = [];
+            settings.includedGenres = [];
+            settings.excludedGenres = [];
+            settings.includedStudios = [];
+            settings.excludedStudios = [];
+            settings.includedPlatforms = [];
+            settings.excludedPlatforms = [];
+            settings.includedEras = [];
+            settings.excludedEras = [];
+            settings.showUnreleased = false;
+            settings.onlyVipStreams = false;
+            settings.filtersActive = true;
+            await saveUserSettings(env, chatId, settings);
+            await answerCallbackQuery(cq.id, "🔄 Alle Filter zurückgesetzt!");
+            await showSettingsOverview(env, chatId, msgId);
+          }
+          return;
+        }
+
         if (data.startsWith("toggle_fsk_")) {
           const fsk = data.replace("toggle_fsk_", "");
           const settings = await getUserSettings(env, chatId);
-          let excluded = settings.excludedFsk || [];
-
-          if (excluded.includes(fsk)) {
-            excluded = excluded.filter(item => item !== fsk);
-            await answerCallbackQuery(cq.id, `✅ ${formatFskCompact(fsk)} erlaubt!`);
-          } else {
-            excluded.push(fsk);
-            await answerCallbackQuery(cq.id, `❌ ${formatFskCompact(fsk)} gesperrt!`);
-          }
-
-          settings.excludedFsk = excluded;
+          const nextState = cycleIncludeExcludeSetting(settings, "includedFsk", "excludedFsk", fsk);
           await saveUserSettings(env, chatId, settings);
+          const fskLabel = formatFskCompact(fsk);
+          const msg = nextState === "included"
+            ? `🟢 ${fskLabel} eingeschlossen (Nur diese)!`
+            : nextState === "excluded"
+              ? `❌ ${fskLabel} ausgeschlossen (Gesperrt)!`
+              : `⚪ ${fskLabel} auf neutral gesetzt!`;
+          await answerCallbackQuery(cq.id, msg);
           await showFskDashboard(env, chatId, msgId);
           return;
         }
@@ -3175,20 +3481,16 @@
         if (data.startsWith("toggle_era_")) {
           const eraId = data.replace("toggle_era_", "");
           const settings = await getUserSettings(env, chatId);
-          let excluded = settings.excludedEras || [];
           const eraObj = ERA_OPTIONS.find(e => e.id === eraId);
           const label = eraObj ? eraObj.label : eraId;
-
-          if (excluded.includes(eraId)) {
-            excluded = excluded.filter(item => item !== eraId);
-            await answerCallbackQuery(cq.id, `✅ "${label}" erlaubt!`);
-          } else {
-            excluded.push(eraId);
-            await answerCallbackQuery(cq.id, `❌ "${label}" gesperrt!`);
-          }
-
-          settings.excludedEras = excluded;
+          const nextState = cycleIncludeExcludeSetting(settings, "includedEras", "excludedEras", eraId);
           await saveUserSettings(env, chatId, settings);
+          const msg = nextState === "included"
+            ? `🟢 "${label}" eingeschlossen (Nur diese)!`
+            : nextState === "excluded"
+              ? `❌ "${label}" ausgeschlossen (Gesperrt)!`
+              : `⚪ "${label}" auf neutral gesetzt!`;
+          await answerCallbackQuery(cq.id, msg);
           await showEraDashboard(env, chatId, msgId);
           return;
         }
@@ -3229,6 +3531,47 @@
           } else {
             await answerCallbackQuery(cq.id, "Eintrag nicht mehr vorhanden.", true);
           }
+          return;
+        }
+
+        // Optional: VIP-Verfügbarkeits-Benachrichtigung umschalten ("🔔 Benachrichtigen, sobald im VIP")
+        if (data.startsWith("vipalert_")) {
+          if (isGroupOrChannelChat(chatId)) {
+            await answerCallbackQuery(cq.id, "🔒 Nur im privaten Bot-Chat verfügbar.", true);
+            return;
+          }
+          const parts = data.split("_");
+          const typeCode = parts[1] === "s" ? "s" : (parts[1] === "m" ? "m" : "");
+          const itemId = Number(parts[2] || 0);
+          if (!typeCode || !Number.isInteger(itemId) || itemId <= 0) {
+            await answerCallbackQuery(cq.id, "Ungültige Titel-ID.", true);
+            return;
+          }
+          const isBotVip = typeof canSeeBotVipInfo === "function" ? await canSeeBotVipInfo(env, chatId) : false;
+          if (!isBotVip) {
+            await answerCallbackQuery(cq.id, "🔒 Nur für verifizierte VIP-Konten verfügbar.", true);
+            return;
+          }
+          if (typeof tpV20ToggleBotWatchAlert !== "function") {
+            await answerCallbackQuery(cq.id, "Benachrichtigungsdienst derzeit nicht verfügbar.", true);
+            return;
+          }
+          const toggleRes = await tpV20ToggleBotWatchAlert(env, chatId, typeCode, itemId);
+          if (!toggleRes || !toggleRes.ok) {
+            const errMsg = toggleRes?.error === "ALERT_LIMIT_REACHED"
+              ? "Maximal 100 aktive Benachrichtigungen erreicht."
+              : "Konnte Benachrichtigung nicht speichern.";
+            await answerCallbackQuery(cq.id, errMsg, true);
+            return;
+          }
+          if (toggleRes.already_available) {
+            await answerCallbackQuery(cq.id, "🎉 Dieser Titel ist bereits im VIP-Katalog verfügbar!", true);
+          } else if (toggleRes.active) {
+            await answerCallbackQuery(cq.id, "🔔 Aktiv! Ich benachrichtige dich, sobald der Titel im VIP-Katalog ist.", false);
+          } else {
+            await answerCallbackQuery(cq.id, "🔕 VIP-Benachrichtigung deaktiviert.", false);
+          }
+          await sendItemCard(env, chatId, { id: itemId }, typeCode, null, null, null, null, "keep_origin", { editMsgId: msgId });
           return;
         }
 
@@ -3347,22 +3690,65 @@
           return;
         }
 
-        // DUAL-SIMILAR-SEARCH:
-        // 1) "simanchor_TYPE_ID" -> Sucht weitere Alternativen zum ursprünglichen Anker-Film (z.B. "Der Herr der Ringe")
+        // ÄHNLICHE-TITEL-KARUSSELL (In-Place editMessageText + Poster-Wechsel):
+        // 0) "simnav_TYPE_ANCHORID_INDEX" -> Blättert im Karussell deterministisch vor/zurück ohne Nachricht zu löschen!
+        if (data.startsWith("simnav_")) {
+          const parts = data.split("_");
+          const typeCode = parts[1] || "m";
+          const anchorId = parts[2];
+          const targetIdx = parseInt(parts[3], 10);
+          const canEditInPlace = Boolean(msgId && !cq.message?.photo);
+          await executeSimilarSearch(
+            env,
+            chatId,
+            typeCode,
+            anchorId,
+            true,
+            cq.id,
+            canEditInPlace ? null : msgId,
+            Number.isFinite(targetIdx) ? targetIdx : 0,
+            canEditInPlace ? msgId : null
+          );
+          return;
+        }
+
+        // 1) "simanchor_TYPE_ID" -> Nächste Alternative zum ursprünglichen Anker-Film
         if (data.startsWith("simanchor_")) {
           const parts = data.split("_");
           const typeCode = parts[1];
           const anchorId = parts[2];
-          await executeSimilarSearch(env, chatId, typeCode, anchorId, true, cq.id, msgId);
+          const canEditInPlace = Boolean(msgId && !cq.message?.photo);
+          await executeSimilarSearch(
+            env,
+            chatId,
+            typeCode,
+            anchorId,
+            true,
+            cq.id,
+            canEditInPlace ? null : msgId,
+            null,
+            canEditInPlace ? msgId : null
+          );
           return;
         }
 
-        // 2) "sim_TYPE_ID" -> Sucht Alternativen zum aktuell ausgewählten Film (und setzt diesen als neuen Anker)
+        // 2) "sim_TYPE_ID" -> Startet Karussell ähnlicher Titel zum aktuellen Film (setzt neuen Anker)
         if (data.startsWith("sim_")) {
           const parts = data.split("_");
           const typeCode = parts[1];
           const itemId = parts[2];
-          await executeSimilarSearch(env, chatId, typeCode, itemId, false, cq.id, msgId);
+          const canEditInPlace = Boolean(msgId && !cq.message?.photo);
+          await executeSimilarSearch(
+            env,
+            chatId,
+            typeCode,
+            itemId,
+            false,
+            cq.id,
+            canEditInPlace ? null : msgId,
+            0,
+            canEditInPlace ? msgId : null
+          );
           return;
         }
 

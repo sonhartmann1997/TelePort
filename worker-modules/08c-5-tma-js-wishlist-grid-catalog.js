@@ -3156,3 +3156,452 @@
           returnToHeroSpotlightFromCatalogClient(ev);
         }
       }
+
+      // =========================================================================
+      // VIP-VERFÜGBARKEITS-BENACHRICHTIGUNGEN (Mini-App + PWA + Native Android)
+      // Free-Tier-optimiert: 0 Extra-Requests beim Delta-Sync, ETag/304 bei Server-Sync
+      // =========================================================================
+      const TP_VIP_WATCH_ALERTS_STORAGE_KEY = "tp_vip_watch_alerts_v1";
+      const TP_VIP_WATCH_ALERTS_ETAG_KEY = "tp_vip_watch_alerts_etag_v1";
+      let _tpVipAlertsEtag = "";
+      try { _tpVipAlertsEtag = String(sessionStorage.getItem(TP_VIP_WATCH_ALERTS_ETAG_KEY) || ""); } catch (_e) {}
+      let _tpVipAlertsLastServerSyncAt = 0;
+
+      function setVipAlertsEtagClient(val) {
+        _tpVipAlertsEtag = String(val || "");
+        try {
+          if (_tpVipAlertsEtag) sessionStorage.setItem(TP_VIP_WATCH_ALERTS_ETAG_KEY, _tpVipAlertsEtag);
+          else sessionStorage.removeItem(TP_VIP_WATCH_ALERTS_ETAG_KEY);
+        } catch (_e) {}
+      }
+
+      function normalizeVipAlertMediaIdClient(type, id) {
+        const numId = Number(id || 0);
+        if (!Number.isInteger(numId) || numId <= 0) return "";
+        const isTv = type === "s" || type === "tv" || type === "series";
+        return (isTv ? "tv_" : "m_") + String(numId);
+      }
+
+      function parseVipAlertMediaIdClient(mediaId) {
+        const m = String(mediaId || "").trim().match(/^(m|tv)_([1-9]\\d{0,9})$/);
+        if (!m) return null;
+        return {
+          mediaId: m[1] + "_" + m[2],
+          typeCode: m[1] === "tv" ? "s" : "m",
+          tmdbId: Number(m[2])
+        };
+      }
+
+      function getVipWatchAlertsMapClient() {
+        try {
+          const raw = localStorage.getItem(TP_VIP_WATCH_ALERTS_STORAGE_KEY);
+          if (!raw) return {};
+          const parsed = JSON.parse(raw);
+          return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+        } catch (_e) {
+          return {};
+        }
+      }
+
+      function saveVipWatchAlertsMapClient(mapObj) {
+        const clean = mapObj && typeof mapObj === "object" ? mapObj : {};
+        try {
+          localStorage.setItem(TP_VIP_WATCH_ALERTS_STORAGE_KEY, JSON.stringify(clean));
+        } catch (_e) {}
+        syncWatchedVipAlertsToNativeAndroidClient(clean);
+      }
+
+      function isVipWatchAlertActiveClient(type, id) {
+        const mid = normalizeVipAlertMediaIdClient(type, id);
+        if (!mid) return false;
+        const entry = getVipWatchAlertsMapClient()[mid];
+        return Boolean(entry && entry.status !== "notified" && entry.status !== "dismissed");
+      }
+
+      function syncWatchedVipAlertsToNativeAndroidClient(mapObj) {
+        try {
+          if (!window.TelePortNative || typeof window.TelePortNative.syncWatchedVipAlerts !== "function") return;
+          const entries = Object.values(mapObj || {})
+            .filter(it => it && it.mediaId && it.status !== "notified" && it.status !== "dismissed")
+            .slice(0, 100)
+            .map(it => ({
+              mediaId: String(it.mediaId),
+              typeCode: it.typeCode === "s" ? "s" : "m",
+              tmdbId: Number(it.tmdbId || 0),
+              title: String(it.title || "").slice(0, 120)
+            }));
+          window.TelePortNative.syncWatchedVipAlerts(JSON.stringify(entries));
+        } catch (_e) {}
+      }
+
+      function buildVipWatchAlertsAuthHeadersClient(extraHeaders) {
+        const headers = Object.assign({ "Content-Type": "application/json" }, extraHeaders || {});
+        try {
+          const v1Tok = (window.TelePortKeyring && typeof window.TelePortKeyring.getSessionToken === "function")
+            ? String(window.TelePortKeyring.getSessionToken() || "").trim()
+            : "";
+          if (v1Tok) headers["X-Teleport-Session"] = v1Tok;
+          const devId = (window.TelePortKeyring && typeof window.TelePortKeyring.getDeviceId === "function")
+            ? String(window.TelePortKeyring.getDeviceId() || "").trim()
+            : String(localStorage.getItem("tp_v1_device_id") || "").trim();
+          if (devId) headers["X-Device-Id"] = devId;
+          const initData = (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData)
+            ? String(window.Telegram.WebApp.initData).trim()
+            : "";
+          if (initData) headers["X-Telegram-Init-Data"] = initData;
+        } catch (_e) {}
+        return headers;
+      }
+
+      function canUseVipWatchAlertsApiClient() {
+        if (state.authUser && (state.authUser.isGuestPass || state.authUser.is_guest)) return false;
+        if (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) return false;
+        const headers = buildVipWatchAlertsAuthHeadersClient();
+        return Boolean(headers["X-Teleport-Session"] || headers["X-Telegram-Init-Data"]);
+      }
+
+      function updateDetailVipAlertBtnDomClient(isActive) {
+        const btn = document.getElementById("detailVipAlertBtn");
+        if (!btn) return;
+        btn.classList.toggle("is-alert-active", Boolean(isActive));
+        btn.setAttribute("aria-pressed", isActive ? "true" : "false");
+        btn.setAttribute("aria-label", isActive ? "VIP-Benachrichtigung aktiv" : "Benachrichtigen, sobald im VIP-Katalog");
+        btn.title = isActive
+          ? "Benachrichtigung aktiv — tippen zum Ausschalten"
+          : "Benachrichtigen, sobald dieser Titel im VIP-Katalog verfügbar ist";
+        const lbl = btn.querySelector(".act-btn-label");
+        if (lbl) lbl.textContent = isActive ? "Benachrichtigung aktiv" : "Benachrichtigen";
+      }
+
+      async function toggleVipWatchAlertClient(type, id, metaTitle, metaYear) {
+        if (state.authUser && (state.authUser.isGuestPass || state.authUser.is_guest)) {
+          if (typeof showHudToast === "function") showHudToast("🔒 Mit Gastpass nicht verfügbar.");
+          return;
+        }
+        const mid = normalizeVipAlertMediaIdClient(type, id);
+        if (!mid) return;
+        const map = getVipWatchAlertsMapClient();
+        const currentlyActive = Boolean(map[mid] && map[mid].status !== "notified" && map[mid].status !== "dismissed");
+        const nextActive = !currentlyActive;
+
+        if (nextActive) {
+          map[mid] = {
+            mediaId: mid,
+            typeCode: type === "s" ? "s" : "m",
+            tmdbId: Number(id),
+            title: String(metaTitle || state.activeDetails?.title || "Titel").trim().slice(0, 120),
+            year: String(metaYear || state.activeDetails?.year || "").trim().slice(0, 8),
+            status: "watching",
+            createdAt: Date.now(),
+            notifiedAt: 0
+          };
+          // Native Benachrichtigungs-Berechtigung direkt im Klick-Kontext anfragen (Android oder installierte PWA)
+          try {
+            if (window.TelePortNative && typeof window.TelePortNative.requestNotificationPermission === "function") {
+              window.TelePortNative.requestNotificationPermission();
+            } else if ("Notification" in window && Notification.permission === "default" && typeof Notification.requestPermission === "function") {
+              Notification.requestPermission().catch(() => {});
+            }
+          } catch (_permErr) {}
+        } else {
+          delete map[mid];
+        }
+
+        saveVipWatchAlertsMapClient(map);
+        updateDetailVipAlertBtnDomClient(nextActive);
+        triggerTmaHapticClient("selection");
+
+        let serverBotLinked = false;
+        let serverAlreadyAvailable = false;
+        if (canUseVipWatchAlertsApiClient()) {
+          try {
+            const headers = buildVipWatchAlertsAuthHeadersClient();
+            const hasTgInitData = Boolean(headers["X-Telegram-Init-Data"]);
+            const resp = await fetch("/api/v1/alerts", {
+              method: "POST",
+              headers,
+              body: JSON.stringify(
+                nextActive
+                  ? {
+                      action: "subscribe",
+                      media_id: mid,
+                      type_code: type === "s" ? "s" : "m",
+                      tmdb_id: Number(id),
+                      notify_app: true,
+                      notify_bot: hasTgInitData
+                    }
+                  : { action: "unsubscribe", media_id: mid }
+              )
+            });
+            const data = await resp.json().catch(() => null);
+            if (data && data.ok) {
+              setVipAlertsEtagClient("");
+              serverBotLinked = Boolean(data.notify_bot);
+              serverAlreadyAvailable = Boolean(data.already_available);
+              if (serverAlreadyAvailable) {
+                delete map[mid];
+                saveVipWatchAlertsMapClient(map);
+                updateDetailVipAlertBtnDomClient(false);
+              }
+            }
+          } catch (_apiErr) {}
+        }
+
+        if (typeof showHudToast === "function") {
+          if (serverAlreadyAvailable) {
+            showHudToast("🎉 Dieser Titel ist bereits im VIP-Katalog verfügbar!");
+          } else if (nextActive) {
+            showHudToast(
+              serverBotLinked
+                ? "🔔 Aktiv! Du wirst im Bot & in der App benachrichtigt, sobald der Titel im VIP-Katalog ist."
+                : "🔔 Aktiv! Du wirst in der App benachrichtigt, sobald der Titel im VIP-Katalog ist."
+            );
+          } else {
+            showHudToast("🔕 VIP-Benachrichtigung deaktiviert.");
+          }
+        }
+      }
+
+      async function ackVipWatchAlertClient(mediaIds) {
+        const list = (Array.isArray(mediaIds) ? mediaIds : [mediaIds])
+          .map(x => String(x || "").trim())
+          .filter(Boolean);
+        if (list.length === 0) return;
+        const map = getVipWatchAlertsMapClient();
+        for (const mid of list) {
+          if (map[mid]) {
+            map[mid].status = "notified";
+            map[mid].notifiedAt = Date.now();
+          }
+        }
+        saveVipWatchAlertsMapClient(map);
+        const banner = document.getElementById("tpVipAvailableBanner");
+        if (banner && banner.parentNode) banner.parentNode.removeChild(banner);
+        if (canUseVipWatchAlertsApiClient()) {
+          try {
+            await fetch("/api/v1/alerts/ack", {
+              method: "POST",
+              headers: buildVipWatchAlertsAuthHeadersClient(),
+              body: JSON.stringify({ media_ids: list })
+            });
+            setVipAlertsEtagClient("");
+          } catch (_ackErr) {}
+        }
+      }
+
+      function dispatchOsVipAvailableNotificationClient(item) {
+        if (!item || !item.mediaId) return;
+        const titleTxt = item.title ? String(item.title) : (item.typeCode === "s" ? "Serie #" + item.tmdbId : "Film #" + item.tmdbId);
+        const bodyTxt = "„" + titleTxt + "“ ist jetzt im VIP-Katalog verfügbar!";
+        try {
+          if (window.TelePortNative && typeof window.TelePortNative.showVipAvailableNotification === "function") {
+            window.TelePortNative.showVipAvailableNotification(
+              String(item.mediaId),
+              item.typeCode === "s" ? "s" : "m",
+              Number(item.tmdbId || 0),
+              titleTxt,
+              String(item.quality || "")
+            );
+            return;
+          }
+        } catch (_natErr) {}
+
+        try {
+          if (!("Notification" in window) || Notification.permission !== "granted") return;
+          const notifOpts = {
+            body: bodyTxt,
+            tag: "tp_vip_" + item.mediaId,
+            renotify: false,
+            data: {
+              mediaId: String(item.mediaId),
+              typeCode: item.typeCode === "s" ? "s" : "m",
+              tmdbId: Number(item.tmdbId || 0)
+            }
+          };
+          if ("serviceWorker" in navigator && navigator.serviceWorker.ready) {
+            navigator.serviceWorker.ready.then((reg) => {
+              if (reg && typeof reg.showNotification === "function") {
+                reg.showNotification("TelePort VIP verfügbar", notifOpts).catch(() => {});
+              }
+            }).catch(() => {});
+          } else {
+            const n = new Notification("TelePort VIP verfügbar", notifOpts);
+            n.onclick = () => {
+              try { window.focus(); } catch (_fErr) {}
+              if (typeof window.__tpOpenMediaFromNativeNotification === "function") {
+                window.__tpOpenMediaFromNativeNotification(item.typeCode, item.tmdbId);
+              }
+            };
+          }
+        } catch (_webNotifErr) {}
+      }
+
+      function renderVipAvailableBannerClient(readyItems) {
+        if (!Array.isArray(readyItems) || readyItems.length === 0) return;
+        const first = readyItems[0];
+        const allIds = readyItems.map(x => x.mediaId);
+        const existing = document.getElementById("tpVipAvailableBanner");
+        if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+
+        const banner = document.createElement("div");
+        banner.id = "tpVipAvailableBanner";
+        banner.className = "tp-vip-alert-banner";
+        banner.setAttribute("role", "status");
+
+        const textEl = document.createElement("div");
+        textEl.style.flex = "1";
+        textEl.style.minWidth = "0";
+        const label = readyItems.length === 1
+          ? ("🔔 Jetzt im VIP-Katalog verfügbar: „" + (first.title || ("Titel #" + first.tmdbId)) + "“")
+          : ("🔔 " + readyItems.length + " vorgemerkte Titel sind jetzt im VIP-Katalog verfügbar (u. a. „" + (first.title || ("Titel #" + first.tmdbId)) + "“)");
+        textEl.textContent = label;
+        banner.appendChild(textEl);
+
+        const actions = document.createElement("div");
+        actions.className = "tp-vip-alert-banner-actions";
+
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "btn primary";
+        openBtn.textContent = "Jetzt öffnen";
+        openBtn.addEventListener("click", () => {
+          ackVipWatchAlertClient(allIds);
+          if (typeof openDetails === "function") {
+            openDetails(first.typeCode, first.tmdbId);
+          }
+        });
+        actions.appendChild(openBtn);
+
+        const dismissBtn = document.createElement("button");
+        dismissBtn.type = "button";
+        dismissBtn.className = "btn";
+        dismissBtn.textContent = "Verstanden";
+        dismissBtn.addEventListener("click", () => {
+          ackVipWatchAlertClient(allIds);
+        });
+        actions.appendChild(dismissBtn);
+
+        banner.appendChild(actions);
+        const host = document.getElementById("appRoot") || document.body;
+        if (host) host.insertBefore(banner, host.firstChild);
+      }
+
+      async function checkVipWatchAlertsAgainstCatalogClient(opts) {
+        if (state.authUser && (state.authUser.isGuestPass || state.authUser.is_guest)) return;
+        const map = getVipWatchAlertsMapClient();
+        const readyItems = [];
+        const readyIds = new Set();
+
+        // 1. 0-Request lokale Katalog-Prüfung (sofort nach Delta-Sync / App-Start)
+        if (window.TelePortCatalog && typeof window.TelePortCatalog.getCatalogItem === "function") {
+          for (const [mid, item] of Object.entries(map)) {
+            if (!item || item.status === "notified" || item.status === "dismissed") continue;
+            const parsed = parseVipAlertMediaIdClient(mid);
+            if (!parsed) continue;
+            const catHit = window.TelePortCatalog.getCatalogItem(parsed.mediaId) ||
+              (parsed.typeCode === "s" ? window.TelePortCatalog.getCatalogItem("s_" + parsed.tmdbId) : null);
+            if (catHit) {
+              const title = item.title || (catHit.meta && catHit.meta.title) || catHit.title || "";
+              const quality = (Array.isArray(catHit.quality_badges) && catHit.quality_badges[0]) || "";
+              readyIds.add(parsed.mediaId);
+              readyItems.push({
+                mediaId: parsed.mediaId,
+                typeCode: parsed.typeCode,
+                tmdbId: parsed.tmdbId,
+                title,
+                quality
+              });
+            }
+          }
+        }
+
+        // 2. Lazy Server-Abgleich mit ETag/304 (max. 1x alle 5 Minuten, nur wenn explizit angefordert)
+        const wantServer = Boolean(opts && opts.syncServer);
+        const now = Date.now();
+        if (wantServer && canUseVipWatchAlertsApiClient() && (now - _tpVipAlertsLastServerSyncAt > 5 * 60 * 1000)) {
+          _tpVipAlertsLastServerSyncAt = now;
+          try {
+            const headers = buildVipWatchAlertsAuthHeadersClient(
+              _tpVipAlertsEtag ? { "If-None-Match": _tpVipAlertsEtag } : {}
+            );
+            const resp = await fetch("/api/v1/alerts", { method: "GET", headers });
+            if (resp.status === 200) {
+              const newEtag = resp.headers.get("ETag");
+              if (newEtag) setVipAlertsEtagClient(newEtag);
+              const data = await resp.json().catch(() => null);
+              if (data && data.ok && Array.isArray(data.alerts)) {
+                let mapChanged = false;
+                for (const srv of data.alerts) {
+                  const parsed = parseVipAlertMediaIdClient(srv.media_id);
+                  if (!parsed) continue;
+                  const existing = map[parsed.mediaId];
+                  if (srv.status === "watching" && !existing) {
+                    map[parsed.mediaId] = {
+                      mediaId: parsed.mediaId,
+                      typeCode: parsed.typeCode,
+                      tmdbId: parsed.tmdbId,
+                      title: "",
+                      year: "",
+                      status: "watching",
+                      createdAt: Number(srv.created_at || now),
+                      notifiedAt: 0
+                    };
+                    mapChanged = true;
+                  } else if (srv.status === "available" && srv.notify_app && Number(srv.app_acked_at || 0) === 0) {
+                    if (!readyIds.has(parsed.mediaId)) {
+                      const catHit = (window.TelePortCatalog && typeof window.TelePortCatalog.getCatalogItem === "function")
+                        ? window.TelePortCatalog.getCatalogItem(parsed.mediaId)
+                        : null;
+                      const title = (existing && existing.title) || (catHit && catHit.meta && catHit.meta.title) || (catHit && catHit.title) || "";
+                      readyIds.add(parsed.mediaId);
+                      readyItems.push({
+                        mediaId: parsed.mediaId,
+                        typeCode: parsed.typeCode,
+                        tmdbId: parsed.tmdbId,
+                        title,
+                        quality: ""
+                      });
+                    }
+                  }
+                }
+                if (mapChanged) saveVipWatchAlertsMapClient(map);
+              }
+            }
+          } catch (_srvErr) {}
+        }
+
+        if (readyItems.length > 0) {
+          renderVipAvailableBannerClient(readyItems);
+          for (const it of readyItems.slice(0, 3)) {
+            if (!map[it.mediaId] || !map[it.mediaId]._osNotified) {
+              dispatchOsVipAvailableNotificationClient(it);
+              if (map[it.mediaId]) map[it.mediaId]._osNotified = true;
+            }
+          }
+          saveVipWatchAlertsMapClient(map);
+        }
+      }
+
+      window.__tpOpenMediaFromNativeNotification = function(typeCode, tmdbId) {
+        const tc = typeCode === "s" || typeCode === "tv" ? "s" : (typeCode === "m" || typeCode === "movie" ? "m" : "");
+        const numId = Number(tmdbId || 0);
+        if (!tc || !Number.isInteger(numId) || numId <= 0) return false;
+        const mid = normalizeVipAlertMediaIdClient(tc, numId);
+        if (mid) ackVipWatchAlertClient([mid]);
+        if (typeof openDetails === "function") {
+          openDetails(tc, numId);
+          return true;
+        }
+        return false;
+      };
+
+      setTimeout(() => {
+        try {
+          syncWatchedVipAlertsToNativeAndroidClient(getVipWatchAlertsMapClient());
+          if (document.visibilityState !== "hidden") {
+            checkVipWatchAlertsAgainstCatalogClient({ syncServer: true }).catch(() => {});
+          }
+        } catch (_bootAlertErr) {}
+      }, 4500);
+
+

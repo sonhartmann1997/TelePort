@@ -1926,7 +1926,31 @@
         if (state.rmQuery === undefined) state.rmQuery = "";
         if (!state.rmRenderLimit || state.rmRenderLimit < 12) state.rmRenderLimit = getRightMenuPageSizeClient();
         if (state.rmAzExpanded === undefined) state.rmAzExpanded = false;
+        if (state.rmAdvancedFiltersOpen === undefined) state.rmAdvancedFiltersOpen = false;
       }
+
+      function countActiveRightMenuAdvancedFiltersClient() {
+        ensureRightMenuFilterStateClient();
+        let cnt = 0;
+        if (state.rmType && state.rmType !== "all") cnt++;
+        if (state.rmFsk && state.rmFsk !== "ALL") cnt++;
+        if (state.rmYear && String(state.rmYear).trim()) cnt++;
+        else if (state.rmEra) cnt++;
+        if (state.rmMinRating !== "" || state.rmMaxRating !== "") cnt++;
+        if (state.rmLetter && state.rmLetter !== "ALL") cnt++;
+        return cnt;
+      }
+
+      function toggleRightMenuAdvancedFiltersClient() {
+        ensureRightMenuFilterStateClient();
+        state.rmAdvancedFiltersOpen = !state.rmAdvancedFiltersOpen;
+        renderRightMenuSubPanelContentClient(false);
+        if (shouldUseAutoSpatialFocusClient() && typeof setSpatialFocus === "function") {
+          const btn = document.getElementById("rmFilterDrawerToggleBtn");
+          if (btn) setSpatialFocus(btn, false, "down");
+        }
+      }
+      window.toggleRightMenuAdvancedFiltersClient = toggleRightMenuAdvancedFiltersClient;
 
       function resetRightMenuFiltersClient() {
         state.rmSort = "added_desc";
@@ -2633,6 +2657,42 @@
           return false;
         };
 
+        const isCoverOverviewSidebarGestureTarget = (targetEl) => {
+          if (hasBlockingOverlayForEdgeOpen()) return false;
+          if (!targetEl || !targetEl.closest) return false;
+          if (targetEl.closest("#heroStageEl, .hero, .hero-stage-wrap, #topUnifiedBar, .floating-filter-bar, .ff-controls-grid, .worlds-portal-tray, #filterSidebarDrawer, #tvQuickJumpElevator")) {
+            return false;
+          }
+          if (isInteractiveOrHorizScrollTarget(targetEl, document.body)) return false;
+          const inCatalogSurface = Boolean(
+            targetEl.closest("#resultsGridContainer, #appRoot, .section, .grid, .card") ||
+            targetEl === document.body ||
+            targetEl === document.documentElement
+          );
+          if (!inCatalogSurface) return false;
+          const heroEl = document.getElementById("heroStageEl");
+          if (heroEl && heroEl.offsetParent !== null && !heroEl.classList.contains("is-hero-collapsed")) {
+            const hRect = heroEl.getBoundingClientRect();
+            const vhNow = window.innerHeight || document.documentElement.clientHeight || 0;
+            if (hRect.height > 120 && hRect.bottom > vhNow * 0.72 && !targetEl.closest("#resultsGridContainer")) {
+              return false;
+            }
+          }
+          return true;
+        };
+
+        const getSidebarOpenStatesForGesture = () => {
+          const sbDrawer = document.getElementById("filterSidebarDrawer");
+          const isLeftOpen = Boolean((state && state.sidebarOpen) || (sbDrawer && sbDrawer.classList.contains("open")));
+          const elev = document.getElementById("tvQuickJumpElevator");
+          const isRightOpen = Boolean(
+            elev &&
+            !elev.classList.contains("is-dismissed") &&
+            (elev.classList.contains("has-subpanel") || elev.classList.contains("is-visible") || elev.classList.contains("is-hover-expanded"))
+          );
+          return { sbDrawer, isLeftOpen, elev, isRightOpen };
+        };
+
         document.addEventListener("touchstart", (ev) => {
           swipe = null;
           if (!ev.touches || ev.touches.length !== 1) return;
@@ -2643,14 +2703,7 @@
           const vh = window.innerHeight || document.documentElement.clientHeight || 0;
           if (vw <= 0 || vh <= 0) return;
 
-          const sbDrawer = document.getElementById("filterSidebarDrawer");
-          const isLeftOpen = Boolean((state && state.sidebarOpen) || (sbDrawer && sbDrawer.classList.contains("open")));
-          const elev = document.getElementById("tvQuickJumpElevator");
-          const isRightOpen = Boolean(
-            elev &&
-            !elev.classList.contains("is-dismissed") &&
-            (elev.classList.contains("has-subpanel") || elev.classList.contains("is-visible") || elev.classList.contains("is-hover-expanded"))
-          );
+          const { sbDrawer, isLeftOpen, elev, isRightOpen } = getSidebarOpenStatesForGesture();
 
           // Fall 1: Linke Sidebar ist offen -> Wisch nach LINKS schließt (erst Subpanel, dann Sidebar)
           if (isLeftOpen) {
@@ -2692,11 +2745,11 @@
             return;
           }
 
-          // Fall 3: Keine Sidebar offen -> Öffnen nur aus der schmalen Randzone (<= 30px) & im sicheren Vertikalbereich
+          // Fall 3: Keine Sidebar offen -> Öffnen am Bildschirmrand ODER überall in der Cover-Übersicht (NICHT im Hero-Slider!)
           if (y < TOP_SAFE_Y || y > vh - BOTTOM_SAFE_MARGIN) return;
           if (hasBlockingOverlayForEdgeOpen()) return;
           const target = ev.target;
-          if (target && target.closest && target.closest("#heroStageEl, .hero, #topUnifiedBar")) return;
+          if (target && target.closest && target.closest("#heroStageEl, .hero, .hero-stage-wrap, #topUnifiedBar")) return;
           if (isInteractiveOrHorizScrollTarget(target, document.body)) return;
 
           if (x <= EDGE_ZONE_PX) {
@@ -2711,6 +2764,16 @@
           } else if (x >= vw - EDGE_ZONE_PX) {
             swipe = {
               mode: "open-right",
+              startX: x,
+              startY: y,
+              startTime: performance.now(),
+              lockedHorizontal: false,
+              aborted: false
+            };
+          } else if (isCoverOverviewSidebarGestureTarget(target)) {
+            swipe = {
+              mode: "cover-swipe",
+              coverDir: null,
               startX: x,
               startY: y,
               startTime: performance.now(),
@@ -2740,20 +2803,40 @@
 
           if (!swipe.lockedHorizontal) {
             if (absDx < ANGLE_LOCK_MIN_MOVE && absDy < ANGLE_LOCK_MIN_MOVE) return;
+            if (absDx < absDy * MIN_HORIZ_RATIO) {
+              swipe.aborted = true;
+              return;
+            }
+            if (swipe.mode === "cover-swipe") {
+              swipe.coverDir = dx > 0 ? "open-left" : "open-right";
+              swipe.lockedHorizontal = true;
+              if (ev.cancelable) ev.preventDefault();
+              return;
+            }
             const wantsRight = swipe.mode === "open-left" || swipe.mode === "close-right";
             const rightDir = wantsRight ? (dx > 0) : (dx < 0);
-            if (!rightDir || absDx < absDy * MIN_HORIZ_RATIO) {
+            if (!rightDir) {
               swipe.aborted = true;
               return;
             }
             swipe.lockedHorizontal = true;
+            if (ev.cancelable) ev.preventDefault();
           } else {
             // Auch nach dem Lock muss die Richtung klar horizontal bleiben
             if (absDx < absDy * 1.45) {
               swipe.aborted = true;
+            } else if (swipe.mode === "cover-swipe") {
+              const wantsRight = swipe.coverDir === "open-left";
+              if ((wantsRight && dx <= 0) || (!wantsRight && dx >= 0)) {
+                swipe.aborted = true;
+              } else if (ev.cancelable) {
+                ev.preventDefault();
+              }
+            } else if (ev.cancelable) {
+              ev.preventDefault();
             }
           }
-        }, { passive: true });
+        }, { passive: false });
 
         document.addEventListener("touchend", (ev) => {
           const cur = swipe;
@@ -2769,22 +2852,23 @@
           const dt = Math.max(16, performance.now() - cur.startTime);
           if (dt > MAX_GESTURE_MS || absDy > MAX_VERTICAL_DRIFT || absDx < absDy * MIN_HORIZ_RATIO) return;
           const velocity = absDx / dt;
+          const effectiveMode = cur.mode === "cover-swipe" ? cur.coverDir : cur.mode;
 
-          if (cur.mode === "open-left") {
+          if (effectiveMode === "open-left") {
             if (dx > 0 && (absDx >= OPEN_MIN_DX || (absDx >= OPEN_FLICK_DX && velocity >= OPEN_FLICK_VEL))) {
               if (!state.sidebarOpen && !hasBlockingOverlayForEdgeOpen() && typeof toggleFilterSidebar === "function") {
                 if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("light");
                 toggleFilterSidebar();
               }
             }
-          } else if (cur.mode === "open-right") {
+          } else if (effectiveMode === "open-right") {
             if (dx < 0 && (absDx >= OPEN_MIN_DX || (absDx >= OPEN_FLICK_DX && velocity >= OPEN_FLICK_VEL))) {
               if (!hasBlockingOverlayForEdgeOpen() && typeof openRightMenuOverlayClient === "function") {
                 if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("light");
                 openRightMenuOverlayClient(true);
               }
             }
-          } else if (cur.mode === "close-left") {
+          } else if (effectiveMode === "close-left") {
             if (dx < 0 && (absDx >= CLOSE_MIN_DX || (absDx >= CLOSE_FLICK_DX && velocity >= CLOSE_FLICK_VEL))) {
               const sbDrawer = document.getElementById("filterSidebarDrawer");
               const hasSub = Boolean(state.sidebarTab || (sbDrawer && sbDrawer.classList.contains("has-subpanel")));
@@ -2795,7 +2879,7 @@
                 closeFilterSidebar();
               }
             }
-          } else if (cur.mode === "close-right") {
+          } else if (effectiveMode === "close-right") {
             if (dx > 0 && (absDx >= CLOSE_MIN_DX || (absDx >= CLOSE_FLICK_DX && velocity >= CLOSE_FLICK_VEL))) {
               const elev = document.getElementById("tvQuickJumpElevator");
               const hasSub = Boolean(state.rightMenuTab || (elev && elev.classList.contains("has-subpanel")));
@@ -2812,6 +2896,122 @@
         document.addEventListener("touchcancel", () => {
           swipe = null;
         }, { passive: true });
+
+        // Horizontales Trackpad-/Mausrad-Scrollen in der Cover-Übersicht (NICHT im Hero-Slider!) öffnet linke / rechte Sidebar
+        // WICHTIG: passive: false + preventDefault() blockiert Browser-Zurück/Vorwärts-Navigation (inkl. Trackpad-Momentum-Auslauf)!
+        let wheelAccumDx = 0;
+        let wheelLastEventAt = 0;
+        let wheelCooldownUntil = 0;
+        const WHEEL_TRIGGER_DX = 56;
+        const WHEEL_CLOSE_TRIGGER_DX = 64;
+        const WHEEL_IDLE_RESET_MS = 220;
+        const WHEEL_COOLDOWN_MS = 680;
+
+        document.addEventListener("wheel", (ev) => {
+          if (!ev || ev.ctrlKey) return;
+          const rawDx = Number(ev.deltaX || 0);
+          const rawDy = Number(ev.deltaY || 0);
+          const absX = Math.abs(rawDx);
+          const absY = Math.abs(rawDy);
+          if (absX < 2 || absX <= absY * 1.35) {
+            if (absY > 6) wheelAccumDx = 0;
+            return;
+          }
+
+          const { sbDrawer, isLeftOpen, elev, isRightOpen } = getSidebarOpenStatesForGesture();
+          const target = ev.target;
+          const inCooldown = performance.now() < wheelCooldownUntil;
+
+          // Prüfen, ob das Event auf einem echten inneren Horizontal-Scroller (z. B. Karussell/Input) liegt:
+          // Falls NICHT, Browser-Back/Forward-Overscroll-Navigation strikt abfangen!
+          if (isLeftOpen) {
+            if (target && target.closest && target.closest("#filterSidebarDrawer") && isInteractiveOrHorizScrollTarget(target, sbDrawer)) {
+              wheelAccumDx = 0;
+              return;
+            }
+            if (ev.cancelable) ev.preventDefault();
+            if (inCooldown || absX < 3 || absX <= absY * 1.65) return;
+            const now = performance.now();
+            if (now - wheelLastEventAt > WHEEL_IDLE_RESET_MS || (wheelAccumDx !== 0 && Math.sign(rawDx) !== Math.sign(wheelAccumDx))) {
+              wheelAccumDx = 0;
+            }
+            wheelLastEventAt = now;
+            wheelAccumDx += rawDx;
+            if (wheelAccumDx >= WHEEL_CLOSE_TRIGGER_DX) {
+              wheelAccumDx = 0;
+              wheelCooldownUntil = now + WHEEL_COOLDOWN_MS;
+              const hasSub = Boolean(state.sidebarTab || (sbDrawer && sbDrawer.classList.contains("has-subpanel")));
+              const inSub = Boolean(target && target.closest && target.closest("#sidebarRightSubPanel"));
+              if (inSub && hasSub && typeof closeSidebarSubPanelToMain === "function") {
+                closeSidebarSubPanelToMain();
+              } else if (typeof closeFilterSidebar === "function") {
+                closeFilterSidebar();
+              }
+            }
+            return;
+          }
+
+          if (isRightOpen) {
+            if (target && target.closest && target.closest("#tvQuickJumpElevator") && isInteractiveOrHorizScrollTarget(target, elev)) {
+              wheelAccumDx = 0;
+              return;
+            }
+            if (ev.cancelable) ev.preventDefault();
+            if (inCooldown || absX < 3 || absX <= absY * 1.65) return;
+            const now = performance.now();
+            if (now - wheelLastEventAt > WHEEL_IDLE_RESET_MS || (wheelAccumDx !== 0 && Math.sign(rawDx) !== Math.sign(wheelAccumDx))) {
+              wheelAccumDx = 0;
+            }
+            wheelLastEventAt = now;
+            wheelAccumDx += rawDx;
+            if (wheelAccumDx <= -WHEEL_CLOSE_TRIGGER_DX) {
+              wheelAccumDx = 0;
+              wheelCooldownUntil = now + WHEEL_COOLDOWN_MS;
+              const hasSub = Boolean(state.rightMenuTab || (elev && elev.classList.contains("has-subpanel")));
+              const inSub = Boolean(target && target.closest && target.closest("#rightMenuSubPanel"));
+              if (inSub && hasSub && typeof closeRightMenuSubPanelClient === "function") {
+                closeRightMenuSubPanelClient(false);
+              } else if (typeof closeRightMenuOverlayClient === "function") {
+                closeRightMenuOverlayClient(null, true);
+              }
+            }
+            return;
+          }
+
+          if (!isCoverOverviewSidebarGestureTarget(target)) {
+            // Auch im Momentum-Auslauf direkt nach dem Schließen der Sidebar Browser-Back/Forward verhindern
+            if (inCooldown && !isInteractiveOrHorizScrollTarget(target, document.body) && ev.cancelable) {
+              ev.preventDefault();
+            }
+            wheelAccumDx = 0;
+            return;
+          }
+
+          // In der Cover-Übersicht horizontales Trackpad-Scrollen immer vor Browser-Back/Forward schützen
+          if (ev.cancelable) ev.preventDefault();
+          if (inCooldown || absX < 3 || absX <= absY * 1.65) return;
+
+          const now = performance.now();
+          if (now - wheelLastEventAt > WHEEL_IDLE_RESET_MS || (wheelAccumDx !== 0 && Math.sign(rawDx) !== Math.sign(wheelAccumDx))) {
+            wheelAccumDx = 0;
+          }
+          wheelLastEventAt = now;
+          wheelAccumDx += rawDx;
+
+          if (wheelAccumDx <= -WHEEL_TRIGGER_DX) {
+            wheelAccumDx = 0;
+            wheelCooldownUntil = now + WHEEL_COOLDOWN_MS;
+            if (!state.sidebarOpen && typeof toggleFilterSidebar === "function") {
+              toggleFilterSidebar();
+            }
+          } else if (wheelAccumDx >= WHEEL_TRIGGER_DX) {
+            wheelAccumDx = 0;
+            wheelCooldownUntil = now + WHEEL_COOLDOWN_MS;
+            if (typeof openRightMenuOverlayClient === "function") {
+              openRightMenuOverlayClient(true);
+            }
+          }
+        }, { passive: false });
       })();
 
       function hasActiveRightMenuFiltersClient() {
@@ -2871,6 +3071,18 @@
         }
         if (resetBtn) {
           resetBtn.style.display = hasActiveRightMenuFiltersClient() ? "inline-flex" : "none";
+        }
+        const filterToggleBtn = document.getElementById("rmFilterDrawerToggleBtn");
+        if (filterToggleBtn) {
+          const advCnt = countActiveRightMenuAdvancedFiltersClient();
+          const isAdvOpen = Boolean(state.rmAdvancedFiltersOpen);
+          filterToggleBtn.classList.toggle("is-active", advCnt > 0);
+          filterToggleBtn.classList.toggle("is-open", isAdvOpen);
+          filterToggleBtn.setAttribute("aria-expanded", isAdvOpen ? "true" : "false");
+          const lblEl = filterToggleBtn.querySelector(".rm-filter-toggle-lbl");
+          if (lblEl) {
+            lblEl.textContent = advCnt > 0 ? ("Filter · " + advCnt) : "Filter";
+          }
         }
       }
 
@@ -3024,10 +3236,12 @@
 
       function buildRightMenuSingleEntryHtmlClient(it, tabMode, isTvMode) {
         const thumbUrl = resolvePosterUrlClient(it.poster, isTvMode ? "w92" : "w185", "");
-        const typeBadge = it.tc === "s" ? "📺 Serie" : "🎬 Film";
-        const ratingBadge = it.ratingNum > 0 ? ('<span style="color:#fbbf24;font-weight:800">★ ' + it.ratingNum.toFixed(1) + '</span>') : '';
-        const fskBadge = it.fskLabel ? ('<span style="padding:1px 5px;border-radius:4px;background:rgba(148,163,184,0.18);border:1px solid rgba(148,163,184,0.3);font-size:10px">' + esc(it.fskLabel) + '</span>') : '';
-        const epBadge = it.epCount > 0 ? ('<span style="color:#38bdf8;font-size:10.5px;font-weight:700">• ' + it.epCount + ' Flg.</span>') : '';
+        const typeLabel = it.tc === "s" ? "Serie" : "Film";
+        const metaParts = ['<span>' + typeLabel + '</span>'];
+        if (it.yearStr) metaParts.push('<span>' + esc(it.yearStr) + '</span>');
+        if (it.ratingNum > 0) metaParts.push('<span class="rm-entry-meta-rating">★ ' + it.ratingNum.toFixed(1) + '</span>');
+        if (it.fskLabel) metaParts.push('<span>' + esc(it.fskLabel) + '</span>');
+        if (it.epCount > 0) metaParts.push('<span class="rm-entry-meta-eps">' + it.epCount + ' Flg.</span>');
         const rmKey = String(it.uid || (it.tc + "_" + Number(it.targetId)));
         let rightActionsHtml = "";
         if (!isTvMode) {
@@ -3038,26 +3252,20 @@
             ? ('<button type="button" class="btn danger rm-entry-del-btn" onclick="deleteWishlistItemFromRightMenuClient(event,\\'' + escJs(it.uid) + '\\')" title="Aus Merkliste entfernen" aria-label="Aus Merkliste entfernen">' + uiIcoClient("trash", "ui-ico-xs") + '</button>')
             : ('<button type="button" class="btn danger rm-entry-del-btn" onclick="removeRecentViewedItem(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')" title="Aus Verlauf entfernen" aria-label="Aus Verlauf entfernen">' + uiIcoClient("x", "ui-ico-xs") + '</button>');
           rightActionsHtml =
-            '<div style="display:flex;align-items:center;gap:5px;flex-shrink:0">' +
+            '<div class="rm-entry-actions">' +
               plAssignBtnHtml +
               '<button type="button" class="btn rm-entry-play-btn" onclick="event.stopPropagation();closeRightMenuOverlayClient(null,true);playInstantTrailerFromCard(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ',\\'' + escJs(it.title) + '\\',\\'' + escJs(it.poster || "") + '\\')" title="Trailer direkt abspielen" aria-label="Trailer direkt abspielen">' + uiIcoClient("play", "ui-ico-xs") + '</button>' +
               delActionHtml +
             '</div>';
         }
         return '<div class="rm-entry-card" role="button" tabindex="0" data-rm-key="' + esc(rmKey) + '" data-rm-tc="' + esc(it.tc) + '" data-rm-id="' + Number(it.targetId) + '" data-rm-uid="' + esc(it.uid || "") + '" data-rm-title="' + esc(it.title || "") + '" data-rm-poster="' + esc(it.poster || "") + '" onclick="openItemFromRightMenuClient(\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')">' +
-          '<div style="display:flex;align-items:center;gap:9px;min-width:0;flex:1">' +
+          '<div class="rm-entry-main">' +
             (thumbUrl
-              ? '<img src="' + esc(thumbUrl) + '" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" style="width:36px;height:52px;object-fit:cover;border-radius:6px;flex-shrink:0;background:var(--bg-elevated)" />'
-              : '<div style="width:36px;height:52px;border-radius:6px;background:var(--bg-elevated);display:flex;align-items:center;justify-content:center;font-size:15px;flex-shrink:0">' + (it.tc === "s" ? "📺" : "🎬") + '</div>') +
-            '<div style="min-width:0;flex:1">' +
-              '<div style="font-size:12.5px;font-weight:800;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(it.title) + '</div>' +
-              '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:3px;font-size:11px;color:var(--muted)">' +
-                '<span>' + typeBadge + '</span>' +
-                (it.yearStr ? '<span>• ' + esc(it.yearStr) + '</span>' : '') +
-                ratingBadge +
-                fskBadge +
-                epBadge +
-              '</div>' +
+              ? '<img class="rm-entry-poster" src="' + esc(thumbUrl) + '" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />'
+              : '<div class="rm-entry-poster rm-entry-poster-fallback">' + uiIcoClient(it.tc === "s" ? "tv" : "film", "ui-ico-sm") + '</div>') +
+            '<div class="rm-entry-body">' +
+              '<div class="rm-entry-title">' + esc(it.title) + '</div>' +
+              '<div class="rm-entry-meta">' + metaParts.join('<span aria-hidden="true">·</span>') + '</div>' +
             '</div>' +
           '</div>' +
           rightActionsHtml +
@@ -3191,7 +3399,7 @@
           }
         }
         if (countEl) {
-          countEl.textContent = items.length + " / " + totalRaw;
+          countEl.textContent = items.length === totalRaw ? String(totalRaw) : (items.length + " / " + totalRaw);
         }
       }
 
@@ -3288,49 +3496,20 @@
             '</div>';
         }
 
-        tpMountSafeTemplateClient(subPanel,
-          '<div class="sidebar-subpanel-top" style="flex-shrink:0">' +
-            '<div class="sidebar-subpanel-title">' +
-              uiIcoClient(isWishlist ? "bookmark" : "clock", "ui-ico-sm") +
-              '<span>' + (isWishlist ? 'Merkliste &amp; Playlisten' : 'Zuletzt gesehen') + '</span>' +
-              '<span id="rmHeaderCountBadge" class="tv-elev-count-badge">' + items.length + ' / ' + totalRaw + '</span>' +
-            '</div>' +
-            '<div class="rm-subpanel-actions">' +
-              (isWishlist
-                ? '<button type="button" id="rmSubFullViewBtn" class="btn blue" onclick="closeRightMenuOverlayClient(event,true);loadWishlist(state.wlFolder || \\'root\\')" title="Komplette Merkliste & Playlisten-Verwaltung im Hauptfenster öffnen">' + uiIcoClient("folder", "ui-ico-xs") + 'Vollansicht</button>'
-                : (totalRaw > 0 ? '<button type="button" id="rmSubClearRecentBtn" class="btn danger" onclick="clearAllRecentViewed()" title="Gesamten Verlauf leeren">' + uiIcoClient("trash", "ui-ico-xs") + 'Leeren</button>' : '')) +
-              '<button type="button" id="rmHeaderResetBtn" class="btn danger" style="display:' + (hasActiveFilter ? 'inline-flex' : 'none') + '" onclick="resetRightMenuFiltersClient()" title="Alle Sortierungen & Filter zurücksetzen">' + uiIcoClient("reset", "ui-ico-xs") + 'Reset</button>' +
-              '<button type="button" id="rmSubBackBtn" class="btn" onclick="closeRightMenuSubPanelClient(true)" title="Panel schließen (Pfeil rechts)">Übersicht<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>' +
-            '</div>' +
-          '</div>' +
-          playlistBarHtml +
-          '<div class="rm-filter-panel">' +
-            '<div class="rm-filter-search-row">' +
-              '<div class="rm-search-wrap">' +
-                '<svg class="ui-ico rm-search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
-                '<input id="rmQueryInput" type="search" inputmode="search" autocomplete="off" spellcheck="false" aria-label="Titel filtern" class="rm-ctrl-input ' + (hasQuery ? 'rm-ctrl-active' : '') + '" placeholder="Titel filtern…" value="' + esc(state.rmQuery || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmQuery\\',this.value,true)" onkeydown="if(event.key===\\'Escape\\'&&this.value){event.preventDefault();event.stopPropagation();clearRightMenuQueryClient(event);}" title="Einträge nach Titel durchsuchen (einfach lostippen)" />' +
-                '<button type="button" id="rmQueryClearBtn" class="rm-query-clear-btn" style="display:' + (hasQuery ? 'inline-flex' : 'none') + '" onclick="clearRightMenuQueryClient(event)" title="Suchtext löschen" aria-label="Suchtext löschen"><svg class="ui-ico" style="width:9.5px;height:9.5px;stroke-width:2.5" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
-              '</div>' +
-              '<button type="button" id="rmAzToggleBtn" class="btn rm-az-toggle-btn ' + (curLetter !== "ALL" ? 'is-active' : '') + '" aria-expanded="' + (showAzStrip ? 'true' : 'false') + '" onclick="toggleRightMenuAzStripClient()" title="A–Z Buchstabenfilter ein- oder ausblenden">' +
-                'A–Z' + (curLetter !== "ALL" ? (' · ' + esc(curLetter)) : '') + (showAzStrip ? ' ▴' : ' ▾') +
-              '</button>' +
-            '</div>' +
+        const advFilterCount = countActiveRightMenuAdvancedFiltersClient();
+        const isAdvFiltersOpen = Boolean(state.rmAdvancedFiltersOpen);
+        const countLabel = items.length === totalRaw ? String(totalRaw) : (items.length + " / " + totalRaw);
+        const advancedDrawerHtml = isAdvFiltersOpen ? (
+          '<div id="rmAdvancedFiltersDrawer" class="rm-advanced-filters-drawer">' +
             '<div class="rm-filter-grid-2">' +
-              '<select id="rmSortSelect" class="rm-ctrl-select ' + (state.rmSort && state.rmSort !== "added_desc" ? 'rm-ctrl-active' : '') + '" onchange="setRightMenuFilterFieldClient(\\'rmSort\\',this.value)" title="Sortierung wählen">' +
-                '<option value="added_desc"' + (state.rmSort === "added_desc" ? " selected" : "") + '>Hinzugefügt: Neueste</option>' +
-                '<option value="added_asc"' + (state.rmSort === "added_asc" ? " selected" : "") + '>Hinzugefügt: Älteste</option>' +
-                '<option value="rating_desc"' + (state.rmSort === "rating_desc" ? " selected" : "") + '>Bewertung: Höchste</option>' +
-                '<option value="rating_asc"' + (state.rmSort === "rating_asc" ? " selected" : "") + '>Bewertung: Niedrigste</option>' +
-                '<option value="year_desc"' + (state.rmSort === "year_desc" ? " selected" : "") + '>Jahr: Neueste</option>' +
-                '<option value="year_asc"' + (state.rmSort === "year_asc" ? " selected" : "") + '>Jahr: Älteste</option>' +
-                '<option value="title_asc"' + (state.rmSort === "title_asc" ? " selected" : "") + '>Titel: A–Z</option>' +
-                '<option value="title_desc"' + (state.rmSort === "title_desc" ? " selected" : "") + '>Titel: Z–A</option>' +
-              '</select>' +
               '<select id="rmTypeSelect" class="rm-ctrl-select ' + (state.rmType && state.rmType !== "all" ? 'rm-ctrl-active' : '') + '" onchange="setRightMenuFilterFieldClient(\\'rmType\\',this.value)" title="Nach Film oder Serie filtern">' +
                 '<option value="all"' + (state.rmType === "all" ? " selected" : "") + '>Alle Typen</option>' +
                 '<option value="m"' + (state.rmType === "m" ? " selected" : "") + '>Filme</option>' +
                 '<option value="s"' + (state.rmType === "s" ? " selected" : "") + '>Serien</option>' +
               '</select>' +
+              '<button type="button" id="rmAzToggleBtn" class="btn rm-az-toggle-btn ' + (curLetter !== "ALL" ? 'is-active' : '') + '" aria-expanded="' + (showAzStrip ? 'true' : 'false') + '" onclick="toggleRightMenuAzStripClient()" title="A–Z Buchstabenfilter ein- oder ausblenden">' +
+                'A–Z' + (curLetter !== "ALL" ? (' · ' + esc(curLetter)) : '') + (showAzStrip ? ' ▴' : ' ▾') +
+              '</button>' +
             '</div>' +
             '<div class="rm-filter-grid-3">' +
               '<select id="rmFskSelect" class="rm-ctrl-select ' + (state.rmFsk && state.rmFsk !== "ALL" ? 'rm-ctrl-active' : '') + '" onchange="setRightMenuFilterFieldClient(\\'rmFsk\\',this.value)" title="Nach FSK-Altersfreigabe filtern">' +
@@ -3365,7 +3544,47 @@
               '</div>' +
             '</div>' +
             azStripHtml +
+          '</div>'
+        ) : '';
+
+        tpMountSafeTemplateClient(subPanel,
+          '<div class="sidebar-subpanel-top" style="flex-shrink:0">' +
+            '<div class="sidebar-subpanel-title">' +
+              uiIcoClient(isWishlist ? "bookmark" : "clock", "ui-ico-sm") +
+              '<span>' + (isWishlist ? 'Merkliste' : 'Zuletzt gesehen') + '</span>' +
+              '<span id="rmHeaderCountBadge" class="rm-quiet-count">' + countLabel + '</span>' +
+            '</div>' +
+            '<div class="rm-subpanel-actions">' +
+              (isWishlist
+                ? '<button type="button" id="rmSubFullViewBtn" class="btn" onclick="closeRightMenuOverlayClient(event,true);loadWishlist(state.wlFolder || \\'root\\')" title="Komplette Merkliste & Playlisten-Verwaltung im Hauptfenster öffnen">' + uiIcoClient("folder", "ui-ico-xs") + 'Vollansicht</button>'
+                : (totalRaw > 0 ? '<button type="button" id="rmSubClearRecentBtn" class="btn danger" onclick="clearAllRecentViewed()" title="Gesamten Verlauf leeren">' + uiIcoClient("trash", "ui-ico-xs") + 'Leeren</button>' : '')) +
+              '<button type="button" id="rmHeaderResetBtn" class="btn danger" style="display:' + (hasActiveFilter ? 'inline-flex' : 'none') + '" onclick="resetRightMenuFiltersClient()" title="Alle Sortierungen & Filter zurücksetzen">' + uiIcoClient("reset", "ui-ico-xs") + 'Reset</button>' +
+              '<button type="button" id="rmSubBackBtn" class="btn" onclick="closeRightMenuSubPanelClient(true)" title="Panel schließen (Pfeil rechts)">Übersicht<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>' +
+            '</div>' +
           '</div>' +
+          playlistBarHtml +
+          '<div class="rm-compact-toolbar">' +
+            '<div class="rm-search-wrap">' +
+              '<svg class="ui-ico rm-search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
+              '<input id="rmQueryInput" type="search" inputmode="search" autocomplete="off" spellcheck="false" aria-label="Titel suchen" class="rm-ctrl-input ' + (hasQuery ? 'rm-ctrl-active' : '') + '" placeholder="Titel suchen…" value="' + esc(state.rmQuery || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmQuery\\',this.value,true)" onkeydown="if(event.key===\\'Escape\\'&&this.value){event.preventDefault();event.stopPropagation();clearRightMenuQueryClient(event);}" title="Einträge nach Titel durchsuchen" />' +
+              '<button type="button" id="rmQueryClearBtn" class="rm-query-clear-btn" style="display:' + (hasQuery ? 'inline-flex' : 'none') + '" onclick="clearRightMenuQueryClient(event)" title="Suchtext löschen" aria-label="Suchtext löschen"><svg class="ui-ico" style="width:9.5px;height:9.5px;stroke-width:2.5" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
+            '</div>' +
+            '<select id="rmSortSelect" class="rm-ctrl-select ' + (state.rmSort && state.rmSort !== "added_desc" ? 'rm-ctrl-active' : '') + '" onchange="setRightMenuFilterFieldClient(\\'rmSort\\',this.value)" title="Sortierung wählen">' +
+              '<option value="added_desc"' + (state.rmSort === "added_desc" ? " selected" : "") + '>Neueste zuerst</option>' +
+              '<option value="added_asc"' + (state.rmSort === "added_asc" ? " selected" : "") + '>Älteste zuerst</option>' +
+              '<option value="rating_desc"' + (state.rmSort === "rating_desc" ? " selected" : "") + '>Beste Bewertung</option>' +
+              '<option value="rating_asc"' + (state.rmSort === "rating_asc" ? " selected" : "") + '>Niedrigste Bew.</option>' +
+              '<option value="year_desc"' + (state.rmSort === "year_desc" ? " selected" : "") + '>Jahr: Neu → Alt</option>' +
+              '<option value="year_asc"' + (state.rmSort === "year_asc" ? " selected" : "") + '>Jahr: Alt → Neu</option>' +
+              '<option value="title_asc"' + (state.rmSort === "title_asc" ? " selected" : "") + '>Titel: A–Z</option>' +
+              '<option value="title_desc"' + (state.rmSort === "title_desc" ? " selected" : "") + '>Titel: Z–A</option>' +
+            '</select>' +
+            '<button type="button" id="rmFilterDrawerToggleBtn" class="btn rm-filter-toggle-btn ' + (advFilterCount > 0 ? 'is-active ' : '') + (isAdvFiltersOpen ? 'is-open' : '') + '" aria-expanded="' + (isAdvFiltersOpen ? 'true' : 'false') + '" onclick="toggleRightMenuAdvancedFiltersClient()" title="Erweiterte Filter (Typ, FSK, Jahr, Bewertung, A–Z) ein- oder ausblenden">' +
+              '<svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>' +
+              '<span class="rm-filter-toggle-lbl">' + (advFilterCount > 0 ? ('Filter · ' + advFilterCount) : 'Filter') + '</span>' +
+            '</button>' +
+          '</div>' +
+          advancedDrawerHtml +
           '<div id="rmEntriesScrollMount" class="rm-entries-scroll">' +
             buildRightMenuEntriesHtmlClient(items, tabMode) +
           '</div>');
@@ -3813,28 +4032,40 @@
         // Hero-Slider Speichern-Button (#heroBtnWishlist) live mitsynchronisieren
         const heroWlBtn = document.getElementById("heroBtnWishlist");
         if (heroWlBtn && heroWlBtn.getAttribute("data-hero-wl-key") === key) {
+          const heroWlTxt = isSaved ? "Gespeichert" : "Speichern";
           heroWlBtn.classList.toggle("saved", Boolean(isSaved));
+          heroWlBtn.setAttribute("aria-label", heroWlTxt);
           heroWlBtn.replaceChildren(
             tpSvgElClient("svg", { "class": "ui-ico", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
               tpSvgElClient("path", { d: isSaved ? "M20 6 9 17l-5-5" : "M12 5v14M5 12h14" })
             ]),
-            document.createTextNode(isSaved ? "Gespeichert" : "Speichern")
+            tpElClient("span", { "class": "act-btn-label", text: heroWlTxt })
           );
           heroWlBtn.setAttribute("title", isSaved ? "Aus deiner Merkliste entfernen" : "Direkt in deiner Merkliste speichern");
+          if (typeof window.scheduleSmartActionBarSyncClient === "function") {
+            window.scheduleSmartActionBarSyncClient(document.getElementById("heroActionsBox"));
+          }
         }
         // Detail-Modal Buttons mitsynchronisieren, falls Modal für diesen Titel aktuell geöffnet ist
         if (state && state.activeDetails && String(state.activeDetails.id) === String(id) && state.activeDetails.typeCode === normType) {
           state.activeDetails.isSaved = Boolean(isSaved);
           const modalBtn = document.getElementById("modalWishlistBtn");
           if (modalBtn) {
+            const modalWlTxt = isSaved ? "Gespeichert" : "Speichern";
             modalBtn.classList.add("detail-btn-glass");
             modalBtn.classList.toggle("saved", Boolean(isSaved));
+            modalBtn.setAttribute("aria-pressed", isSaved ? "true" : "false");
+            modalBtn.setAttribute("aria-label", modalWlTxt);
+            modalBtn.setAttribute("title", isSaved ? "Aus Merkliste entfernen" : "In Merkliste speichern");
             modalBtn.replaceChildren(
               tpSvgElClient("svg", { "class": "ui-ico", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
                 tpSvgElClient("path", { d: isSaved ? "M20 6 9 17l-5-5" : "M12 5v14M5 12h14" })
               ]),
-              document.createTextNode(isSaved ? "Gespeichert" : "Speichern")
+              tpElClient("span", { "class": "act-btn-label", text: modalWlTxt })
             );
+            if (typeof window.scheduleSmartActionBarSyncClient === "function") {
+              window.scheduleSmartActionBarSyncClient(document.getElementById("detailActionPrimaryGroupEl"));
+            }
           }
           const stickyModalBtn = document.getElementById("modalStickyWishlistBtn");
           if (stickyModalBtn) {

@@ -1184,6 +1184,13 @@
               return;
             }
 
+            if (data.type === "TP_OPEN_MEDIA_DETAIL") {
+              if (typeof window.__tpOpenMediaFromNativeNotification === "function") {
+                window.__tpOpenMediaFromNativeNotification(data.typeCode, data.tmdbId);
+              }
+              return;
+            }
+
             if (data.type === "TP_ABORT_CHUNK_RANGE") {
               const reqId = String(data.requestId || "");
               const ctrl = _tpInFlightChunkAborts.get(reqId);
@@ -2661,3 +2668,270 @@
           showHudToast("🟢 Verbindung wiederhergestellt");
         }
       });
+
+      /* Universeller, bleed-freier Custom-Dropdown-Controller für alle Mini-App <select>-Elemente */
+      (function initTpUnifiedSelectPopoversClient() {
+        if (typeof document === "undefined" || window.__tpUnifiedSelectInitDone) return;
+        window.__tpUnifiedSelectInitDone = true;
+
+        const SELECT_SELECTOR = "select.mode-filter-select, select.new-filter-select, select.sort-select, select.rm-ctrl-select, select.detail-version-select, select.tma-select";
+        let popoverEl = null;
+        let listEl = null;
+        let activeSelectEl = null;
+        let highlightedIdx = -1;
+        let visibleOptions = [];
+
+        function isManagedSelect(el) {
+          return Boolean(
+            el &&
+            el.tagName === "SELECT" &&
+            !el.disabled &&
+            !el.multiple &&
+            el.getAttribute("data-native-select") !== "1" &&
+            typeof el.matches === "function" &&
+            el.matches(SELECT_SELECTOR)
+          );
+        }
+
+        function ensurePopoverDom() {
+          if (popoverEl && popoverEl.isConnected) return popoverEl;
+          listEl = tpElClient("div", { "class": "tp-select-popover-list", role: "listbox" });
+          popoverEl = tpElClient("div", {
+            id: "tpUnifiedSelectPopover",
+            "class": "tp-select-popover",
+            "aria-hidden": "true"
+          }, [listEl]);
+          document.body.appendChild(popoverEl);
+          return popoverEl;
+        }
+
+        function positionPopover(sel) {
+          if (!popoverEl || !sel || !sel.isConnected) return;
+          const rect = sel.getBoundingClientRect();
+          const vw = window.innerWidth || 1024;
+          const vh = window.innerHeight || 768;
+          const margin = 10;
+          const gap = 6;
+          const desiredW = Math.min(Math.max(Math.round(rect.width), 178), Math.min(320, vw - margin * 2));
+          popoverEl.style.width = desiredW + "px";
+
+          const estHeight = Math.min(330, Math.max(48, visibleOptions.length * 38 + 12), Math.floor(vh * 0.52));
+          const spaceBelow = vh - rect.bottom - margin;
+          const spaceAbove = rect.top - margin;
+          const shouldFlip = spaceBelow < Math.min(estHeight, 180) && spaceAbove > spaceBelow;
+          popoverEl.classList.toggle("is-flipped", shouldFlip);
+
+          let left = Math.round(rect.left);
+          if (left + desiredW > vw - margin) {
+            left = Math.max(margin, Math.round(rect.right - desiredW));
+          }
+          if (left < margin) left = margin;
+          popoverEl.style.left = left + "px";
+
+          if (shouldFlip) {
+            popoverEl.style.top = "auto";
+            popoverEl.style.bottom = Math.max(margin, Math.round(vh - rect.top + gap)) + "px";
+          } else {
+            popoverEl.style.bottom = "auto";
+            popoverEl.style.top = Math.max(margin, Math.round(rect.bottom + gap)) + "px";
+          }
+        }
+
+        function setHighlightedOption(nextIdx, scrollIntoView) {
+          if (!listEl) return;
+          const btns = listEl.querySelectorAll(".tp-select-option");
+          if (!btns.length) return;
+          let idx = Math.max(0, Math.min(btns.length - 1, nextIdx));
+          highlightedIdx = idx;
+          for (let i = 0; i < btns.length; i++) {
+            const isHi = i === idx;
+            btns[i].classList.toggle("is-highlighted", isHi);
+          }
+          if (scrollIntoView && btns[idx] && typeof btns[idx].scrollIntoView === "function") {
+            btns[idx].scrollIntoView({ block: "nearest" });
+          }
+        }
+
+        function closePopover(restoreFocus) {
+          const prevSel = activeSelectEl;
+          activeSelectEl = null;
+          highlightedIdx = -1;
+          visibleOptions = [];
+          if (prevSel) {
+            prevSel.classList.remove("is-tp-select-open");
+            prevSel.setAttribute("aria-expanded", "false");
+          }
+          if (popoverEl) {
+            popoverEl.classList.remove("is-open", "is-flipped");
+            popoverEl.setAttribute("aria-hidden", "true");
+          }
+          if (restoreFocus && prevSel && prevSel.isConnected) {
+            try { prevSel.focus({ preventScroll: true }); } catch (_e) {}
+          }
+        }
+
+        function selectOptionAt(idx) {
+          const sel = activeSelectEl;
+          const opt = visibleOptions[idx];
+          if (!sel || !opt || opt.disabled) return;
+          const changed = sel.value !== opt.value;
+          sel.value = opt.value;
+          closePopover(true);
+          if (changed) {
+            sel.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        }
+
+        function openPopover(sel) {
+          if (!isManagedSelect(sel)) return false;
+          if (activeSelectEl === sel && popoverEl && popoverEl.classList.contains("is-open")) {
+            closePopover(true);
+            return true;
+          }
+          closePopover(false);
+          ensurePopoverDom();
+          const opts = Array.from(sel.options || []).filter((o) => !o.hidden);
+          if (!opts.length) return false;
+          activeSelectEl = sel;
+          visibleOptions = opts;
+          tpClearElClient(listEl);
+
+          const frag = document.createDocumentFragment();
+          let selectedIdx = 0;
+          opts.forEach((opt, i) => {
+            const isSel = opt.value === sel.value;
+            if (isSel) selectedIdx = i;
+            const checkSvg = tpSvgElClient("svg", {
+              "class": "tp-select-option-check",
+              viewBox: "0 0 24 24",
+              fill: "none",
+              stroke: "currentColor",
+              "stroke-width": "2.6",
+              "stroke-linecap": "round",
+              "stroke-linejoin": "round",
+              "aria-hidden": "true"
+            }, [tpSvgElClient("path", { d: "M20 6 9 17l-5-5" })]);
+
+            const btn = tpElClient("button", {
+              type: "button",
+              "class": "tp-select-option" + (isSel ? " is-selected" : ""),
+              role: "option",
+              "aria-selected": isSel ? "true" : "false",
+              disabled: opt.disabled ? true : false,
+              onMouseDown: (ev) => { ev.preventDefault(); },
+              onMouseEnter: () => { if (!opt.disabled) setHighlightedOption(i, false); },
+              onClick: (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                selectOptionAt(i);
+              }
+            }, [
+              tpElClient("span", { "class": "tp-select-option-label", text: String(opt.textContent || opt.label || opt.value) }),
+              checkSvg
+            ]);
+            frag.appendChild(btn);
+          });
+          listEl.appendChild(frag);
+          sel.classList.add("is-tp-select-open");
+          sel.setAttribute("aria-expanded", "true");
+          positionPopover(sel);
+          popoverEl.setAttribute("aria-hidden", "false");
+          popoverEl.classList.add("is-open");
+          setHighlightedOption(selectedIdx, true);
+          return true;
+        }
+
+        document.addEventListener("mousedown", function(ev) {
+          if (ev.button !== 0) return;
+          const target = ev.target;
+          if (popoverEl && popoverEl.contains(target)) return;
+          if (isManagedSelect(target)) {
+            ev.preventDefault();
+            openPopover(target);
+            return;
+          }
+          if (activeSelectEl) {
+            closePopover(false);
+          }
+        }, true);
+
+        document.addEventListener("touchstart", function(ev) {
+          const target = ev.target;
+          if (popoverEl && popoverEl.contains(target)) return;
+          if (isManagedSelect(target)) {
+            ev.preventDefault();
+            openPopover(target);
+            return;
+          }
+          if (activeSelectEl) {
+            closePopover(false);
+          }
+        }, { capture: true, passive: false });
+
+        document.addEventListener("keydown", function(ev) {
+          if (activeSelectEl && popoverEl && popoverEl.classList.contains("is-open")) {
+            if (ev.key === "Escape") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              closePopover(true);
+              return;
+            }
+            if (ev.key === "ArrowDown") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              setHighlightedOption(highlightedIdx + 1, true);
+              return;
+            }
+            if (ev.key === "ArrowUp") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              setHighlightedOption(highlightedIdx - 1, true);
+              return;
+            }
+            if (ev.key === "Home") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              setHighlightedOption(0, true);
+              return;
+            }
+            if (ev.key === "End") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              setHighlightedOption(visibleOptions.length - 1, true);
+              return;
+            }
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              selectOptionAt(highlightedIdx >= 0 ? highlightedIdx : 0);
+              return;
+            }
+            if (ev.key === "Tab") {
+              closePopover(false);
+              return;
+            }
+          } else if (isManagedSelect(ev.target)) {
+            if (ev.key === "Enter" || ev.key === " " || ev.key === "ArrowDown") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              openPopover(ev.target);
+            }
+          }
+        }, true);
+
+        window.addEventListener("resize", function() {
+          if (activeSelectEl && popoverEl && popoverEl.classList.contains("is-open")) {
+            positionPopover(activeSelectEl);
+          }
+        }, { passive: true });
+
+        window.addEventListener("scroll", function(ev) {
+          if (!activeSelectEl || !popoverEl || !popoverEl.classList.contains("is-open")) return;
+          if (ev && ev.target && popoverEl.contains(ev.target)) return;
+          closePopover(false);
+        }, { capture: true, passive: true });
+
+        window.openTpUnifiedSelectPopoverClient = openPopover;
+        window.closeTpUnifiedSelectPopoverClient = closePopover;
+      })();
+

@@ -1,13 +1,13 @@
 {
   "version": 1,
-  "index_sha256": "eb5df8228e5c0375b7f91300221363f99dee38356e4627045f2c7202cd79eeaa",
+  "index_sha256": "2f2819fca580081db59d0a3c72489a4fbece97cbb016de9c1ea07f1eb0ef390a",
   "assets": {
-    "tma-app.d2be283854.js": "d2be28385493bee4bc91b4fbc55c6b3d3e2373e28813a147c64fa908e9f162c8",
-    "tma-crypto.db6855afe0.js": "db6855afe0afe16213d893e1da8884d491a637d4b930eb2e3de0f11d62f55f3a",
-    "tma-device-tv.7f5e569082.css": "7f5e569082088ac21a5e705546d9c93ddb76da673968ae74f40c170e034f93af",
-    "tma-modals.7b045c4006.js": "7b045c400682b89dc5b1af3a55ce1700ed987f4713fd289059017e381f2ee74e",
-    "tma-spatial.de68231513.js": "de682315131d56202811d9d761a436d37f93fc9ba5512587cdb52ae3f78b9cdb",
-    "tma-style.0e5dfe2cf1.css": "0e5dfe2cf10b79cc61575837d3c784bd408fd6219a5bc585d4d743ee458b4fb7",
-    "tma-theme-light.a7ecfef470.css": "a7ecfef4703e7445d91a38c506efe7986d8fa8ae729f1c2468d5a7c96621bad6"
+    "tma-app.bca91ac7ff.js": "bca91ac7ffe77ae9a366ca54148ef3f5538ac4a9b8af3ba715afdd10df39629b",
+    "tma-crypto.ee76d35438.js": "ee76d35438ac7415f267c72c8e4af5b73f1ebfc8d2f93d815e74b04d1cbde7da",
+    "tma-device-tv.e58fdf20cf.css": "e58fdf20cfa3875519c37210ff5c5d0963a8174a4d9f60b2cb53fc886498d0a8",
+    "tma-modals.cc39fc45e0.js": "cc39fc45e02c86bfb2a544c5a1ba2552df7f5cf385ff6138baef9f17b5406105",
+    "tma-spatial.2a2e387c12.js": "2a2e387c1221a3984adc3a8457d25c9c82f8ce4f91ad16bf1567f353e8825dc5",
+    "tma-style.2778b388fb.css": "2778b388fbad5b5627711f34462cf16a9213d1fa8fb99362a9ad04416585e811",
+    "tma-theme-light.0690c35e4f.css": "0690c35e4ff3b0df960aec4a1e62ce9310799e9d51b535da368dd0aa4556f36e"
   }
 }

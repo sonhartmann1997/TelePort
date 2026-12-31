@@ -433,6 +433,35 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         "media_wishes",
         `CREATE INDEX IF NOT EXISTS idx_media_wishes_created ON media_wishes (created_at DESC)`,
       ],
+      [
+        "vip_watch_alerts",
+        null,
+        `CREATE TABLE IF NOT EXISTS vip_watch_alerts (
+      user_hash TEXT NOT NULL,
+      media_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'watching' CHECK (status IN ('watching', 'available', 'notified', 'dismissed')),
+      notify_bot INTEGER NOT NULL DEFAULT 0,
+      notify_app INTEGER NOT NULL DEFAULT 1,
+      bot_chat_id_enc TEXT NOT NULL DEFAULT '',
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      available_at INTEGER NOT NULL DEFAULT 0,
+      bot_notified_at INTEGER NOT NULL DEFAULT 0,
+      app_acked_at INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (user_hash, media_id)
+    )`,
+      ],
+      [
+        "idx_vip_watch_alerts_media",
+        "vip_watch_alerts",
+        `CREATE INDEX IF NOT EXISTS idx_vip_watch_alerts_media ON vip_watch_alerts (media_id, status)`,
+      ],
+      [
+        "idx_vip_watch_alerts_due",
+        "vip_watch_alerts",
+        `CREATE INDEX IF NOT EXISTS idx_vip_watch_alerts_due ON vip_watch_alerts (status, notify_bot, bot_notified_at, next_attempt_at, available_at)`,
+      ],
     ];
 
     const missingCreateStmts = [];
@@ -1912,6 +1941,28 @@ async function tpV14HandleAdminBatchCas(request, url, env) {
   tpV1InvalidateCatalogHeadCache();
   if (channelItems.length > 0 && typeof tpV1InvalidateStorageChannelsEmptyCache === "function") {
     tpV1InvalidateStorageChannelsEmptyCache(rawDb);
+  }
+  if (typeof tpV20MarkVipWatchAlertsAvailable === "function") {
+    const newlyAddedMediaIds = [];
+    for (const item of catalogItems) {
+      if (!item || typeof item !== "object" || item.is_deleted === 1 || item.is_deleted === true) continue;
+      const tmdbId = Number(item.tmdb_id || 0);
+      const rawType = String(item.media_type || "").trim().toLowerCase();
+      const mid = String(item.media_id || (rawType === "tv" ? `tv_${tmdbId}` : `m_${tmdbId}`)).trim();
+      if (mid) newlyAddedMediaIds.push(mid);
+    }
+    for (const src of sourceItems) {
+      if (!src || typeof src !== "object" || src.is_deleted === 1 || src.is_deleted === true) continue;
+      const mid = String(src.media_id || "").trim();
+      if (mid) newlyAddedMediaIds.push(mid);
+    }
+    if (newlyAddedMediaIds.length > 0) {
+      try {
+        await tpV20MarkVipWatchAlertsAvailable(env, rawDb, newlyAddedMediaIds);
+      } catch (alertErr) {
+        console.warn("[tpV14AdminBatchCas] vip watch alert trigger skipped:", String(alertErr?.message || alertErr));
+      }
+    }
   }
   return tpV1JsonResponse(request, url, env, {
     ok: true,

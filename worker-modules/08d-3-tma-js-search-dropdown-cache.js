@@ -2020,7 +2020,11 @@
       function applyLiveSearchResultClient(q, res) {
         if (!res || !res.ok) return;
         const mergedRes = res._alreadyStrictLocalV1 ? res : mergeLiveSearchResponseWithTelePortV1Client(q, res);
-        if (Array.isArray(mergedRes.items) && mergedRes.items.length > 0) {
+        const liveTypoSugg = typeof resolveSearchTypoSuggestionClient === "function"
+          ? resolveSearchTypoSuggestionClient(q, mergedRes)
+          : null;
+        state._searchTypoSuggestion = liveTypoSugg ? liveTypoSugg.suggestedQuery : "";
+        if ((Array.isArray(mergedRes.items) && mergedRes.items.length > 0) || Boolean(liveTypoSugg)) {
           renderAutocompleteSuggestions(q, mergedRes);
         } else {
           closeAutocomplete();
@@ -2550,6 +2554,345 @@
         imgEl.parentNode.replaceChild(fallback, imgEl);
       }
 
+      let _tpTypoCandCacheCount = -1;
+      let _tpTypoCandCacheTitles = [];
+
+      function getSearchTypoCandidateTitlesClient() {
+        const localCount = typeof getLocalTeleportCatalogCountClient === "function"
+          ? getLocalTeleportCatalogCountClient()
+          : 0;
+        if (_tpTypoCandCacheCount === localCount && _tpTypoCandCacheTitles.length > 0) {
+          return _tpTypoCandCacheTitles;
+        }
+        const out = [];
+        const seen = new Set();
+        const pushTitle = (t) => {
+          const s = String(t || "").trim();
+          if (s.length < 3 || s.length > 84) return;
+          const k = s.toLowerCase();
+          if (seen.has(k)) return;
+          seen.add(k);
+          out.push(s);
+        };
+        try {
+          const cat = window.TelePortCatalog;
+          if (cat && typeof cat.getAllCachedItems === "function") {
+            const all = cat.getAllCachedItems();
+            if (Array.isArray(all)) {
+              for (let i = 0; i < all.length && out.length < 3800; i++) {
+                const it = all[i];
+                if (!it) continue;
+                pushTitle(it.title || (it.meta && it.meta.title));
+                if (it.original_title || (it.meta && it.meta.original_title)) {
+                  pushTitle(it.original_title || (it.meta && it.meta.original_title));
+                }
+              }
+            }
+          }
+        } catch (_catErr) {}
+        try {
+          if (typeof FEATURED_COLLECTIONS_CLIENT !== "undefined" && Array.isArray(FEATURED_COLLECTIONS_CLIENT)) {
+            for (const c of FEATURED_COLLECTIONS_CLIENT) pushTitle(c && c.name);
+          }
+          if (typeof CINEMATIC_UNIVERSES_CLIENT !== "undefined" && Array.isArray(CINEMATIC_UNIVERSES_CLIENT)) {
+            for (const u of CINEMATIC_UNIVERSES_CLIENT) pushTitle(u && u.name);
+          }
+          if (typeof STUDIO_OPTIONS_CLIENT !== "undefined" && Array.isArray(STUDIO_OPTIONS_CLIENT)) {
+            for (const st of STUDIO_OPTIONS_CLIENT) pushTitle(st && st.label);
+          }
+        } catch (_metaErr) {}
+        _tpTypoCandCacheCount = localCount;
+        _tpTypoCandCacheTitles = out;
+        return out;
+      }
+
+      const TP_TYPO_PROTECTED_VIN_NEXT = new Set([
+        "diesel", "land", "lands", "landia", "saga", "cent", "cents", "ce", "ci", "cis",
+        "tage", "yl", "yard", "eyard", "rouge", "blanc", "rose", "chaud", "de", "du",
+        "et", "le", "la", "les", "des", "el", "o", "gasoline", "st", "saint"
+      ]);
+      const TP_TYPO_JOINED_MAP = {
+        starwars: "star wars", startrek: "star trek", harrypotter: "harry potter",
+        spiderman: "spider-man", ironman: "iron man", batman: "batman",
+        fastandfurious: "fast and furious", fastfurious: "fast & furious",
+        herrderringe: "herr der ringe", derherrderringe: "der herr der ringe",
+        fluchderkaribik: "fluch der karibik", jurassicpark: "jurassic park",
+        jurassicworld: "jurassic world", gameofthrones: "game of thrones",
+        breakingbad: "breaking bad", strangerthings: "stranger things",
+        lordoftherings: "lord of the rings", thewalkingdead: "the walking dead",
+        walkingdead: "walking dead", missionimpossible: "mission: impossible",
+        johnwick: "john wick", jamesbond: "james bond", transformers: "transformers",
+        toystory: "toy story", topgun: "top gun", madmax: "mad max",
+        darkknight: "dark knight", thedarkknight: "the dark knight",
+        peakyblinders: "peaky blinders", bettercallsaul: "better call saul",
+        blackmirror: "black mirror", squidgame: "squid game",
+        hausdesgeldes: "haus des geldes", onePiece: "one piece", onepiece: "one piece",
+        dragonball: "dragon ball", attackontitan: "attack on titan",
+        demonslayer: "demon slayer", vinlandsaga: "vinland saga", vindiesel: "vin diesel"
+      };
+      const TP_TYPO_PROTECTED_DR_NEXT = new Set([
+        "house", "strange", "who", "no", "jekyll", "zhivago", "dolittle", "dre",
+        "pepper", "evil", "doom", "octavius", "strangelove", "caligari", "faustus",
+        "seuss", "sleep", "death", "stone", "mabuse", "watson", "quinn", "lecter"
+      ]);
+      const TP_TYPO_PROTECTED_DI_NEXT = new Set([
+        "caprio", "maria", "stefano", "natale", "lorenzo", "giorgio", "carlo",
+        "luca", "matteo", "marco", "sica", "donato", "paolo", "roma", "milano"
+      ]);
+      const TP_TYPO_TOKEN_MAP = {
+        harrz: "harry", harri: "harry", poter: "potter", pottter: "potter",
+        karibk: "karibik", karbik: "karibik", fluc: "fluch", fluhc: "fluch",
+        interstelar: "interstellar", interstellr: "interstellar", interstaller: "interstellar",
+        openheimer: "oppenheimer", oppenhimer: "oppenheimer",
+        incepion: "inception", incpetion: "inception",
+        avngers: "avengers", avengres: "avengers", endgam: "endgame",
+        matrx: "matrix", martix: "matrix",
+        batmn: "batman", batmen: "batman", spideman: "spider-man", spidermn: "spider-man",
+        deadpol: "deadpool", wolverin: "wolverine",
+        gladiatr: "gladiator", terminatorr: "terminator",
+        simpsns: "simpsons", simpons: "simpsons",
+        strangr: "stranger", thigns: "things", breakng: "breaking",
+        thronse: "thrones", trones: "thrones",
+        ringee: "ringe", rine: "ringe", her: "herr", gefaehrten: "gefährten", gefahrten: "gefährten",
+        voin: "von", vno: "von", vob: "von", zmu: "zum", zru: "zur",
+        derf: "der", dert: "der", diee: "die", dei: "die", dsa: "das",
+        undd: "und", udn: "und", mti: "mit", fuf: "für", fur: "für",
+        tiel: "teil", stafel: "staffel", stafell: "staffel", fogle: "folge", triologie: "trilogie",
+        schrek: "shrek", jurasik: "jurassic", scify: "sci-fi", sifi: "sci-fi",
+        akzion: "action", anmie: "anime", komodie: "komödie", konig: "könig", lowen: "löwen", schone: "schöne",
+        zuruck: "zurück", zurueck: "zurück", xmen: "x-men", antman: "ant-man", aquamann: "aquaman",
+        dicapro: "dicaprio", decaprio: "dicaprio", tarentino: "tarantino", tarantno: "tarantino",
+        schwarzeneger: "schwarzenegger", schwartzenegger: "schwarzenegger", stalone: "stallone",
+        keano: "keanu", reves: "reeves", johanson: "johansson", spilberg: "spielberg", speilberg: "spielberg",
+        scorcese: "scorsese", nolen: "nolan", villneuve: "villeneuve", eastwod: "eastwood", johny: "johnny", cruse: "cruise"
+      };
+      const TP_TYPO_KB_ADJ = {
+        q: "wa", w: "qeas", e: "wrsd", r: "etdf", t: "rzfg", z: "tugh", y: "tughxs",
+        u: "zihj", i: "uojk", o: "ipkl", p: "ol", a: "qwsy", s: "awedxy",
+        d: "serfxc", f: "drtgcv", g: "ftzhvb", h: "gzujbn", j: "huiknm",
+        k: "jiolm", l: "kop", x: "ysdc", c: "xdfv", v: "cfgb", b: "vghn", n: "bhjm", m: "njk"
+      };
+
+      function tpTypoNormFoldClient(str) {
+        return String(str || "")
+          .toLowerCase()
+          .replace(/ä/g, "ae").replace(/ö/g, "oe").replace(/ü/g, "ue").replace(/ß/g, "ss")
+          .normalize("NFD").replace(/[\\u0300-\\u036f]/g, "")
+          .replace(/[^a-z0-9]+/g, " ")
+          .trim();
+      }
+
+      function tpTypoEditDistClient(a, b) {
+        const s1 = String(a || ""), s2 = String(b || "");
+        const m = s1.length, n = s2.length;
+        if (!m) return n;
+        if (!n) return m;
+        if (Math.abs(m - n) > 3) return 99;
+        const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+        for (let i = 0; i <= m; i++) dp[i][0] = i;
+        for (let j = 0; j <= n; j++) dp[0][j] = j;
+        for (let i = 1; i <= m; i++) {
+          for (let j = 1; j <= n; j++) {
+            const c1 = s1[i - 1], c2 = s2[j - 1];
+            let sub = c1 === c2 ? 0 : ((TP_TYPO_KB_ADJ[c1] && TP_TYPO_KB_ADJ[c1].includes(c2)) ? 0.65 : 1);
+            let best = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + sub);
+            if (i > 1 && j > 1 && c1 === s2[j - 2] && s1[i - 2] === c2) {
+              best = Math.min(best, dp[i - 2][j - 2] + 0.65);
+            }
+            dp[i][j] = best;
+          }
+        }
+        return dp[m][n];
+      }
+
+      function fallbackSuggestSearchTypoCorrectionClient(rawQ, opts) {
+        const orig = String(rawQ || "").trim().replace(/\\s+/g, " ");
+        if (orig.length < 3) return null;
+        const lower = orig.toLowerCase();
+        const o = opts || {};
+        const matched = Array.isArray(o.matchedResultTitles) ? o.matchedResultTitles : [];
+        const normOrig = tpTypoNormFoldClient(orig);
+        if (matched.some((t) => {
+          const nt = tpTypoNormFoldClient(t);
+          return nt && (nt === normOrig || (normOrig.length >= 4 && nt.includes(normOrig)));
+        })) {
+          return null;
+        }
+        const rawTokens = orig.split(/\\s+/);
+        let changed = false;
+        let reason = "typo";
+
+        // 1. Joined-word fix (single compact token like "starwars", "herrderringe")
+        if (rawTokens.length === 1) {
+          const compactKey = lower.replace(/[^a-z0-9äöüß]/g, "");
+          if (TP_TYPO_JOINED_MAP[compactKey] && TP_TYPO_JOINED_MAP[compactKey] !== lower) {
+            return { suggestedQuery: TP_TYPO_JOINED_MAP[compactKey], confidence: 0.94, reason: "joined_words" };
+          }
+        }
+
+        // 2. Token-level fixes (incl. guarded German "vin" -> "von", "dr" -> "der", "di" -> "die")
+        const fixedTokens = rawTokens.map((tok, idx) => {
+          const clean = tok.toLowerCase().replace(/^[^a-z0-9äöüß]+|[^a-z0-9äöüß]+$/gi, "");
+          if (!clean) return tok;
+          if (/^(19|20)\\d{2}$/.test(clean) || /^s\\d{1,2}e\\d{1,2}$/i.test(clean)) return tok;
+
+          const nextRaw = idx + 1 < rawTokens.length ? rawTokens[idx + 1].toLowerCase().replace(/[^a-zäöüß]/g, "") : "";
+          const prevRaw = idx > 0 ? rawTokens[idx - 1].toLowerCase().replace(/[^a-zäöüß]/g, "") : "";
+
+          if (clean === "vin") {
+            if (rawTokens.length <= 1) return tok;
+            if (nextRaw && TP_TYPO_PROTECTED_VIN_NEXT.has(nextRaw)) return tok;
+            if (prevRaw === "da" || prevRaw === "le" || prevRaw === "du" || prevRaw === "un" || prevRaw === "au") return tok;
+            if (idx === 0 && rawTokens.length === 2 && !/^(der|die|das|den|dem|ein|eine|einem|einen|allen|uns|ihm|ihr|mir|dir)$/i.test(nextRaw)) {
+              return tok;
+            }
+            changed = true;
+            reason = "keyboard_typo";
+            return tok.replace(/vin/i, (m) => (m[0] === "V" ? "Von" : "von"));
+          }
+
+          if (clean === "dr" && !tok.includes(".") && rawTokens.length >= 3 && idx > 0 && idx < rawTokens.length - 1) {
+            if (!TP_TYPO_PROTECTED_DR_NEXT.has(nextRaw)) {
+              changed = true;
+              reason = "keyboard_typo";
+              return tok.replace(/dr/i, (m) => (m[0] === "D" ? "Der" : "der"));
+            }
+          }
+
+          if (clean === "di" && rawTokens.length >= 3 && idx < rawTokens.length - 1) {
+            if (!TP_TYPO_PROTECTED_DI_NEXT.has(nextRaw) && prevRaw !== "leonardo") {
+              changed = true;
+              reason = "keyboard_typo";
+              return tok.replace(/di/i, (m) => (m[0] === "D" ? "Die" : "die"));
+            }
+          }
+
+          if (TP_TYPO_TOKEN_MAP[clean]) {
+            changed = true;
+            reason = "keyboard_typo";
+            const rep = TP_TYPO_TOKEN_MAP[clean];
+            const pos = tok.toLowerCase().indexOf(clean);
+            if (pos >= 0) {
+              return tok.slice(0, pos) + rep + tok.slice(pos + clean.length);
+            }
+            return rep;
+          }
+
+          const dedup = clean.replace(/([a-zäöüß])\\1{2,}/g, "$1$1");
+          if (dedup !== clean && dedup.length >= 3) {
+            changed = true;
+            reason = "repeat_chars";
+            return dedup;
+          }
+          return tok;
+        });
+
+        const tokenJoined = fixedTokens.join(" ").trim();
+        if (changed && tokenJoined.toLowerCase() !== lower) {
+          return { suggestedQuery: tokenJoined, confidence: 0.9, reason };
+        }
+
+        // 3. Local catalog title fuzzy match (for typos against known titles)
+        const cands = Array.isArray(o.candidateTitles) ? o.candidateTitles : [];
+        if (cands.length > 0 && normOrig.length >= 4 && (Number(o.resultCount) || 0) <= 1) {
+          let bestTitle = "";
+          let bestDist = Infinity;
+          const maxAllowed = normOrig.length >= 10 ? 2.1 : 1.4;
+          for (let i = 0; i < Math.min(cands.length, 300); i++) {
+            const cand = String(cands[i] || "").trim();
+            if (!cand) continue;
+            const nc = tpTypoNormFoldClient(cand);
+            if (!nc || nc === normOrig) continue;
+            if (Math.abs(nc.length - normOrig.length) > 3) continue;
+            const d = tpTypoEditDistClient(normOrig, nc);
+            if (d > 0 && d <= maxAllowed && d < bestDist) {
+              bestDist = d;
+              bestTitle = cand;
+            }
+          }
+          if (bestTitle) {
+            return { suggestedQuery: bestTitle, confidence: 0.85, reason: "catalog_fuzzy" };
+          }
+        }
+        return null;
+      }
+
+      function resolveSearchTypoSuggestionClient(rawQ, res) {
+        const cleanQ = normalizeSearchQueryTextClient(rawQ);
+        if (!cleanQ || cleanQ.length < 3) return null;
+        const suggestFn = typeof window.suggestSearchTypoCorrectionClient === "function"
+          ? window.suggestSearchTypoCorrectionClient
+          : fallbackSuggestSearchTypoCorrectionClient;
+        if (!suggestFn) return null;
+
+        const matchedTitles = [];
+        const addMatched = (v) => {
+          const s = String(v || "").trim();
+          if (s) matchedTitles.push(s);
+        };
+        if (res && typeof res === "object") {
+          if (Array.isArray(res.items)) {
+            for (let i = 0; i < Math.min(res.items.length, 15); i++) {
+              const it = res.items[i];
+              if (!it) continue;
+              addMatched(it.title || it.name);
+              addMatched(it.original_title || it.original_name);
+            }
+          }
+          if (Array.isArray(res.persons)) {
+            for (const p of res.persons) addMatched(p && p.name);
+          }
+          if (Array.isArray(res.collections)) {
+            for (const c of res.collections) addMatched(c && c.name);
+          }
+          if (Array.isArray(res.universes)) {
+            for (const u of res.universes) addMatched(u && u.name);
+          }
+          if (Array.isArray(res.studios)) {
+            for (const st of res.studios) addMatched(st && st.name);
+          }
+        }
+        const totalHits = Array.isArray(res && res.items)
+          ? Math.max(res.items.length, Number(res.totalResults) || 0)
+          : 0;
+        try {
+          return suggestFn(cleanQ, {
+            candidateTitles: getSearchTypoCandidateTitlesClient(),
+            matchedResultTitles: matchedTitles,
+            resultCount: totalHits
+          });
+        } catch (_typoErr) {
+          return null;
+        }
+      }
+      if (typeof window.suggestSearchTypoCorrectionClient !== "function") {
+        window.suggestSearchTypoCorrectionClient = fallbackSuggestSearchTypoCorrectionClient;
+      }
+      window.resolveSearchTypoSuggestionClient = resolveSearchTypoSuggestionClient;
+
+      function applySearchTypoSuggestionClient(suggestedQuery, triggerFullSearch) {
+        const cleanTarget = normalizeSearchQueryTextClient(suggestedQuery);
+        if (!cleanTarget) return;
+        const inp = document.getElementById("searchInput");
+        if (inp) {
+          inp.value = cleanTarget;
+          updateSearchClearBtnVisibility();
+        }
+        state._searchTypoSuggestion = "";
+        if (triggerFullSearch && typeof runSearch === "function") {
+          closeAutocomplete();
+          runSearch(false, cleanTarget, state.searchScope || "all", true, 1);
+          return;
+        }
+        if (typeof onSearchInputLive === "function") {
+          onSearchInputLive(cleanTarget);
+        }
+        if (typeof runSearch === "function") {
+          runSearch(false, cleanTarget, state.searchScope || "all", false, 1);
+        }
+      }
+      window.applySearchTypoSuggestionClient = applySearchTypoSuggestionClient;
+
       function renderAutocompleteSuggestions(q, res) {
         const box = document.getElementById("searchAutocompleteBox");
         if (!box) return;
@@ -2571,7 +2914,9 @@
           ? window.filterMediaListByActiveProfileClient(rawAcMedia)
           : rawAcMedia;
         const media = filteredAcMedia.slice(0, 6);
-        if (!cols.length && !unis.length && !studs.length && !pers.length && !media.length) {
+        const typoSugg = resolveSearchTypoSuggestionClient(q, res);
+        const hasTypoSugg = Boolean(typoSugg && typoSugg.suggestedQuery);
+        if (!cols.length && !unis.length && !studs.length && !pers.length && !media.length && !hasTypoSugg) {
           closeAutocomplete();
           return;
         }
@@ -2608,6 +2953,24 @@
           ]);
           return row;
         };
+
+        if (hasTypoSugg) {
+          const fixedQ = String(typoSugg.suggestedQuery);
+          frag.appendChild(mkAcRow(
+            { "class": "ac-item ac-item-typo", "data-typo-suggestion": fixedQ },
+            [
+              tpElClient("span", { "class": "ac-item-icon-box" }, [tpUiIcoNodeClient("sparkles", "ui-ico-sm")]),
+              tpElClient("span", { "class": "ac-item-text" }, [
+                "Meintest du ",
+                tpElClient("span", { "class": "ac-item-typo-word", text: "„" + fixedQ + "“" }),
+                "?"
+              ])
+            ],
+            "ac-act-typo",
+            ["Korrigieren", mkArrow()],
+            () => { applySearchTypoSuggestionClient(fixedQ, true); }
+          ));
+        }
 
         if (media.length) {
           frag.appendChild(tpElClient("div", { "class": "ac-group-title" }, [

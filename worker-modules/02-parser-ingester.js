@@ -2346,6 +2346,85 @@
     };
   }
 
+  // --- Telegram Bot API MarkdownV2 Helpers (inkl. Bot API 7.4+ Expandable Blockquotes **>...||) ---
+  function escapeMdV2(text) {
+    if (text === null || text === undefined) return "";
+    return String(text).replace(/([\\_*[\]()~`>#+\-=|{}.!])/g, "\\$1");
+  }
+
+  function escapeMdV2Url(url) {
+    if (!url) return "";
+    return String(url).trim().replace(/([\\)])/g, "\\$1");
+  }
+
+  function escapeMdV2Code(text) {
+    if (text === null || text === undefined) return "";
+    return String(text).replace(/([\\`])/g, "\\$1");
+  }
+
+  function formatMdV2Link(label, url, bold = false) {
+    const safeLabel = escapeMdV2(label || "");
+    const safeUrl = escapeMdV2Url(url || "");
+    if (!safeUrl) return bold ? `*${safeLabel}*` : safeLabel;
+    const link = `[${safeLabel}](${safeUrl})`;
+    return bold ? `*${link}*` : link;
+  }
+
+  function formatMdV2ExpandableQuote(rawText, maxChars = 420) {
+    let cleaned = String(rawText || "").replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+    if (!cleaned) return "";
+    const limit = Math.max(40, Number(maxChars) || 420);
+    if (cleaned.length > limit) {
+      const cut = cleaned.slice(0, limit - 1);
+      const lastSpace = cut.lastIndexOf(" ");
+      cleaned = (lastSpace > Math.floor(limit * 0.55) ? cut.slice(0, lastSpace) : cut).trim() + "…";
+    }
+    const lines = cleaned.split("\n").map(line => escapeMdV2(line.trim())).filter(Boolean);
+    if (lines.length === 0) return "";
+    const quoted = lines.map((line, idx) => (idx === 0 ? `**>${line}` : `>${line}`)).join("\n");
+    return `${quoted}||`;
+  }
+
+  function stripMdV2ToPlainText(mdV2Text, maxLen = 4094) {
+    let s = String(mdV2Text || "");
+    // Links [label](url) -> label
+    s = s.replace(/\[((?:\\.|[^\]])+)\]\((?:\\.|[^)])+\)/g, "$1");
+    // Expandable / regular blockquotes at line starts and closing ||
+    s = s.replace(/^\*\*>/gm, "").replace(/^>/gm, "").replace(/\|\|$/gm, "");
+    // Escaped MarkdownV2 chars -> literal char (using placeholder to avoid double-unescaping)
+    const tokens = [];
+    s = s.replace(/\\([\\_*[\]()~`>#+\-=|{}.!])/g, (_, ch) => {
+      const idx = tokens.length;
+      tokens.push(ch);
+      return `\x01MV2${idx}\x02`;
+    });
+    // Strip unescaped formatting markers
+    s = s.replace(/\|\|/g, "").replace(/[*_~`]/g, "");
+    s = s.replace(/\x01MV2(\d+)\x02/g, (_, idx) => tokens[Number(idx)] || "");
+    const safeLimit = Math.max(20, Number(maxLen) || 4094);
+    return s.length > safeLimit ? (s.slice(0, safeLimit - 1) + "…") : s;
+  }
+
+  function estimateMdV2VisibleLength(mdV2Text) {
+    return stripMdV2ToPlainText(mdV2Text, 100000).length;
+  }
+
+  function prepareTelegramMessagePayload(rawText, maxVisibleLen = 4094, requestedParseMode = "") {
+    const mode = String(requestedParseMode || "").trim().toLowerCase();
+    if (mode === "markdownv2") {
+      const rawStr = String(rawText || "");
+      const visibleLen = estimateMdV2VisibleLength(rawStr);
+      if (visibleLen <= maxVisibleLen) {
+        return { text: rawStr, parse_mode: "MarkdownV2" };
+      }
+      return {
+        text: stripMdV2ToPlainText(rawStr, maxVisibleLen),
+        parse_mode: undefined
+      };
+    }
+    return prepareTelegramHtmlPayload(rawText, maxVisibleLen);
+  }
+
   // Kürzt bereits gerendertes Telegram-HTML sicher nach sichtbarer UTF-16-Zeichenlänge,
   // schneidet niemals mitten durch HTML-Tags, HTML-Entities oder Emoji-Surrogate-Paare
   // und schließt alle geöffneten Tags sauber in umgekehrter Reihenfolge.
@@ -2543,6 +2622,196 @@
     };
   }
 
+  // Kompakte Schreibfehler-Korrektur für Bot- & Inline-Suche (0-Treffer-Fallback, z. B. "vin" -> "von" mit Vin-Diesel-Schutz)
+  function suggestBotSearchTypoCorrection(rawQuery) {
+    const trimmed = String(rawQuery || "").trim().replace(/\s+/g, " ");
+    if (!trimmed || trimmed.length < 3 || trimmed.length > 100) return null;
+
+    const JOINED = {
+      starwars: "Star Wars",
+      harrypotter: "Harry Potter",
+      herrderringe: "Herr der Ringe",
+      lordoftherings: "Lord of the Rings",
+      fluchderkaribik: "Fluch der Karibik",
+      breakingbad: "Breaking Bad",
+      gameofthrones: "Game of Thrones",
+      strangerthings: "Stranger Things",
+      fastandfurious: "Fast and Furious",
+      thewalkingdead: "The Walking Dead",
+      houseofthedragon: "House of the Dragon",
+      piratesofthecaribbean: "Pirates of the Caribbean",
+      jurassicpark: "Jurassic Park",
+      jurassicworld: "Jurassic World",
+      missionimpossible: "Mission Impossible",
+      ironman: "Iron Man",
+      spiderman: "Spider-Man",
+      darkknight: "Dark Knight",
+      fightclub: "Fight Club",
+      pulpfiction: "Pulp Fiction",
+      forrestgump: "Forrest Gump",
+      johnwick: "John Wick",
+      jamesbond: "James Bond",
+      topgun: "Top Gun",
+      peakyblinders: "Peaky Blinders",
+      prisonbreak: "Prison Break",
+      bettercallsaul: "Better Call Saul",
+      onepiece: "One Piece",
+      dragonball: "Dragon Ball",
+      attackontitan: "Attack on Titan",
+      demonslayer: "Demon Slayer",
+      squidgame: "Squid Game"
+    };
+
+    const collapsedKey = trimmed.toLowerCase().replace(/[^a-z0-9äöüß]/g, "");
+    if (JOINED[collapsedKey] && JOINED[collapsedKey].toLowerCase() !== trimmed.toLowerCase()) {
+      return JOINED[collapsedKey];
+    }
+
+    const VIN_GUARD_NEXT = new Set(["diesel", "land", "lands", "saga", "cent", "vince", "vinci", "tage", "yl", "e", "o"]);
+    const VIN_GUARD_PREV = new Set(["da", "de", "du", "le", "la", "van", "von", "el", "di"]);
+    const WORD_TYPOS = {
+      fer: "der",
+      drr: "der",
+      doe: "die",
+      dei: "die",
+      dsa: "das",
+      adn: "and",
+      nad: "and",
+      teh: "the",
+      hte: "the",
+      fo: "of",
+      ov: "of",
+      fom: "vom",
+      vmo: "vom",
+      udn: "und",
+      nud: "und",
+      mti: "mit",
+      fur: "für",
+      fuer: "für",
+      uber: "über",
+      ueber: "über",
+      konig: "könig",
+      koenig: "könig",
+      konigin: "königin",
+      koenigin: "königin",
+      konigreich: "königreich",
+      koenigreich: "königreich",
+      lowen: "löwen",
+      loewen: "löwen",
+      schone: "schöne",
+      schoene: "schöne",
+      ruckkehr: "rückkehr",
+      rueckkehr: "rückkehr",
+      zuruck: "zurück",
+      zurueck: "zurück",
+      verruckt: "verrückt",
+      morder: "mörder",
+      gefahrten: "gefährten",
+      gefaehrten: "gefährten",
+      vermachtnis: "vermächtnis",
+      vermaechtnis: "vermächtnis",
+      traume: "träume",
+      traeume: "träume",
+      holle: "hölle",
+      hoelle: "hölle",
+      harrz: "harry",
+      hary: "harry",
+      poter: "potter",
+      pottter: "potter",
+      interstelar: "interstellar",
+      interstella: "interstellar",
+      incepton: "inception",
+      incepion: "inception",
+      spideman: "spider-man",
+      spidermann: "spider-man",
+      batmann: "batman",
+      batmen: "batman",
+      avengars: "avengers",
+      avngers: "avengers",
+      schrek: "shrek",
+      jurasik: "jurassic",
+      tiel: "teil",
+      stafel: "staffel",
+      triologie: "trilogie",
+      dicapro: "dicaprio",
+      decaprio: "dicaprio",
+      tarentino: "tarantino",
+      schwarzeneger: "schwarzenegger",
+      stalone: "stallone",
+      spilberg: "spielberg",
+      scorcese: "scorsese",
+      nolen: "nolan",
+      johanson: "johansson",
+      keano: "keanu",
+      reves: "reeves",
+      xmen: "x-men",
+      antman: "ant-man",
+      rine: "ringe",
+      voin: "von",
+      zmu: "zum",
+      zru: "zur",
+      avengrs: "avengers",
+      jurasic: "jurassic",
+      jurrasic: "jurassic",
+      termintor: "terminator",
+      terminater: "terminator",
+      gladiater: "gladiator",
+      karibick: "karibik",
+      karibic: "karibik",
+      flucj: "fluch",
+      schlumpf: "schlümpfe",
+      schluempfe: "schlümpfe",
+      fantastische: "phantastische",
+      trilogie: "trilogie",
+      shrek: "shrek"
+    };
+
+    const tokens = trimmed.split(" ");
+    let changed = false;
+    const out = tokens.map((tok, idx) => {
+      if (/^\(?\d{4}\)?$/.test(tok) || /^s\d{1,2}e\d{1,3}$/i.test(tok)) return tok;
+      const m = tok.match(/^([^a-zA-ZäöüÄÖÜß0-9]*)([a-zA-ZäöüÄÖÜß0-9'-]+)([^a-zA-ZäöüÄÖÜß0-9]*)$/);
+      if (!m) return tok;
+      const lead = m[1];
+      let core = m[2];
+      const trail = m[3];
+      const lower = core.toLowerCase();
+
+      // 3+ gleiche Buchstaben in Folge kollabieren (außer römisch III)
+      if (lower !== "iii" && /(.)\1{2,}/i.test(core)) {
+        const collapsed = core.replace(/([a-zA-ZäöüÄÖÜß])\1{2,}/gi, "$1");
+        if (collapsed !== core) {
+          core = collapsed;
+          changed = true;
+        }
+      }
+
+      const normLower = core.toLowerCase();
+      if (normLower === "vin" && tokens.length >= 2) {
+        const prevLow = idx > 0 ? tokens[idx - 1].toLowerCase().replace(/[^a-zäöüß]/g, "") : "";
+        const nextLow = idx + 1 < tokens.length ? tokens[idx + 1].toLowerCase().replace(/[^a-zäöüß]/g, "") : "";
+        if (!VIN_GUARD_PREV.has(prevLow) && !VIN_GUARD_NEXT.has(nextLow) && idx > 0) {
+          changed = true;
+          return `${lead}${core[0] === core[0].toUpperCase() ? "Von" : "von"}${trail}`;
+        }
+      }
+
+      const mapped = WORD_TYPOS[normLower];
+      if (mapped && mapped !== normLower) {
+        changed = true;
+        const preserveCap = core[0] && core[0] === core[0].toUpperCase() && core[0] !== core[0].toLowerCase();
+        const styled = preserveCap ? mapped[0].toUpperCase() + mapped.slice(1) : mapped;
+        return `${lead}${styled}${trail}`;
+      }
+
+      return `${lead}${core}${trail}`;
+    });
+
+    const candidate = out.join(" ").trim();
+    if (!changed || !candidate || candidate.toLowerCase() === trimmed.toLowerCase()) return null;
+    return candidate;
+  }
+
   function resolveGenreByTerm(rawGenreTerm, explicitType = null) {
     const norm = normalizeToken(rawGenreTerm);
     if (!norm) return null;
@@ -2609,6 +2878,19 @@
       .join(", ");
   }
 
+  function formatClickableListV2(rawString) {
+    if (!rawString || rawString === "Keine Angabe") return escapeMdV2("Keine Angabe");
+    return String(rawString)
+      .split(",")
+      .map(item => {
+        const trimmed = item.trim();
+        if (!trimmed) return "";
+        return formatMdV2Link(trimmed, `tg://search?query=${safeEncodeParam(trimmed)}`, false);
+      })
+      .filter(Boolean)
+      .join(", ");
+  }
+
   function formatGenreLinks(genresList, fallbackStr, botUsername, typeCode, itemId) {
     if (Array.isArray(genresList) && genresList.length > 0) {
       return genresList.slice(0, 3).map(g => {
@@ -2623,6 +2905,21 @@
       }).join(", ");
     }
     return formatClickableList(fallbackStr);
+  }
+
+  function formatGenreLinksV2(genresList, fallbackStr, botUsername, typeCode, itemId, maxCount = 5) {
+    if (Array.isArray(genresList) && genresList.length > 0) {
+      return genresList.slice(0, maxCount).map(g => {
+        if (g.id && g.name) {
+          memoryFallback.set(`genre_name_${g.id}`, g.name);
+        }
+        const targetUrl = (botUsername && g.id)
+          ? `https://t.me/${botUsername}?start=gen_${g.id}_${typeCode}_${itemId}`
+          : `tg://search?query=${safeEncodeParam(g.name)}`;
+        return formatMdV2Link(g.name, targetUrl, false);
+      }).join(", ");
+    }
+    return formatClickableListV2(fallbackStr);
   }
 
   // Erstellt einen klickbaren Bot-TextLink (versteckt /start automatisch beim Antippen)

@@ -1605,14 +1605,15 @@
         const btn = document.getElementById("heroBtnTrailer");
         if (!btn) return;
         btn.setAttribute("data-trailer-status", status);
+        const heroPlayEl = document.getElementById("heroBtnPlay");
+        const hasVisibleHeroPlay = Boolean(heroPlayEl && !heroPlayEl.hidden && heroPlayEl.style.display !== "none");
         if (status === "none") {
           btn.classList.add("is-trailer-unavailable");
           btn.hidden = true;
           btn.style.display = "none";
           btn.setAttribute("aria-hidden", "true");
           if (typeof currentSpatialEl !== "undefined" && currentSpatialEl === btn) {
-            const heroPlayEl = document.getElementById("heroBtnPlay");
-            const fallbackBtn = (heroPlayEl && !heroPlayEl.hidden && heroPlayEl.style.display !== "none" ? heroPlayEl : null)
+            const fallbackBtn = (hasVisibleHeroPlay ? heroPlayEl : null)
               || document.getElementById("heroBtnDetails");
             if (fallbackBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(fallbackBtn, false);
           }
@@ -1621,13 +1622,23 @@
           btn.hidden = false;
           btn.style.display = "";
           btn.removeAttribute("aria-hidden");
+          const trSvg = hasVisibleHeroPlay
+            ? tpSvgElClient("svg", { "class": "ui-ico", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+                tpSvgElClient("rect", { x: "3", y: "4", width: "18", height: "16", rx: "2" }),
+                tpSvgElClient("path", { d: "M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10" })
+              ])
+            : tpSvgElClient("svg", { "class": "ui-ico ui-ico-fill", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
+                tpSvgElClient("path", { d: "M7 5.5v13l11-6.5z" })
+              ]);
           btn.replaceChildren(
-            tpSvgElClient("svg", { "class": "ui-ico ui-ico-fill", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
-              tpSvgElClient("path", { d: "M7 5.5v13l11-6.5z" })
-            ]),
-            document.createTextNode("Trailer")
+            trSvg,
+            tpElClient("span", { "class": "act-btn-label", text: "Trailer" })
           );
+          btn.setAttribute("aria-label", "Trailer");
           btn.setAttribute("title", count > 1 ? ("Trailer direkt im Hauptslider abspielen (" + count + " Clips verfügbar)") : "Trailer direkt im Hauptslider einblenden");
+        }
+        if (typeof window.scheduleSmartActionBarSyncClient === "function") {
+          window.scheduleSmartActionBarSyncClient(document.getElementById("heroActionsBox"));
         }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();

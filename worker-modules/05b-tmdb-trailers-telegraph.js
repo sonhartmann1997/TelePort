@@ -355,10 +355,12 @@
         studiosList,
         runtime: data.runtime ? `${data.runtime} Min.` : "Keine Angabe",
         country: shortenCountry(data.production_countries?.[0]?.name || "Keine Angabe"),
+        countryCode: String(data.production_countries?.[0]?.iso_3166_1 || "").toUpperCase(),
         releaseDate: data.release_date || "Keine Angabe",
         fsk: getFskRating(data.release_dates),
         collection: data.belongs_to_collection ? { id: data.belongs_to_collection.id, name: data.belongs_to_collection.name } : null,
         overview: overview || "Keine Beschreibung verfügbar.",
+        tagline: String(data.tagline || "").trim(),
         isEnglishFallback,
         providers: flatrate,
         allProviders,
@@ -369,6 +371,7 @@
         logo_path: extractBestTmdbClearLogoPath(data.images),
         vote_average: data.vote_average,
         title: data.title || "Unbekannt",
+        original_title: data.original_title || data.title || "",
         trailerKey,
         trailerCandidates,
         trailerCandidatesMeta,
@@ -739,10 +742,12 @@
         studiosList,
         runtime: data.episode_run_time?.[0] ? `${data.episode_run_time[0]} Min. pro Folge` : (tvMazeData?.runtime || "Keine Angabe"),
         country: shortenCountry(data.production_countries?.[0]?.name || "Keine Angabe"),
+        countryCode: String(data.production_countries?.[0]?.iso_3166_1 || data.origin_country?.[0] || "").toUpperCase(),
         releaseDate: data.first_air_date || tvMazeData?.releaseDate || "Keine Angabe",
         fsk,
         statusText,
         overview: overview || "Keine Beschreibung verfügbar.",
+        tagline: String(data.tagline || "").trim(),
         isEnglishFallback,
         providers: flatrate,
         allProviders,
@@ -950,6 +955,9 @@
         id: data.id,
         name: data.name || "Filmreihe",
         overview: String(data.overview || "").trim().slice(0, 600),
+        poster_path: data.poster_path || null,
+        backdrop_path: data.backdrop_path || null,
+        posterUrl: resolvePosterUrl(data.poster_path || data.backdrop_path || "", "w780", "") || "",
         parts
       };
       setCachedTmdb(cacheKey, result);
@@ -1123,10 +1131,11 @@
       );
       const allChecked = [...enrichedBatch, ...rest];
       candidates = allChecked.filter(item => {
-        if (hasIncFskFilters && item.fsk && !userSettings.includedFsk.includes(item.fsk)) {
+        const normalizedFsk = String(item.fsk || "").trim() || "FSK Keine Angabe";
+        if (hasIncFskFilters && !userSettings.includedFsk.includes(normalizedFsk)) {
           return false;
         }
-        if (hasFskFilters && item.fsk && userSettings.excludedFsk.includes(item.fsk)) {
+        if (hasFskFilters && userSettings.excludedFsk.includes(normalizedFsk)) {
           return false;
         }
         if (needsStudioOrPlatformDetailCheck) {
@@ -1372,6 +1381,74 @@
   }
 
   // Lädt Entdecker-Listen für Genres oder alle Filme/Serien direkt über TMDb /discover inkl. nativer API-Sortierung & Filterung
+  // Facetten-Entdeckung für klickbare Studios, Streaming-Plattformen, Länder & FSK-Stufen (nutzt volle Mini-App-Filterlogik)
+  async function fetchDiscoverByFacet(env, spec = {}) {
+    const typeCode = spec.typeCode === "s" ? "s" : "m";
+    const isMovie = typeCode === "m";
+    const mediaPath = isMovie ? "movie" : "tv";
+    const pageNum = Math.min(Math.max(1, Number(spec.page) || 1), 20);
+    const sortBy = String(spec.sortBy || "pop_desc");
+    const userSettings = spec.userSettings || {};
+
+    const effectiveSettings = {
+      ...userSettings,
+      filtersActive: userSettings.filtersActive !== false
+    };
+    let facetExtra = "";
+    if (spec.kind === "studio" && spec.value) {
+      effectiveSettings.explicitCompanyId = String(spec.value);
+    } else if (spec.kind === "platform" && spec.value) {
+      const pOpt = PLATFORM_OPTIONS.find(p => p.id === spec.value);
+      const provIds = pOpt ? pOpt.providerIds : (/^\d+$/.test(String(spec.value)) ? [Number(spec.value)] : []);
+      if (provIds.length > 0) {
+        facetExtra += `&watch_region=DE&with_watch_providers=${provIds.join("|")}&with_watch_monetization_types=flatrate|free|ads`;
+      }
+    } else if (spec.kind === "country" && spec.value) {
+      const iso = String(spec.value).toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2);
+      if (iso.length === 2) facetExtra += `&with_origin_country=${iso}`;
+    } else if (spec.kind === "fsk" && spec.value && isMovie) {
+      const certNum = String(spec.value).replace(/[^0-9]/g, "");
+      if (certNum) facetExtra += `&certification_country=DE&certification=${certNum}`;
+    }
+
+    const baseFilterParams = buildTmdbStudioAndPlatformParams(effectiveSettings, isMovie, "all");
+    const tmdbSort = sortBy === "rating_desc"
+      ? "vote_average.desc"
+      : sortBy === "rating_asc"
+        ? "vote_average.asc"
+        : sortBy === "year_desc"
+          ? (isMovie ? "primary_release_date.desc" : "first_air_date.desc")
+          : sortBy === "year_asc"
+            ? (isMovie ? "primary_release_date.asc" : "first_air_date.asc")
+            : sortBy === "pop_asc"
+              ? "popularity.asc"
+              : "popularity.desc";
+    const minVotes = (tmdbSort === "vote_average.desc" || tmdbSort === "vote_average.asc") ? 50 : 10;
+    const adultGuard = baseFilterParams.includes("include_adult=") ? "" : "&include_adult=false";
+    const url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${adultGuard}${baseFilterParams}${facetExtra}&sort_by=${tmdbSort}&vote_count.gte=${minVotes}&page=${pageNum}`;
+    const cacheKey = `facet_${typeCode}_${spec.kind}_${spec.value}_${tmdbSort}_${pageNum}_${baseFilterParams}`;
+    const cached = getCachedTmdb(cacheKey);
+    if (cached) return cached;
+
+    try {
+      const data = await cachedExternalFetchJson(
+        url,
+        { headers: { accept: "application/json", Authorization: `Bearer ${env.TMDB_BEARER_TOKEN}` } },
+        4500,
+        1800
+      );
+      if (!data) return { results: [], total_pages: 1, total_results: 0 };
+      const out = {
+        results: (data.results || []).map(item => ({ ...item, media_type: isMovie ? "movie" : "tv" })),
+        total_pages: Math.min(Number(data.total_pages) || 1, 20),
+        total_results: Number(data.total_results) || 0
+      };
+      return setCachedTmdb(cacheKey, out);
+    } catch {
+      return { results: [], total_pages: 1, total_results: 0 };
+    }
+  }
+
   async function fetchGenreBrowsePage(env, typeCode, genreId, mode = "trend", page = 1, userSettings = null, sortBy = null) {
     const isMovie = typeCode === "m";
     const mediaPath = isMovie ? "movie" : "tv";
@@ -1892,7 +1969,7 @@
 
   async function fetchPersonDetails(env, personId) {
     if (!isRealTmdbId(personId)) return null;
-    const cacheKey = `per_${personId}`;
+    const cacheKey = `per_v2_${personId}`;
     const cached = getCachedTmdb(cacheKey);
     if (cached) return cached;
     return withTmdbRequestInflightDedup(env, cacheKey, () => fetchPersonDetailsInner(env, personId, cacheKey));
@@ -1915,20 +1992,32 @@
         21600
       );
       if (!data) return null;
-      const rawCredits = [
-        ...(data.combined_credits?.cast || []),
-        ...(data.combined_credits?.crew || []).filter(c => c.job === "Director" || c.job === "Creator" || c.department === "Directing")
-      ];
-      const seen = new Set();
-      const credits = [];
-      for (const item of rawCredits) {
-        if (!item || !item.id || (item.media_type !== "movie" && item.media_type !== "tv")) continue;
+      const castCredits = Array.isArray(data.combined_credits?.cast) ? data.combined_credits.cast : [];
+      const crewCredits = (Array.isArray(data.combined_credits?.crew) ? data.combined_credits.crew : [])
+        .filter(c => c.job === "Director" || c.job === "Creator" || c.department === "Directing");
+
+      const creditByKey = new Map();
+      const upsertCredit = (item, role) => {
+        if (!item || !item.id || (item.media_type !== "movie" && item.media_type !== "tv")) return;
         const key = `${item.media_type}_${item.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
+        const existing = creditByKey.get(key);
+        if (existing) {
+          if (existing.credit_role && existing.credit_role !== role) {
+            existing.credit_role = "both";
+          }
+          return;
+        }
         const slim = slimTmdbMediaCardForCache(item, item.media_type);
-        if (slim) credits.push(slim);
-      }
+        if (slim) {
+          slim.credit_role = role;
+          creditByKey.set(key, slim);
+        }
+      };
+
+      for (const item of castCredits) upsertCredit(item, "cast");
+      for (const item of crewCredits) upsertCredit(item, "crew");
+
+      const credits = Array.from(creditByKey.values());
       credits.sort((a, b) => (b.vote_count || 0) - (a.vote_count || 0));
       const trimmedCredits = credits.slice(0, 120);
       if (data.name) memoryFallback.set(`person_name_${personId}`, data.name);
@@ -1937,7 +2026,7 @@
         name: data.name || memoryFallback.get(`person_name_${personId}`) || "Unbekannt",
         known_for: data.known_for_department || "",
         profile_path: data.profile_path || "",
-        biography: String(data.biography || "").trim().slice(0, 600),
+        biography: String(data.biography || "").trim().slice(0, 2400),
         birthday: data.birthday || "",
         place_of_birth: data.place_of_birth || "",
         credits: trimmedCredits
@@ -1964,6 +2053,21 @@
       }).join(", ");
     }
     return formatClickableList(fallbackStr);
+  }
+
+  function formatPersonLinksV2(personList, fallbackStr, botUsername, typeCode, itemId, maxCount = 6) {
+    if (Array.isArray(personList) && personList.length > 0) {
+      return personList.slice(0, maxCount).map((p) => {
+        if (p.id && p.name) {
+          memoryFallback.set(`person_name_${p.id}`, p.name);
+        }
+        const targetUrl = (botUsername && p.id)
+          ? `https://t.me/${botUsername}?start=per_${p.id}_${typeCode}_${itemId}`
+          : `tg://search?query=${safeEncodeParam(p.name)}`;
+        return formatMdV2Link(p.name, targetUrl, false);
+      }).join(", ");
+    }
+    return formatClickableListV2(fallbackStr);
   }
 
   // Zentraler Parser für Bot-Kurzbefehle (Trends, Populär, Geheimtipps/Secret & Random mit f = Film / s = Serie):
@@ -2117,7 +2221,7 @@
 
   // Hilfsfunktion: Lädt eine einzelne Roh-Suchseite von TMDB (mit Single-Flight-Dedup, verschlanktem Memory- & D1-Cache)
   async function fetchRawSearchMultiPage(env, effectiveQuery, includeAdult, pageNum) {
-    const rawCacheKey = `search_${effectiveQuery.toLowerCase()}_${includeAdult}_${pageNum}`;
+    const rawCacheKey = `search_v2_${effectiveQuery.toLowerCase()}_${includeAdult}_${pageNum}`;
     const cachedMem = getCachedTmdb(rawCacheKey);
     if (cachedMem) return cachedMem;
     return withTmdbRequestInflightDedup(env, rawCacheKey, async () => {
@@ -2136,15 +2240,33 @@
           .filter(it => it && (it.media_type === "movie" || it.media_type === "tv"))
           .map(it => slimTmdbMediaCardForCache(it, it.media_type))
           .filter(Boolean);
+        const slimPersons = (rawJson?.results || [])
+          .filter(it => it && it.media_type === "person" && it.id && it.name)
+          .sort((a, b) => ((b.profile_path ? 1 : 0) - (a.profile_path ? 1 : 0)) || ((b.popularity || 0) - (a.popularity || 0)))
+          .slice(0, 5)
+          .map(p => ({
+            id: Number(p.id),
+            name: String(p.name || "").trim(),
+            profile_path: p.profile_path || "",
+            known_for_department: p.known_for_department || "",
+            popularity: Number(p.popularity || 0),
+            known_for: Array.isArray(p.known_for)
+              ? p.known_for
+                  .map(k => (k && (k.title || k.name)) ? String(k.title || k.name).trim() : "")
+                  .filter(Boolean)
+                  .slice(0, 3)
+              : []
+          }));
         data = {
           page: Number(rawJson?.page || pageNum),
           total_pages: Number(rawJson?.total_pages || 1),
           total_results: Number(rawJson?.total_results || slimResults.length),
-          results: slimResults
+          results: slimResults,
+          persons: slimPersons
         };
         setCachedTmdb(rawCacheKey, data);
-        // Nur echte Medien-Treffer in D1 speichern – leere Tippfehler-Suchen bleiben rein im Isolate-RAM!
-        if (slimResults.length > 0) {
+        // Nur echte Medien- oder Personen-Treffer in D1 speichern – leere Tippfehler-Suchen bleiben rein im Isolate-RAM!
+        if (slimResults.length > 0 || slimPersons.length > 0) {
           scheduleBackgroundWork(() => saveSearchCacheToD1(env, rawCacheKey, effectiveQuery, pageNum, data));
         }
       }
@@ -2333,6 +2455,12 @@
 
       let rawTotalPages = Math.min(data.total_pages || 1, 500);
       let rawMediaResults = (data.results || []).filter(i => i.media_type === "movie" || i.media_type === "tv");
+      const personMatches = Array.isArray(data.persons)
+        ? data.persons.filter(p => p && p.id && p.name).slice(0, 4)
+        : [];
+      for (const pm of personMatches) {
+        memoryFallback.set(`person_name_${pm.id}`, pm.name);
+      }
       let results = filterSyncPass(rawMediaResults, true);
       let lastScannedPage = pageNum;
 
@@ -2377,6 +2505,34 @@
           results = fallbackFiltered;
           rawMediaResults = fallbackPool;
           rawTotalPages = Math.min(literalData?.total_pages || 1, 500);
+        }
+      }
+
+      // Spezialfall 3: Schreibfehler-Korrektur (0 Treffer auf Seite 1, z. B. "vin" -> "von", "harrz poter")
+      let typoCorrectedFrom = null;
+      let finalEffectiveQuery = effectiveQuery;
+      if (
+        results.length === 0 &&
+        rawMediaResults.length === 0 &&
+        personMatches.length === 0 &&
+        pageNum === 1 &&
+        typeof suggestBotSearchTypoCorrection === "function" &&
+        hasSubrequestBudget(28)
+      ) {
+        const typoCandidate = suggestBotSearchTypoCorrection(effectiveQuery);
+        if (typoCandidate && typoCandidate.toLowerCase() !== effectiveQuery.toLowerCase()) {
+          const typoData = await fetchRawSearchMultiPage(env, typoCandidate, includeAdult, 1).catch(() => null);
+          const typoMedia = (typoData?.results || []).filter(i => i.media_type === "movie" || i.media_type === "tv");
+          if (typoMedia.length > 0) {
+            const typoFiltered = filterSyncPass(typoMedia, true);
+            if (typoFiltered.length > 0 || typoMedia.length > 0) {
+              typoCorrectedFrom = rawQuery.trim();
+              finalEffectiveQuery = typoCandidate;
+              rawMediaResults = typoMedia;
+              results = typoFiltered;
+              rawTotalPages = Math.min(typoData?.total_pages || 1, 500);
+            }
+          }
         }
       }
 
@@ -2469,14 +2625,15 @@
       return {
         results: results.slice(0, 10),
         allFilteredResults: results,
+        personMatches,
         total_pages: Math.max(1, effectiveTotalPages),
         current_page: pageNum,
         total_results: totalResults,
         page_total: totalFilteredOnPage,
         movie_count: movieCount,
         series_count: seriesCount,
-        rewrittenFrom: rewritten.rewrittenFrom,
-        effectiveQuery,
+        rewrittenFrom: typoCorrectedFrom || rewritten.rewrittenFrom,
+        effectiveQuery: finalEffectiveQuery,
         filteredOutBySettings,
         rawUnfilteredCount,
         ignoreFilters: Boolean(ignoreFilters)

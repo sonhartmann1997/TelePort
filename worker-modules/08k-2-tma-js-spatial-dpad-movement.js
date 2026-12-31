@@ -304,6 +304,28 @@
           }
         }
 
+        const sbDrawerEarlyCheck = document.getElementById("filterSidebarDrawer");
+        const isLeftSidebarTopEarly = Boolean(
+          state.sidebarOpen &&
+          sbDrawerEarlyCheck &&
+          sbDrawerEarlyCheck.classList.contains("open") &&
+          !getTopBlockingModalOverlayClient()
+        );
+        if (
+          isLeftSidebarTopEarly &&
+          dir === "left" &&
+          (!currentSpatialEl || !sbDrawerEarlyCheck.contains(currentSpatialEl)) &&
+          !sbDrawerEarlyCheck.classList.contains("has-subpanel")
+        ) {
+          if (isRepeatEvent && (Date.now() - (window._tpSidebarOpenedByEdgeAt || 0) < 320)) {
+            return;
+          }
+          if (typeof closeFilterSidebar === "function") {
+            closeFilterSidebar(false);
+          }
+          return;
+        }
+
         const elevElForHoverCheck = document.getElementById("tvQuickJumpElevator");
         const hasModalAboveElevator = Boolean(
           getTopBlockingModalOverlayClient() ||
@@ -316,6 +338,15 @@
           (elevElForHoverCheck.classList.contains("is-hover-expanded") || elevElForHoverCheck.classList.contains("has-subpanel")) &&
           (!currentSpatialEl || !(currentSpatialEl.closest && currentSpatialEl.closest("#tvQuickJumpElevator")))
         ) {
+          if (dir === "right" && !elevElForHoverCheck.classList.contains("has-subpanel")) {
+            if (isRepeatEvent && (Date.now() - (window._tpSidebarOpenedByEdgeAt || 0) < 320)) {
+              return;
+            }
+            if (typeof closeRightMenuOverlayClient === "function") {
+              closeRightMenuOverlayClient(null, true);
+            }
+            return;
+          }
           if (currentSpatialEl && !(currentSpatialEl.closest && currentSpatialEl.closest("#tvQuickJumpElevator"))) {
             lastElevatorReturnEl = currentSpatialEl;
           }
@@ -532,6 +563,15 @@
           const inSbBody = Boolean(sbBody && sbBody.contains(currentSpatialEl));
           const inSbSub = Boolean(sbSub && sbSub.contains(currentSpatialEl));
 
+          const closeLeftSidebarToCatalogFromEdge = () => {
+            if (isRepeatEvent && (Date.now() - (window._tpSidebarOpenedByEdgeAt || 0) < 320)) {
+              return;
+            }
+            if (typeof closeFilterSidebar === "function") {
+              closeFilterSidebar(false);
+            }
+          };
+
           if (inSbHeader) {
             const headerItems = getHeaderItems();
             const hIdx = headerItems.findIndex(it => it.el === currentSpatialEl);
@@ -541,6 +581,8 @@
               window._sbPrefXRightCol = null;
               if (hIdx > 0) {
                 setSpatialFocus(headerItems[hIdx - 1].el, !suppressScroll, "left");
+              } else {
+                closeLeftSidebarToCatalogFromEdge();
               }
               return;
             }
@@ -663,6 +705,8 @@
                   window._sbPrefXLeftCol = null;
                   if (cIdx > 0) {
                     setSpatialFocus(leftRows[rIdx][cIdx - 1].el, true, "left");
+                  } else {
+                    closeLeftSidebarToCatalogFromEdge();
                   }
                   return;
                 }
@@ -1655,6 +1699,10 @@
           const inRightHeader = Boolean(rightHeaderEl && rightHeaderEl.contains(currentSpatialEl));
           if (inRightHeader) {
             if (dir === "right") {
+              if (isRepeatEvent && (Date.now() - (window._tpSidebarOpenedByEdgeAt || 0) < 320)) {
+                return;
+              }
+              returnFocusToCatalogFromRightMenu();
               return;
             }
             if (dir === "left") {
@@ -1724,7 +1772,7 @@
             }
             // Gespiegelt zur linken Sidebar:
             // - Links (←) öffnet das ausgewählte Untermenü (#rightMenuSubPanel) bzw. springt hinein
-            // - Rechts (→) klemmt sauber am Rand (Verlassen einheitlich per Back / Rausklicken / Schließen / Auswahl)
+            // - Rechts (→) am rechten Rand schließt die rechte Sidebar wieder (wie beim Öffnen nur entgegengesetzt)
             if (dir === "left") {
               const rmTab = currentSpatialEl && currentSpatialEl.getAttribute ? currentSpatialEl.getAttribute("data-rm-tab") : null;
               if (rmTab && typeof toggleRightMenuSubPanelClient === "function") {
@@ -1739,6 +1787,10 @@
               return;
             }
             if (dir === "right") {
+              if (isRepeatEvent && (Date.now() - (window._tpSidebarOpenedByEdgeAt || 0) < 320)) {
+                return;
+              }
+              returnFocusToCatalogFromRightMenu();
               return;
             }
           } else if (inRightMenuSubPanel && hasSubPanelVisible) {
@@ -2662,6 +2714,7 @@
             const elevContainer = document.getElementById("tvQuickJumpElevator");
             if (elevContainer) {
               lastElevatorReturnEl = currentSpatialEl;
+              window._tpSidebarOpenedByEdgeAt = Date.now();
               if (typeof openRightMenuOverlayClient === "function") {
                 openRightMenuOverlayClient(true);
               } else {
@@ -2716,6 +2769,7 @@
             edgePushArrivedEl = null;
             if (typeof toggleFilterSidebar === "function") {
               lastElevatorReturnEl = currentSpatialEl;
+              window._tpSidebarOpenedByEdgeAt = Date.now();
               toggleFilterSidebar();
               return;
             }

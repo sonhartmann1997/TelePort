@@ -273,6 +273,9 @@
             resumeSt.headRev = nextState.headRev;
             resumeSt.loadedCount = nextState.loadedCount;
             resumeSt.totalEstimate = nextState.totalEstimate;
+            if ((prevActive || nextState.upsertedInRun > 0) && typeof checkVipWatchAlertsAgainstCatalogClient === "function") {
+              setTimeout(() => { checkVipWatchAlertsAgainstCatalogClient({ syncServer: false }).catch(() => {}); }, 250);
+            }
             resumeSt.dismissed = false;
           } else if (
             (nextState.phase === "offline" || nextState.phase === "error") &&

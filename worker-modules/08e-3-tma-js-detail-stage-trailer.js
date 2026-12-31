@@ -573,17 +573,20 @@
           if (trBtn) {
             trBtn.classList.remove("is-trailer-unavailable");
             setBtnVisibility(trBtn, true);
-            tpMountSafeTemplateClient(trBtn, filmIco + "Trailer");
+            tpMountSafeTemplateClient(trBtn, filmIco + '<span class="act-btn-label">Trailer</span>');
           }
           if (isPrimaryTrailerBtn && primaryBtn) {
             primaryBtn.classList.remove("is-trailer-unavailable");
             setBtnVisibility(primaryBtn, true);
-            tpMountSafeTemplateClient(primaryBtn, playIco + "Trailer");
+            tpMountSafeTemplateClient(primaryBtn, playIco + '<span class="act-btn-label">Trailer</span>');
           }
           if (isPrimaryTrailerBtn && stickyPrimaryBtn) {
             stickyPrimaryBtn.classList.remove("is-trailer-unavailable");
             setBtnVisibility(stickyPrimaryBtn, true);
-            tpMountSafeTemplateClient(stickyPrimaryBtn, playIco + "Trailer");
+            tpMountSafeTemplateClient(stickyPrimaryBtn, playIco + '<span class="act-btn-label">Trailer</span>');
+          }
+          if (typeof window.scheduleSmartActionBarSyncClient === "function") {
+            window.scheduleSmartActionBarSyncClient(document.getElementById("detailActionPrimaryGroupEl"));
           }
           return;
         }
@@ -591,7 +594,7 @@
           trBtn.classList.toggle("is-trailer-unavailable", !hasTrailer);
           setBtnVisibility(trBtn, Boolean(hasTrailer));
           if (hasTrailer) {
-            tpMountSafeTemplateClient(trBtn, filmIco + "Trailer");
+            tpMountSafeTemplateClient(trBtn, filmIco + '<span class="act-btn-label">Trailer</span>');
             trBtn.setAttribute(
               "title",
               count > 1 ? ("Trailer im Vordergrund abspielen (" + count + " Clips verfügbar)") : "Alle Elemente ausblenden & Trailer im Vordergrund abspielen"
@@ -602,7 +605,7 @@
           primaryBtn.classList.toggle("is-trailer-unavailable", !hasTrailer);
           setBtnVisibility(primaryBtn, Boolean(hasTrailer));
           if (hasTrailer) {
-            tpMountSafeTemplateClient(primaryBtn, playIco + "Trailer");
+            tpMountSafeTemplateClient(primaryBtn, playIco + '<span class="act-btn-label">Trailer</span>');
             primaryBtn.setAttribute("title", "Trailer direkt im Vordergrund abspielen");
           }
         }
@@ -610,9 +613,12 @@
           stickyPrimaryBtn.classList.toggle("is-trailer-unavailable", !hasTrailer);
           setBtnVisibility(stickyPrimaryBtn, Boolean(hasTrailer));
           if (hasTrailer) {
-            tpMountSafeTemplateClient(stickyPrimaryBtn, playIco + "Trailer");
+            tpMountSafeTemplateClient(stickyPrimaryBtn, playIco + '<span class="act-btn-label">Trailer</span>');
             stickyPrimaryBtn.setAttribute("title", "Trailer direkt im Vordergrund abspielen");
           }
+        }
+        if (typeof window.scheduleSmartActionBarSyncClient === "function") {
+          window.scheduleSmartActionBarSyncClient(document.getElementById("detailActionPrimaryGroupEl"));
         }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();

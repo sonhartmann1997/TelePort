@@ -763,10 +763,27 @@ internal fun MainActivity.openNativeOptionsDialog() {
         Toast.makeText(this, "Cache geleert", Toast.LENGTH_SHORT).show()
         reloadOrLoadActiveUrl()
     }
+    val statusBarToggleCard = createActionCardButton(
+        emoji = "🧭",
+        title = "Native Statusleiste oben",
+        subtitle = "Standardmäßig ausgeblendet für die reine TelePort-Weboberfläche (optional einblendbar)",
+        badgeText = if (statusBarUserHidden) "Aus" else "Ein",
+        primary = false
+    ) {
+        statusBarUserHidden = !statusBarUserHidden
+        updateStatusBarVisibility()
+        dialog.dismiss()
+        Toast.makeText(
+            this,
+            if (statusBarUserHidden) "Native Statusleiste ausgeblendet" else "Native Statusleiste eingeblendet",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
     container.addView(reloadCard, cardLp(0))
     container.addView(offlineGuiCard, cardLp(dp(8)))
     container.addView(updateCard, cardLp(dp(8)))
     container.addView(cacheCard, cardLp(dp(8)))
+    container.addView(statusBarToggleCard, cardLp(dp(8)))
 
     val closeBtn = createCinemaButton("Schließen", primary = false) {
         dialog.dismiss()
@@ -786,6 +803,7 @@ internal fun MainActivity.openNativeOptionsDialog() {
             offlineGuiCard,
             updateCard,
             cacheCard,
+            statusBarToggleCard,
             closeBtn
         )
     )

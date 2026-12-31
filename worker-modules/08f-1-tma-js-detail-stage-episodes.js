@@ -393,16 +393,22 @@
         const detailTrailerCandCount = tr
           ? (Array.isArray(tr.candidates) && tr.candidates.length ? tr.candidates.length : (tr.key ? 1 : 0))
           : 0;
-        const hasVerifiedDetailTrailer = isSeedOnly ? true : Boolean((d.hasTrailer !== false) && detailTrailerCandCount > 0);
+        const isTrailerExplicitlyMissing = Boolean(
+          d.hasTrailer === false ||
+          (tr && typeof tr === "object" && detailTrailerCandCount === 0)
+        );
+        const hasVerifiedDetailTrailer = isSeedOnly ? true : !isTrailerExplicitlyMissing;
 
+        const resumeShortCode = (hasVipStreams && type === "s" && savedProg && savedProg.season !== undefined && savedProg.season !== null && savedProg.episode)
+          ? ("S" + String(savedProg.season).padStart(2, "0") + "·E" + String(savedProg.episode).padStart(2, "0"))
+          : "";
         const primaryPlayBtnLabel = hasVipStreams
-          ? (type === "s"
-              ? (savedProg && savedProg.season !== undefined && savedProg.season !== null && savedProg.episode
-                  ? ("Weiter: S" + String(savedProg.season).padStart(2, "0") + " · E" + String(savedProg.episode).padStart(2, "0"))
-                  : "Abspielen")
+          ? (resumeShortCode
+              ? ("Weiter: S" + String(savedProg.season).padStart(2, "0") + " · E" + String(savedProg.episode).padStart(2, "0"))
               : "Abspielen")
           : "Trailer";
-        const primaryPlayBtnHtml = '<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>' + esc(primaryPlayBtnLabel);
+        const primaryPlayBtnShortLabel = resumeShortCode || (hasVipStreams ? "Abspielen" : "Trailer");
+        const primaryPlayBtnHtml = '<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg><span class="act-btn-label">' + esc(primaryPlayBtnLabel) + '</span>';
 
         const primaryVersionBadgeText = String(d.primaryVersionLabel || (Array.isArray(d.availableVersions) && d.availableVersions[0]) || "").trim();
         const canReportMedia = Boolean(!isZeroWorkerNow && !window._tpLastWorkerOffline && (isCurrentUserVip() || state.authUser?.isAdmin));
@@ -487,27 +493,36 @@
 
         const hidePrimaryTrailerBtnNow = Boolean(!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer);
         const hideSecondaryTrailerBtnNow = Boolean(!isSeedOnly && !hasVerifiedDetailTrailer);
+        const canShowVipAlertBtnNow = Boolean(
+          !hasVipStreams &&
+          !isSeedOnly &&
+          !(state.authUser && (state.authUser.isGuestPass || state.authUser.is_guest)) &&
+          typeof isVipWatchAlertActiveClient === "function"
+        );
+        const isVipAlertActiveNow = canShowVipAlertBtnNow && isVipWatchAlertActiveClient(type, d.id || id);
         const primaryActionButtonsHtml =
-          '<button type="button" id="detailPrimaryPlayBtn" class="detail-btn-play-white' + (hidePrimaryTrailerBtnNow ? ' is-trailer-unavailable' : '') + '"' + (hidePrimaryTrailerBtnNow ? ' hidden style="display:none" aria-hidden="true"' : '') + ' onclick="' + primaryClickJs + '" title="' + (hasVipStreams ? '' : 'Trailer direkt im Vordergrund abspielen') + '">' +
+          '<button type="button" id="detailPrimaryPlayBtn" class="detail-btn-play-white act-btn-primary-pair' + (hidePrimaryTrailerBtnNow ? ' is-trailer-unavailable' : '') + '" data-act-order="0" data-full-label="' + esc(primaryPlayBtnLabel) + '" data-short-label="' + esc(primaryPlayBtnShortLabel) + '"' + (hidePrimaryTrailerBtnNow ? ' hidden style="display:none" aria-hidden="true"' : '') + ' onclick="' + primaryClickJs + '" title="' + (hasVipStreams ? '' : 'Trailer direkt im Vordergrund abspielen') + '" aria-label="' + esc(primaryPlayBtnLabel) + '">' +
             primaryPlayBtnHtml +
           '</button>' +
-          (showLegacyDeliveryChipOnStage ? buildModalDeliveryTargetChipHtml() : '') +
           (hasVipStreams ? (
-            '<button type="button" id="detailTrailerBtn" class="detail-btn-glass' + (hideSecondaryTrailerBtnNow ? ' is-trailer-unavailable' : '') + '"' + (hideSecondaryTrailerBtnNow ? ' hidden style="display:none" aria-hidden="true"' : '') + ' onclick="enterDetailForegroundTrailerModeClient(event)" title="' + (detailTrailerCandCount > 1 ? ('Trailer im Vordergrund abspielen (' + detailTrailerCandCount + ' Clips verfügbar)') : 'Alle Elemente ausblenden & Trailer im Vordergrund abspielen (ohne Neuladen)') + '"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Trailer</button>'
-          ) : '') +
-          '<button type="button" id="modalWishlistBtn" class="detail-btn-glass ' + (d.isSaved ? "saved" : "") + '" aria-pressed="' + (d.isSaved ? "true" : "false") + '" onclick="toggleWishlistItem(\\'' + type + '\\',' + Number(d.id) + ')">' +
+            '<button type="button" id="detailTrailerBtn" class="detail-btn-glass act-btn-primary-pair' + (hideSecondaryTrailerBtnNow ? ' is-trailer-unavailable' : '') + '" data-act-order="1"' + (hideSecondaryTrailerBtnNow ? ' hidden style="display:none" aria-hidden="true"' : '') + ' onclick="enterDetailForegroundTrailerModeClient(event)" title="' + (detailTrailerCandCount > 1 ? ('Trailer im Vordergrund abspielen (' + detailTrailerCandCount + ' Clips verfügbar)') : 'Alle Elemente ausblenden & Trailer im Vordergrund abspielen (ohne Neuladen)') + '" aria-label="Trailer"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg><span class="act-btn-label">Trailer</span></button>'
+          ) : (canShowVipAlertBtnNow ? (
+            '<button type="button" id="detailVipAlertBtn" class="detail-btn-glass tp-vip-alert-btn act-btn-secondary' + (isVipAlertActiveNow ? ' is-alert-active' : '') + '" data-act-order="1" aria-pressed="' + (isVipAlertActiveNow ? 'true' : 'false') + '" aria-label="' + (isVipAlertActiveNow ? 'VIP-Benachrichtigung aktiv' : 'Benachrichtigen, sobald im VIP-Katalog') + '" title="' + (isVipAlertActiveNow ? 'Benachrichtigung aktiv — tippen zum Ausschalten' : 'Benachrichtigen, sobald dieser Titel im VIP-Katalog verfügbar ist') + '" onclick="toggleVipWatchAlertClient(\\'' + type + '\\',' + Number(d.id || id) + ',\\'' + escJs(d.title || '') + '\\',\\'' + escJs(d.year || '') + '\\')"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg><span class="act-btn-label">' + (isVipAlertActiveNow ? 'Benachrichtigung aktiv' : 'Benachrichtigen') + '</span></button>'
+          ) : '')) +
+          '<button type="button" id="modalWishlistBtn" class="detail-btn-glass act-btn-secondary ' + (d.isSaved ? "saved" : "") + '" data-act-order="2" aria-pressed="' + (d.isSaved ? "true" : "false") + '" aria-label="' + (d.isSaved ? "Gespeichert" : "Speichern") + '" title="' + (d.isSaved ? "Aus Merkliste entfernen" : "In Merkliste speichern") + '" onclick="toggleWishlistItem(\\'' + type + '\\',' + Number(d.id) + ')">' +
             (d.isSaved
-              ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert'
-              : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern') +
+              ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span class="act-btn-label">Gespeichert</span>'
+              : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="act-btn-label">Speichern</span>') +
           '</button>' +
-          '<button type="button" id="modalDetailPlaylistBtn" class="detail-btn-glass" onclick="openDetailPlaylistAssignClient(\\'' + type + '\\',' + Number(d.id) + ')" title="Zu einer Playlist hinzufügen oder neue Playlist erstellen"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h14M3 12h10M3 18h7M17 14v6M14 17h6"/></svg>Playlist</button>' +
+          (showLegacyDeliveryChipOnStage ? buildModalDeliveryTargetChipHtml() : '') +
+          '<button type="button" id="modalDetailPlaylistBtn" class="detail-btn-glass act-btn-secondary" data-act-order="4" onclick="openDetailPlaylistAssignClient(\\'' + type + '\\',' + Number(d.id) + ')" title="Zu einer Playlist hinzufügen oder neue Playlist erstellen" aria-label="Playlist"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h14M3 12h10M3 18h7M17 14v6M14 17h6"/></svg><span class="act-btn-label">Playlist</span></button>' +
           ((typeof window.canShowCastToTvButtonClient === "function" && window.canShowCastToTvButtonClient()) ? (
-            '<button type="button" id="detailCastToTvBtn" class="detail-btn-glass detail-btn-tv-cast" onclick="castItemToTvClient(\\'' + type + '\\',' + Number(d.id) + ',\\'' + escJs(d.title || "") + '\\')" title="Diesen Titel direkt auf deinem verbundenen Fernseher öffnen"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"/><path d="M2 12a9 9 0 0 1 8 8M2 16a5 5 0 0 1 4 4M2 20h.01"/></svg>Auf TV öffnen</button>'
-          ) : '<button type="button" id="detailCastToTvBtn" class="detail-btn-glass detail-btn-tv-cast" style="display:none" onclick="castItemToTvClient(\\'' + type + '\\',' + Number(d.id) + ',\\'' + escJs(d.title || "") + '\\')" title="Diesen Titel direkt auf deinem verbundenen Fernseher öffnen"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"/><path d="M2 12a9 9 0 0 1 8 8M2 16a5 5 0 0 1 4 4M2 20h.01"/></svg>Auf TV öffnen</button>') +
+            '<button type="button" id="detailCastToTvBtn" class="detail-btn-glass detail-btn-tv-cast act-btn-secondary" data-act-order="5" onclick="castItemToTvClient(\\'' + type + '\\',' + Number(d.id) + ',\\'' + escJs(d.title || "") + '\\')" title="Diesen Titel direkt auf deinem verbundenen Fernseher öffnen" aria-label="Auf TV öffnen"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"/><path d="M2 12a9 9 0 0 1 8 8M2 16a5 5 0 0 1 4 4M2 20h.01"/></svg><span class="act-btn-label">Auf TV öffnen</span></button>'
+          ) : '<button type="button" id="detailCastToTvBtn" class="detail-btn-glass detail-btn-tv-cast act-btn-secondary" data-act-order="5" style="display:none" onclick="castItemToTvClient(\\'' + type + '\\',' + Number(d.id) + ',\\'' + escJs(d.title || "") + '\\')" title="Diesen Titel direkt auf deinem verbundenen Fernseher öffnen" aria-label="Auf TV öffnen"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"/><path d="M2 12a9 9 0 0 1 8 8M2 16a5 5 0 0 1 4 4M2 20h.01"/></svg><span class="act-btn-label">Auf TV öffnen</span></button>') +
           (state.openedFromRandom ? (
-            '<button type="button" id="modalNextRandomBtn" class="detail-btn-glass" style="border-color:rgba(167,139,250,0.55);color:#ede9fe" onclick="triggerRandom()" title="Direkt den nächsten Zufalls-Tipp mit deinen aktiven Filtern ziehen"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>Weiterwürfeln</button>'
+            '<button type="button" id="modalNextRandomBtn" class="detail-btn-glass act-btn-secondary" data-act-order="6" style="border-color:rgba(167,139,250,0.55);color:#ede9fe" onclick="triggerRandom()" title="Direkt den nächsten Zufalls-Tipp mit deinen aktiven Filtern ziehen" aria-label="Weiterwürfeln"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg><span class="act-btn-label">Weiterwürfeln</span></button>'
           ) : '') +
-          '<button type="button" id="modalMoreActionsBtn" class="detail-btn-glass" aria-expanded="false" onclick="toggleModalMoreActions()" title="Teilen, Melden, Original-Poster, TMDb & weitere Werkzeuge"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>Mehr</button>';
+          '<button type="button" id="modalMoreActionsBtn" class="detail-btn-glass act-btn-secondary" data-act-order="7" aria-expanded="false" aria-label="Mehr Aktionen" onclick="toggleModalMoreActions()" title="Teilen, Melden, Original-Poster, TMDb & weitere Werkzeuge"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg><span class="act-btn-label">Mehr</span></button>';
 
         const isInTelegramNow = typeof isRealTelegramMiniAppClient === "function" && isRealTelegramMiniAppClient();
         const canShareToStoryNow = Boolean(
@@ -526,7 +541,6 @@
           (canReportMedia ? '<button type="button" class="btn" onclick="openMediaReportModal({typeCode:\\'' + type + '\\',tmdbId:' + Number(d.id) + ',title:\\'' + escJs(d.title) + '\\',versionLabel:\\'' + escJs(primaryVersionBadgeText || "Originalfassung") + '\\'})" title="Defekten Stream oder falsche Zuordnung melden"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0zM12 9v4M12 17h.01"/></svg>Fehler melden</button>' : '') +
           (isAdminUser ? '<button type="button" class="btn" onclick="toggleModalPosterPicker(\\'' + type + '\\',' + Number(d.id) + ')" title="Cover ändern (Admin)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>Cover ändern</button>' : '') +
           (isAdminUser ? '<button type="button" class="btn" onclick="toggleModalRemapBox(\\'' + type + '\\',' + Number(d.id) + ')" title="Neu zuordnen (Admin)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Neu zuordnen</button>' : '') +
-          (d.telegraphUrl ? '<a class="btn" href="' + esc(safeHttpUrl(d.telegraphUrl)) + '" target="_blank" rel="noopener noreferrer"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>Telegraph-Guide</a>' : '') +
           (posterOrig ? '<button type="button" class="btn" onclick="openLightbox(\\'' + escJs(posterOrig) + '\\',\\'' + escJs(d.title) + ' – Original-Poster\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>Original-Poster</button>' : '') +
           (backdropOrig ? '<button type="button" class="btn" onclick="openLightbox(\\'' + escJs(backdropOrig) + '\\',\\'' + escJs(d.title) + ' – Szenenbild\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><circle cx="8" cy="10" r="1.5"/><path d="m22 15-5-5L5 19"/></svg>Szenenbild</button>' : '') +
           (d.tmdbDeUrl ? '<a class="btn" href="' + esc(safeHttpUrl(d.tmdbDeUrl)) + '" target="_blank" rel="noopener noreferrer"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>Auf TMDb ansehen</a>' : '');
@@ -676,6 +690,9 @@
           }
           const moreBoxEl = document.getElementById("modalMoreActionsBox");
           mountIfChangedClient(moreBoxEl, moreActionsInnerHtml);
+          if (typeof window.scheduleSmartActionBarSyncClient === "function") {
+            window.scheduleSmartActionBarSyncClient(actionGroupEl);
+          }
           const deliveryPopMount = document.getElementById("detailDeliveryPopoverMount");
           mountIfChangedClient(deliveryPopMount, showDeliveryPopoverOnStage ? buildModalDeliveryPopoverPanelHtml() : "");
           if (typeof window.cancelPendingDetailBodyMountClient === "function") {
@@ -917,6 +934,9 @@
         if (initDelivEl && initDelivEl.dataset) initDelivEl.dataset.tpDeltaSig = showDeliveryPopoverOnStage ? buildModalDeliveryPopoverPanelHtml() : "";
         const initBodyEl = document.getElementById("detailContentBodyEl");
         if (!isTvDetailTurbo && initBodyEl && initBodyEl.dataset) initBodyEl.dataset.tpDeltaSig = contentBodyInnerHtml;
+        if (typeof window.scheduleSmartActionBarSyncClient === "function") {
+          window.scheduleSmartActionBarSyncClient(initActionEl);
+        }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -3062,9 +3082,9 @@
           : mode === "custom_bot"
             ? ("Eigener Bot" + (prefs.customBotUsername ? (" (@" + esc(prefs.customBotUsername) + ")") : ""))
             : "Bot-Privatchat (DM)";
-        return '<button type="button" id="detailDeliveryChipBtn" class="detail-btn-glass detail-delivery-chip-btn' + (isOpen ? ' is-open' : '') + (needsConfig ? ' needs-config' : '') + '" aria-expanded="' + (isOpen ? 'true' : 'false') + '" onclick="toggleModalDeliveryConfigBoxClient()" title="Versandziel ändern: ' + activeModeSummary + '">' +
+        return '<button type="button" id="detailDeliveryChipBtn" class="detail-btn-glass detail-delivery-chip-btn act-btn-secondary' + (isOpen ? ' is-open' : '') + (needsConfig ? ' needs-config' : '') + '" data-act-order="3" aria-expanded="' + (isOpen ? 'true' : 'false') + '" aria-label="Versandziel: ' + esc(shortLabel) + '" onclick="toggleModalDeliveryConfigBoxClient()" title="Versandziel ändern: ' + activeModeSummary + '">' +
           uiIcoClient(modeIcon, "ui-ico-sm") +
-          '<span>Ziel: ' + esc(shortLabel) + '</span>' +
+          '<span class="act-btn-label">Ziel: ' + esc(shortLabel) + '</span>' +
           '<span class="detail-delivery-chip-caret" aria-hidden="true">' + (isOpen ? '▴' : '▾') + '</span>' +
         '</button>';
       }
@@ -3179,6 +3199,9 @@
           tpMountSafeTemplateClient(popMount, (actCanShowDeliveryChip || (actHasArch && modalDeliveryConfigExpanded))
             ? buildModalDeliveryPopoverPanelHtml()
             : "");
+        }
+        if (typeof window.scheduleSmartActionBarSyncClient === "function") {
+          window.scheduleSmartActionBarSyncClient(document.getElementById("detailActionPrimaryGroupEl"));
         }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();

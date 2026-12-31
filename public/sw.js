@@ -1671,3 +1671,50 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 });
+
+// PWA-Benachrichtigungs-Klick: Titel direkt im geöffneten Tab oder via Same-Origin Deep-Link öffnen
+self.addEventListener("notificationclick", (event) => {
+  try {
+    if (event.notification && typeof event.notification.close === "function") {
+      event.notification.close();
+    }
+  } catch (_closeErr) {}
+  const data = (event.notification && event.notification.data && typeof event.notification.data === "object")
+    ? event.notification.data
+    : {};
+  const tc = data.typeCode === "s" ? "s" : (data.typeCode === "m" ? "m" : "");
+  const numId = Number(data.tmdbId || 0);
+  const validTarget = Boolean(tc && Number.isInteger(numId) && numId > 0);
+  const targetUrl = validTarget
+    ? `${self.location.origin}/app?openType=${encodeURIComponent(tc)}&openId=${encodeURIComponent(String(numId))}`
+    : `${self.location.origin}/app`;
+
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clientsList) => {
+      const sameOriginClient = (clientsList || []).find((c) => {
+        try {
+          return new URL(c.url).origin === self.location.origin;
+        } catch (_uErr) {
+          return false;
+        }
+      });
+      if (sameOriginClient) {
+        if (validTarget) {
+          try {
+            sameOriginClient.postMessage({
+              type: "TP_OPEN_MEDIA_DETAIL",
+              typeCode: tc,
+              tmdbId: numId
+            });
+          } catch (_pmErr) {}
+        }
+        return typeof sameOriginClient.focus === "function" ? sameOriginClient.focus() : undefined;
+      }
+      if (self.clients && typeof self.clients.openWindow === "function") {
+        return self.clients.openWindow(targetUrl);
+      }
+      return undefined;
+    }).catch(() => {})
+  );
+});
+

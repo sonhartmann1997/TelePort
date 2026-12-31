@@ -28,12 +28,18 @@ import {
   selectPreferredStreamSource,
 } from './catalog/teleport-catalog-sync';
 
+import {
+  suggestSearchTypoCorrection,
+  weightedKeyboardEditDistance,
+} from './catalog/sync/search-typo-engine';
+
 declare global {
   interface Window {
     TelePortCrypto: typeof TelePortCrypto;
     TelePortKeyring: TelePortClientKeyring;
     TelePortCatalog: TelePortCatalogSyncEngine;
     resolveTmdbImageUrl?: typeof resolveTmdbImageUrl;
+    suggestSearchTypoCorrectionClient?: typeof suggestSearchTypoCorrection;
     __restoreLastFocus?: () => boolean;
     __tpEnsureSecureContextBootGuard?: () => boolean;
   }
@@ -48,6 +54,9 @@ if (typeof window !== 'undefined') {
   if (typeof window.resolveTmdbImageUrl !== 'function') {
     window.resolveTmdbImageUrl = resolveTmdbImageUrl;
   }
+  if (typeof window.suggestSearchTypoCorrectionClient !== 'function') {
+    window.suggestSearchTypoCorrectionClient = suggestSearchTypoCorrection;
+  }
   if (typeof window.__restoreLastFocus !== 'function') {
     window.__restoreLastFocus = () => TelePortCatalog.restoreLastFocus();
   }
@@ -56,6 +65,7 @@ if (typeof window !== 'undefined') {
 export * from './crypto/teleport-crypto';
 export * from './crypto/teleport-keyring';
 export * from './catalog/teleport-catalog-sync';
+export * from './catalog/sync/search-typo-engine';
 export {
   TelePortCrypto,
   TelePortKeyring,
@@ -81,5 +91,7 @@ export {
   pickMediaPosterUrl,
   resolveTmdbImageUrl,
   selectPreferredStreamSource,
+  suggestSearchTypoCorrection,
   translateDeviceErrorToGerman,
+  weightedKeyboardEditDistance,
 };

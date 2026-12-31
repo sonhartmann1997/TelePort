@@ -1612,22 +1612,28 @@
       }
       /* TelePort Hero Action Bar: 1:1 mit Slider-Buttons (unter der Beschreibung) */
       .detail-action-bar {
-        display: inline-flex;
+        display: flex;
         align-items: center;
-        gap: 10px;
-        flex-wrap: wrap;
+        width: 100%;
+        max-width: 100%;
+        min-height: 44px;
       }
       .detail-action-primary-group {
-        display: inline-flex;
+        display: flex;
         align-items: center;
         gap: 10px;
-        flex-wrap: wrap;
+        flex-wrap: nowrap;
+        width: 100%;
+        max-width: 100%;
+        min-height: 44px;
       }
       .detail-btn-play-white {
         display: inline-flex;
         align-items: center;
         justify-content: center;
         gap: 8px;
+        white-space: nowrap;
+        flex: 0 0 auto;
         background: #ffffff;
         color: #090d16;
         border: 1px solid #ffffff;
@@ -1677,6 +1683,8 @@
         align-items: center;
         justify-content: center;
         gap: 7px;
+        white-space: nowrap;
+        flex: 0 0 auto;
         background: rgba(19, 21, 26, 0.72);
         color: #ffffff;
         border: 1px solid rgba(255, 255, 255, 0.22);
@@ -3984,6 +3992,25 @@
         outline-offset: 2px !important;
         border-color: #0284c7 !important;
         box-shadow: 0 0 0 2px #ffffff, 0 0 0 5px #0284c7 !important;
+      }
+      /* Bleed-freier Inset-Fokus in der horizontal scrollbaren Filterleiste (.ff-controls-grid, inkl. Welten & Reihen .btn.blue) */
+      body .ff-controls-grid > .btn:is(.spatial-focus, :focus-visible),
+      body .ff-controls-grid > .btn.blue:is(.spatial-focus, :focus-visible),
+      body .ff-controls-grid > .btn.ff-worlds-btn:is(.spatial-focus, :focus-visible),
+      body .ff-controls-grid > :is(.sort-select, .mode-filter-select, .new-filter-select):is(.spatial-focus, :focus-visible) {
+        outline: 2px solid #38bdf8 !important;
+        outline-offset: -2px !important;
+        border-color: #38bdf8 !important;
+        box-shadow: inset 0 0 0 1px rgba(224, 242, 254, 0.45) !important;
+      }
+      body[data-theme="light"] .ff-controls-grid > .btn:is(.spatial-focus, :focus-visible),
+      body[data-theme="light"] .ff-controls-grid > .btn.blue:is(.spatial-focus, :focus-visible),
+      body[data-theme="light"] .ff-controls-grid > .btn.ff-worlds-btn:is(.spatial-focus, :focus-visible),
+      body[data-theme="light"] .ff-controls-grid > :is(.sort-select, .mode-filter-select, .new-filter-select):is(.spatial-focus, :focus-visible) {
+        outline: 2px solid #0284c7 !important;
+        outline-offset: -2px !important;
+        border-color: #0284c7 !important;
+        box-shadow: inset 0 0 0 1px rgba(2, 132, 199, 0.35) !important;
       }
       /* === TelePort TV-Sync, 1-Klick TV-Login & Sofa-Fernbedienungs-Dock === */
       .detail-btn-tv-cast {

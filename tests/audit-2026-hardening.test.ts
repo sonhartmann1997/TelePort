@@ -4178,7 +4178,412 @@ print("COCKPIT_PY_OK")
   }
   console.log('[PASS] 37. Playlist Creator scroll unlock, Genre overlay typography, Merkliste type-to-search & Cover Overview filter/sort guards');
 
-  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (37/37)');
+  // 38. Welten & Reihen bleed-free compact button, Cover Overview swipe/wheel sidebars + symmetric D-Pad close, & Smart Single-Row Hero/Detail Action Bars (Abspielen + Trailer simultaneously)
+  {
+    const cssCinema = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08a-2-tma-css-cinema-vars.js'), 'utf8');
+    const cssHero = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08b-1-tma-css-hero-player.js'), 'utf8');
+    const cssDetail = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08b-2-tma-css-detail-modals-tv.js'), 'utf8');
+    const jsSearchGrid = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08e-2-tma-js-search-collections-grid.js'), 'utf8');
+    const jsGestures = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08c-4-tma-js-account-2fa-pairing.js'), 'utf8');
+    const jsSpatialMove = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08k-2-tma-js-spatial-dpad-movement.js'), 'utf8');
+    const jsHeroControls = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08d-2-tma-js-hero-slider-controls.js'), 'utf8');
+    const jsDetailStage = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08f-1-tma-js-detail-stage-episodes.js'), 'utf8');
+
+    // 38a. Welten & Reihen compact sizing & bleed-free inset focus ring
+    assert.ok(jsSearchGrid.includes('ff-worlds-btn'), 'Cover Overview Welten & Reihen button must carry ff-worlds-btn class');
+    assert.ok(cssCinema.includes('#sidebarFranchisesBtn') && cssCinema.includes('white-space: nowrap'), 'Sidebar Welten & Reihen button must stay compact single-line');
+    assert.ok(cssHero.includes('.ff-controls-grid > .btn.ff-worlds-btn') && cssHero.includes('outline-offset: -2px'), 'ff-controls-grid buttons must use compact sizing and inset bleed-free outline');
+    assert.ok(cssDetail.includes('.ff-controls-grid > .btn.blue:is(.spatial-focus, :focus-visible)') && cssDetail.includes('inset 0 0 0 2px'), 'Selected blue button in ff-controls-grid must override 5px outset bleed with inset ring');
+
+    // 38b. Cover Overview horizontal touch swipe & wheel scroll (excluding Hero Slider) + symmetric D-Pad close
+    assert.ok(jsGestures.includes('const isCoverOverviewSidebarGestureTarget = (targetEl) =>'), 'Cover Overview gesture guard helper must exist');
+    assert.ok(jsGestures.includes('#heroStageEl, .hero, .hero-stage-wrap'), 'Hero Slider must be strictly excluded from Cover Overview sidebar swipe/wheel gestures');
+    assert.ok(jsGestures.includes('mode: "cover-swipe"'), 'Cover Overview touch swipe must open left/right sidebars');
+    assert.ok(jsGestures.includes('document.addEventListener("wheel"'), 'Cover Overview horizontal wheel scroll must open/close sidebars');
+    assert.ok(jsSpatialMove.includes('window._tpSidebarOpenedByEdgeAt'), 'Opening sidebar from grid edge must record timestamp for repeat-key anti-bounce');
+    assert.ok(jsSpatialMove.includes('closeLeftSidebarToCatalogFromEdge()'), 'Left key at left edge of Left Sidebar must symmetrically close it');
+    assert.ok(jsSpatialMove.includes('if (isRepeatEvent && (Date.now() - (window._tpSidebarOpenedByEdgeAt || 0) < 320))'), 'Right/Left symmetric sidebar close must include repeat anti-bounce guard');
+
+    // 38c. Single-row zero-jump CSS & Detail trailer availability fix
+    assert.ok(/\.hero-actions-box\s*\{[^}]*flex-wrap:\s*nowrap/s.test(cssHero), '.hero-actions-box must use flex-wrap: nowrap to prevent vertical jump');
+    assert.ok(/\.detail-action-primary-group\s*\{[^}]*flex-wrap:\s*nowrap/s.test(cssDetail), '.detail-action-primary-group must use flex-wrap: nowrap to prevent vertical jump');
+    assert.ok(cssHero.includes(':is(.hero-actions-box, .detail-action-primary-group).is-icon-secondary > .act-btn-secondary .act-btn-label'), 'Stage 2 must collapse only secondary button labels so Abspielen & Trailer remain simultaneously visible');
+    assert.ok(jsDetailStage.includes('const isTrailerExplicitlyMissing = Boolean(') && jsDetailStage.includes('const hasVerifiedDetailTrailer = isSeedOnly ? true : !isTrailerExplicitlyMissing'), 'Detail view must not hide Trailer next to Abspielen while trailer lookup is pending');
+
+    // 38d. Execute syncSmartActionBarLayoutClient & resolveHeroSlideV1PlayInfoClient behaviorally
+    const smartStart = jsHeroControls.indexOf('function syncSmartActionBarLayoutClient(boxEl)');
+    const smartEnd = jsHeroControls.indexOf('window.syncSmartActionBarLayoutClient = syncSmartActionBarLayoutClient;');
+    assert.ok(smartStart > 0 && smartEnd > smartStart, 'syncSmartActionBarLayoutClient must exist in 08d-2');
+    const smartFnSrc = jsHeroControls.slice(smartStart, smartEnd);
+
+    type FakeEl = {
+      id: string;
+      isConnected: boolean;
+      hidden: boolean;
+      style: { display: string };
+      attrs: Record<string, string>;
+      classes: Set<string>;
+      children: FakeEl[];
+      parentElement: FakeEl | null;
+      textContent: string;
+      clientWidth: number;
+      scrollWidth: number;
+      classList: {
+        add: (...c: string[]) => void;
+        remove: (...c: string[]) => void;
+        toggle: (c: string, f?: boolean) => boolean;
+        contains: (c: string) => boolean;
+      };
+      getAttribute: (k: string) => string | null;
+      setAttribute: (k: string, v: string) => void;
+      removeAttribute: (k: string) => void;
+      querySelector: (sel: string) => FakeEl | null;
+      querySelectorAll: (sel: string) => FakeEl[];
+      appendChild: (el: FakeEl) => FakeEl;
+      insertBefore: (el: FakeEl, ref: FakeEl | null) => FakeEl;
+      firstChild: FakeEl | null;
+    };
+
+    const makeEl = (id: string, classes: string[] = [], attrs: Record<string, string> = {}, text = ''): FakeEl => {
+      const cls = new Set(classes);
+      const el: FakeEl = {
+        id,
+        isConnected: true,
+        hidden: false,
+        style: { display: '' },
+        attrs: { ...attrs },
+        classes: cls,
+        children: [],
+        parentElement: null,
+        textContent: text,
+        clientWidth: 640,
+        scrollWidth: 400,
+        classList: {
+          add: (...c) => c.forEach((x) => cls.add(x)),
+          remove: (...c) => c.forEach((x) => cls.delete(x)),
+          toggle: (c, f) => {
+            const on = f === undefined ? !cls.has(c) : Boolean(f);
+            if (on) cls.add(c);
+            else cls.delete(c);
+            return on;
+          },
+          contains: (c) => cls.has(c),
+        },
+        getAttribute: (k) => (k in el.attrs ? el.attrs[k] : null),
+        setAttribute: (k, v) => {
+          el.attrs[k] = String(v);
+        },
+        removeAttribute: (k) => {
+          delete el.attrs[k];
+        },
+        querySelector: (sel) => {
+          if (sel === '.act-btn-label') return el.children.find((c) => c.classes.has('act-btn-label')) || null;
+          return null;
+        },
+        querySelectorAll: (sel) => {
+          if (sel === '.act-btn-primary-pair[data-full-label]') {
+            return el.children.filter((c) => c.classes.has('act-btn-primary-pair') && 'data-full-label' in c.attrs);
+          }
+          if (sel === '.act-btn-primary-pair[data-short-label]') {
+            return el.children.filter((c) => c.classes.has('act-btn-primary-pair') && 'data-short-label' in c.attrs);
+          }
+          if (sel === '[data-tp-auto-overflow="1"]') {
+            return el.children.filter((c) => c.attrs['data-tp-auto-overflow'] === '1');
+          }
+          return [];
+        },
+        appendChild: (child) => {
+          if (child.parentElement) {
+            child.parentElement.children = child.parentElement.children.filter((x) => x !== child);
+          }
+          child.parentElement = el;
+          el.children.push(child);
+          return child;
+        },
+        insertBefore: (child, ref) => {
+          if (child.parentElement) {
+            child.parentElement.children = child.parentElement.children.filter((x) => x !== child);
+          }
+          child.parentElement = el;
+          const idx = ref ? el.children.indexOf(ref) : -1;
+          if (idx >= 0) el.children.splice(idx, 0, child);
+          else el.children.push(child);
+          return child;
+        },
+        get firstChild() {
+          return el.children[0] || null;
+        },
+      };
+      return el;
+    };
+
+    const detailBar = makeEl('detailActionPrimaryGroupEl', ['detail-action-primary-group']);
+    const moreBox = makeEl('modalMoreActionsBox', []);
+    const playBtn = makeEl('detailPrimaryPlayBtn', ['detail-btn-play-white', 'act-btn-primary-pair'], {
+      'data-act-order': '0',
+      'data-full-label': 'Weiter: S01 · E02',
+      'data-short-label': 'S01·E02',
+    });
+    const playLbl = makeEl('', ['act-btn-label'], {}, 'Weiter: S01 · E02');
+    playBtn.appendChild(playLbl);
+    const trBtn = makeEl('detailTrailerBtn', ['detail-btn-glass', 'act-btn-primary-pair'], { 'data-act-order': '1' });
+    const wlBtn = makeEl('modalWishlistBtn', ['detail-btn-glass', 'act-btn-secondary'], { 'data-act-order': '2' });
+    const delivBtn = makeEl('detailDeliveryChipBtn', ['detail-btn-glass', 'act-btn-secondary'], { 'data-act-order': '3' });
+    const plBtn = makeEl('modalDetailPlaylistBtn', ['detail-btn-glass', 'act-btn-secondary'], { 'data-act-order': '4' });
+    const castBtn = makeEl('detailCastToTvBtn', ['detail-btn-glass', 'act-btn-secondary'], { 'data-act-order': '5' });
+    const moreBtn = makeEl('modalMoreActionsBtn', ['detail-btn-glass', 'act-btn-secondary'], { 'data-act-order': '7' });
+    [playBtn, trBtn, wlBtn, delivBtn, plBtn, castBtn, moreBtn].forEach((b) => detailBar.appendChild(b));
+
+    // Compute dynamic scrollWidth from active classes, primary label length, and child count
+    Object.defineProperty(detailBar, 'scrollWidth', {
+      get() {
+        const isCompact = detailBar.classes.has('is-compact-row');
+        const isIconSec = detailBar.classes.has('is-icon-secondary');
+        const isUltra = detailBar.classes.has('is-ultra-compact');
+        const gap = isUltra ? 5 : isCompact ? 6 : 10;
+        let total = 0;
+        detailBar.children.forEach((c, idx) => {
+          if (idx > 0) total += gap;
+          if (c.classes.has('act-btn-primary-pair')) {
+            if (c.id === 'detailPrimaryPlayBtn') {
+              total += playLbl.textContent === 'S01·E02' ? (isUltra ? 88 : 104) : (isCompact ? 168 : 184);
+            } else {
+              total += isUltra ? 76 : isCompact ? 88 : 96;
+            }
+          } else {
+            total += isUltra ? 38 : isIconSec ? 42 : isCompact ? 92 : 104;
+          }
+        });
+        return total;
+      },
+    });
+
+    const idMap: Record<string, FakeEl> = {
+      detailActionPrimaryGroupEl: detailBar,
+      modalMoreActionsBox: moreBox,
+      detailPrimaryPlayBtn: playBtn,
+      detailTrailerBtn: trBtn,
+      modalWishlistBtn: wlBtn,
+      detailDeliveryChipBtn: delivBtn,
+      modalDetailPlaylistBtn: plBtn,
+      detailCastToTvBtn: castBtn,
+      modalMoreActionsBtn: moreBtn,
+    };
+    const fakeDoc = { getElementById: (id: string) => idMap[id] || null };
+    const syncSmart = new Function('document', 'ResizeObserver', 'requestAnimationFrame', `${smartFnSrc}\nreturn syncSmartActionBarLayoutClient;`)(
+      fakeDoc,
+      undefined,
+      undefined
+    );
+
+    // Wide desktop: Stage 0 (no compact/icon classes)
+    detailBar.clientWidth = 900;
+    syncSmart(detailBar);
+    assert.equal(detailBar.classes.has('is-compact-row'), false);
+    assert.equal(detailBar.classes.has('is-icon-secondary'), false);
+    assert.equal(playLbl.textContent, 'Weiter: S01 · E02');
+    assert.equal(moreBox.children.length, 0);
+
+    // Narrow mobile (360px): collapses secondary labels, shortens resume label, moves optional secondary buttons into #modalMoreActionsBox while keeping Abspielen + Trailer side-by-side!
+    detailBar.clientWidth = 360;
+    syncSmart(detailBar);
+    assert.equal(detailBar.classes.has('is-compact-row'), true);
+    assert.equal(detailBar.classes.has('is-icon-secondary'), true);
+    assert.equal(playLbl.textContent, 'S01·E02', 'Long resume label must shorten on tight mobile row');
+    assert.equal(playBtn.parentElement, detailBar, 'Abspielen must stay in primary row');
+    assert.equal(trBtn.parentElement, detailBar, 'Trailer must stay simultaneously visible in primary row');
+    assert.equal(wlBtn.parentElement, detailBar, 'Speichern must stay in primary row');
+    assert.equal(moreBtn.parentElement, detailBar, 'Mehr button must stay in primary row');
+    assert.ok(moreBox.children.length >= 1, 'Optional secondary buttons must overflow into #modalMoreActionsBox when narrow');
+    assert.equal(moreBtn.classes.has('has-overflow-items'), true, '#modalMoreActionsBtn must show overflow indicator dot');
+    assert.ok(detailBar.scrollWidth <= detailBar.clientWidth + 2, 'Row must fit single-line without wrapping/overflow');
+
+    // Widen back to desktop: all overflowed buttons & full label must restore cleanly in order!
+    detailBar.clientWidth = 900;
+    syncSmart(detailBar);
+    assert.equal(moreBox.children.length, 0, 'Overflowed buttons must restore when viewport widens');
+    assert.equal(moreBtn.classes.has('has-overflow-items'), false);
+    assert.equal(playLbl.textContent, 'Weiter: S01 · E02');
+    assert.deepEqual(
+      detailBar.children.map((c) => c.id),
+      ['detailPrimaryPlayBtn', 'detailTrailerBtn', 'modalWishlistBtn', 'detailDeliveryChipBtn', 'modalDetailPlaylistBtn', 'detailCastToTvBtn', 'modalMoreActionsBtn'],
+      'Restored buttons must return in exact original data-act-order'
+    );
+
+    // 38e. Hero D1 VIP fallback in resolveHeroSlideV1PlayInfoClient ensures Abspielen + Trailer appear together
+    const playStart = jsHeroControls.indexOf('function resolveHeroSlideV1PlayInfoClient(hero, heroType)');
+    const playEnd = jsHeroControls.indexOf('window.resolveHeroSlideV1PlayInfoClient = resolveHeroSlideV1PlayInfoClient;');
+    assert.ok(playStart > 0 && playEnd > playStart);
+    const resolveHeroPlay = new Function(
+      'window',
+      'isCurrentUserVip',
+      'resolveHeroSlideTypeCodeClient',
+      'getSeriesProgress',
+      `${jsHeroControls.slice(playStart, playEnd)}\nreturn resolveHeroSlideV1PlayInfoClient;`
+    )({}, () => true, () => 'm', () => null);
+    const d1VipPlay = resolveHeroPlay({ id: 550, title: 'Fight Club', hasVip: true, typeCode: 'm' }, 'm');
+    assert.ok(d1VipPlay && d1VipPlay.isD1Vip === true && d1VipPlay.label === 'Abspielen', 'D1 VIP Hero slide must expose Abspielen button alongside Trailer');
+    const nonVipPlay = resolveHeroPlay({ id: 551, title: 'Non-VIP Film', hasVip: false, typeCode: 'm' }, 'm');
+    assert.equal(nonVipPlay, null, 'Non-VIP slide without V1 entry must not fabricate Abspielen button');
+  }
+  console.log('[PASS] 38. Welten/Reihen bleed-free sizing, Cover Overview swipe/wheel + symmetric sidebar close & Smart Single-Row Action Bars (Abspielen + Trailer)');
+
+  // 39. Smart Typo Correction Engine ("vin" -> "von" + edge cases), Laptop Trackpad Back/Forward Guard & VIP Availability Alerts (PWA + Android)
+  {
+    const { suggestSearchTypoCorrection, weightedKeyboardEditDistance } = await import(
+      path.join(REPO_ROOT, 'src', 'catalog', 'sync', 'search-typo-engine.ts')
+    );
+
+    // 39a. Core "vin" -> "von" German phrase correction
+    const vin1 = suggestSearchTypoCorrection('fluch vin karibik');
+    assert.ok(vin1 && vin1.suggestedQuery.toLowerCase().includes('von'), `Expected "vin" -> "von" for "fluch vin karibik", got: ${JSON.stringify(vin1)}`);
+    const vin2 = suggestSearchTypoCorrection('herr vin den ringen');
+    assert.ok(vin2 && vin2.suggestedQuery.toLowerCase() === 'herr von den ringen', `Expected "herr von den ringen", got: ${JSON.stringify(vin2)}`);
+    const vin3 = suggestSearchTypoCorrection('der koenig vin narnia');
+    assert.ok(vin3 && vin3.suggestedQuery.toLowerCase().includes('könig von narnia'), `Expected umlaut + von fix, got: ${JSON.stringify(vin3)}`);
+
+    // 39b. Crucial proper-noun & edge-case guards: NEVER corrupt Vin Diesel, Vinland Saga, Vincent, Da Vinci, standalone "vin", etc.
+    for (const protectedQuery of ['vin diesel', 'Vin Diesel', 'vinland saga', 'vincent', 'da vinci code', 'vin', 'vintage', 'vinyl']) {
+      const res = suggestSearchTypoCorrection(protectedQuery);
+      assert.ok(
+        !res || !/\bvon\b/i.test(res.suggestedQuery),
+        `Must NEVER rewrite "${protectedQuery}" to "von", got: ${JSON.stringify(res)}`
+      );
+    }
+
+    // 39c. QWERTZ swaps, transpositions, joined words, repeat collapse, years & episode codes
+    const qwertz = suggestSearchTypoCorrection('harrz poter');
+    assert.ok(qwertz && qwertz.suggestedQuery.toLowerCase() === 'harry potter', `Expected "harry potter", got: ${JSON.stringify(qwertz)}`);
+    const joined = suggestSearchTypoCorrection('starwars');
+    assert.ok(joined && joined.suggestedQuery === 'Star Wars', `Expected "Star Wars", got: ${JSON.stringify(joined)}`);
+    const joinedDe = suggestSearchTypoCorrection('herrderringe');
+    assert.ok(joinedDe && joinedDe.suggestedQuery === 'Herr der Ringe', `Expected "Herr der Ringe", got: ${JSON.stringify(joinedDe)}`);
+    const rep = suggestSearchTypoCorrection('batmannnn');
+    assert.ok(rep && rep.suggestedQuery.toLowerCase() === 'batman', `Expected "batman", got: ${JSON.stringify(rep)}`);
+    const withYear = suggestSearchTypoCorrection('koenig der loewen (1994)');
+    assert.ok(withYear && withYear.suggestedQuery.includes('(1994)') && withYear.suggestedQuery.toLowerCase().includes('könig'), `Expected preserved year + umlaut, got: ${JSON.stringify(withYear)}`);
+    const withEp = suggestSearchTypoCorrection('breaking bad S01E02');
+    assert.equal(withEp, null, 'Valid query with episode code must not be falsely rewritten');
+
+    // 39d. Local catalog fuzzy matching + exact-hit suppression guard
+    const catalogTitles = ['Inception', 'Interstellar', 'Der Pate', 'Zurück in die Zukunft', 'Oppenheimer'];
+    const fuzzyHit = suggestSearchTypoCorrection('interstelar', { candidateTitles: catalogTitles });
+    assert.ok(fuzzyHit && fuzzyHit.suggestedQuery.toLowerCase() === 'interstellar', `Expected catalog fuzzy match "Interstellar", got: ${JSON.stringify(fuzzyHit)}`);
+    const exactSuppressed = suggestSearchTypoCorrection('Inception', { candidateTitles: catalogTitles, matchedResultTitles: ['Inception'] });
+    assert.equal(exactSuppressed, null, 'Exact match in current results must suppress typo banner');
+
+    // Keyboard distance check: adjacent QWERTZ key i<->o cheaper than unrelated key
+    assert.ok(
+      weightedKeyboardEditDistance('vin', 'von') < weightedKeyboardEditDistance('vin', 'vzn'),
+      'Adjacent QWERTZ key i<->o must cost less than non-adjacent substitution'
+    );
+
+    // 39e. Laptop trackpad / touch-swipe back/forward prevention checks
+    const cssVars = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08a-2-tma-css-cinema-vars.js'), 'utf8');
+    const jsAccount = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08c-4-tma-js-account-2fa-pairing.js'), 'utf8');
+    assert.ok(cssVars.includes('overscroll-behavior-x: none'), 'CSS must disable horizontal overscroll back/forward navigation');
+    assert.ok(
+      jsAccount.includes('if (ev.cancelable) ev.preventDefault();') && jsAccount.includes('{ passive: false }'),
+      'Horizontal swipe & wheel handlers must prevent browser back/forward history navigation'
+    );
+
+    // 39f. PWA Service Worker notificationclick + Android VipAlertSyncWorker guards
+    const swSrc = fs.readFileSync(path.join(REPO_ROOT, 'public', 'sw.js'), 'utf8');
+    assert.ok(swSrc.includes('addEventListener("notificationclick"') && swSrc.includes('self.location.origin'), 'sw.js must handle notificationclick strictly on self.location.origin');
+    const androidWorkerSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'android-app', 'app', 'src', 'main', 'java', 'com', 'teleport', 'app', 'VipAlertSyncWorker.kt'),
+      'utf8'
+    );
+    assert.ok(androidWorkerSrc.includes('Build.VERSION_CODES.O') && androidWorkerSrc.includes('Build.VERSION_CODES.TIRAMISU'), 'VipAlertSyncWorker.kt must guard API 26 channel and API 33 permission for minSdk=24');
+    assert.ok(androidWorkerSrc.includes('PendingIntent.FLAG_IMMUTABLE'), 'VipAlertSyncWorker.kt must use FLAG_IMMUTABLE PendingIntent');
+  }
+  console.log('[PASS] 39. Smart Search Typo Engine (vin->von + Vin Diesel guards), Trackpad Back/Forward Prevention & PWA/Android VIP Alert Guards');
+
+  // 40. Upgraded Typo Engine (dr/di guards + actor/phonetic typos), Unified Bleed-Free Dropdowns, Focus-Rail Sidebars & Decluttered Merkliste
+  {
+    const { suggestSearchTypoCorrection } = await import(
+      path.join(REPO_ROOT, 'src', 'catalog', 'sync', 'search-typo-engine.ts')
+    );
+
+    // 40a. Guarded dr -> der & di -> die + actor/director/phonetic cinema typos
+    const drFix = suggestSearchTypoCorrection('fluch dr karibik');
+    assert.ok(drFix && drFix.suggestedQuery.toLowerCase() === 'fluch der karibik', `Expected "fluch der karibik", got: ${JSON.stringify(drFix)}`);
+    const diFix = suggestSearchTypoCorrection('zuruck in di zukunft');
+    assert.ok(diFix && diFix.suggestedQuery.toLowerCase() === 'zurück in die zukunft', `Expected "zurück in die zukunft", got: ${JSON.stringify(diFix)}`);
+
+    // Protected proper nouns must NEVER be rewritten by dr/di/ads rules
+    for (const protectedPhrase of ['dr. house', 'Dr Strange', 'dr who', 'dr jekyll', 'leonardo di caprio', 'ads']) {
+      const res = suggestSearchTypoCorrection(protectedPhrase);
+      assert.ok(
+        !res || !/\b(der|die|das)\b/i.test(res.suggestedQuery),
+        `Must NEVER rewrite "${protectedPhrase}" with article substitution, got: ${JSON.stringify(res)}`
+      );
+    }
+
+    const actorFix1 = suggestSearchTypoCorrection('leonardo decaprio');
+    assert.ok(actorFix1 && actorFix1.suggestedQuery.toLowerCase() === 'leonardo dicaprio', `Expected "leonardo dicaprio", got: ${JSON.stringify(actorFix1)}`);
+    const actorFix2 = suggestSearchTypoCorrection('quentin tarentino');
+    assert.ok(actorFix2 && actorFix2.suggestedQuery.toLowerCase() === 'quentin tarantino', `Expected "quentin tarantino", got: ${JSON.stringify(actorFix2)}`);
+    const phoneticFix = suggestSearchTypoCorrection('schrek tiel 2');
+    assert.ok(phoneticFix && phoneticFix.suggestedQuery.toLowerCase() === 'shrek teil 2', `Expected "shrek teil 2", got: ${JSON.stringify(phoneticFix)}`);
+    const rineFix = suggestSearchTypoCorrection('herr der rine');
+    assert.ok(rineFix && rineFix.suggestedQuery.toLowerCase() === 'herr der ringe', `Expected "herr der ringe", got: ${JSON.stringify(rineFix)}`);
+
+    // 40b. Unified rounded bleed-free dropdowns (CSS + pure-DOM controller without innerHTML)
+    const cssHero = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08b-1-tma-css-hero-player.js'), 'utf8');
+    const jsBootstrap = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08c-1a-tma-js-bootstrap-dom-lifecycle.js'), 'utf8');
+    assert.ok(
+      cssHero.includes('.tp-select-popover') &&
+        cssHero.includes('.tp-select-option') &&
+        cssHero.includes('background-clip: padding-box !important'),
+      '08b-1 must style unified bleed-free rounded select triggers and .tp-select-popover'
+    );
+    const popoverIdx = jsBootstrap.indexOf('function initTpUnifiedSelectPopoversClient');
+    assert.ok(popoverIdx > 0, '08c-1a must define initTpUnifiedSelectPopoversClient');
+    const popoverCode = jsBootstrap.slice(popoverIdx);
+    assert.ok(
+      popoverCode.includes('window.openTpUnifiedSelectPopoverClient') &&
+        popoverCode.includes('window.closeTpUnifiedSelectPopoverClient') &&
+        !popoverCode.includes('innerHTML'),
+      'Unified select popover controller must expose open/close hooks and use pure DOM APIs without innerHTML'
+    );
+
+    // 40c. Smart Focus-Rail Sidebars (Left & Right) + Responsive Tablet Icon Rail
+    const cssVars = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08a-2-tma-css-cinema-vars.js'), 'utf8');
+    const cssPolish = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08b-3-tma-css-polish-body-shell.js'), 'utf8');
+    assert.ok(
+      cssVars.includes('.sidebar-drawer.has-subpanel .sidebar-body') &&
+        cssVars.includes('width: min(calc(198px * var(--scale-menu)), 30vw)') &&
+        cssVars.includes('.tv-quick-jump-elevator.has-subpanel .tv-elevator-main-col') &&
+        cssVars.includes('width: min(calc(176px * var(--scale-menu)), 27vw)'),
+      'Both left and right sidebars must minimize their overview rail when a subpanel is open'
+    );
+    assert.ok(
+      cssPolish.includes('@media (max-width: 720px) and (min-width: 481px)') &&
+        cssPolish.includes('box-shadow: inset 3px 0 0 #0284c7'),
+      '08b-3 must include tablet icon-rail breakpoint and Light/Dark/Cyberpunk focus-rail contrast'
+    );
+
+    // 40d. Decluttered Merkliste (1-line toolbar, collapsible advanced filters, unboxed metadata, no duplicate button in fullscreen)
+    const jsAccount = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08c-4-tma-js-account-2fa-pairing.js'), 'utf8');
+    const jsWishlist = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08g-tma-js-corrections-wishlist.js'), 'utf8');
+    assert.ok(
+      jsAccount.includes('state.rmAdvancedFiltersOpen = false') &&
+        jsAccount.includes('function toggleRightMenuAdvancedFiltersClient()') &&
+        jsAccount.includes('class="rm-compact-toolbar"') &&
+        jsAccount.includes('class="rm-advanced-filters-drawer"') &&
+        jsAccount.includes('class="rm-entry-meta"'),
+      'Right sidebar Merkliste must render a 1-line compact toolbar with collapsible advanced filters and unboxed entry metadata'
+    );
+    assert.ok(
+      jsWishlist.includes('class="rm-playlist-bar"') &&
+        !jsWishlist.includes('<span>+ Neue Playlist</span>'),
+      'Fullscreen Merkliste must use unified .rm-playlist-bar tabs without duplicate + Neue Playlist button'
+    );
+  }
+  console.log('[PASS] 40. Upgraded Typo Engine, Unified Bleed-Free Dropdowns, Focus-Rail Sidebars & Decluttered Merkliste verified');
+
+  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (40/40)');
 }
 
 runTests().catch((err) => {

@@ -93,10 +93,11 @@
             if (seenInlineIds.has(safeId)) continue;
             seenInlineIds.add(safeId);
             const rawMsg = r.input_message_content?.message_text || "";
-            const alreadyHtml = /<\/?(?:b|i|code|pre|a)\b/i.test(rawMsg);
+            const reqMode = r.input_message_content?.parse_mode || "";
+            const alreadyHtml = !reqMode && /<\/?(?:b|i|code|pre|a)\b/i.test(rawMsg);
             const preparedInline = alreadyHtml
-              ? { text: typeof truncateSafeTelegramHtml === "function" ? truncateSafeTelegramHtml(rawMsg, 4090) : rawMsg.slice(0, 4090), parse_mode: "HTML" }
-              : prepareTelegramHtmlPayload(rawMsg, 4090);
+              ? { text: typeof truncateSafeTelegramHtml === "function" ? truncateSafeTelegramHtml(rawMsg, 4094) : rawMsg.slice(0, 4094), parse_mode: "HTML" }
+              : prepareTelegramMessagePayload(rawMsg, 4094, reqMode);
             safeResults.push({
               ...r,
               id: safeId,
@@ -155,11 +156,12 @@
           }
           trackStat("telegramCalls");
           const rawMsg = result.input_message_content?.message_text || "";
-          const alreadyHtml = /<\/?(?:b|i|code|pre|a)\b/i.test(rawMsg);
+          const reqMode = result.input_message_content?.parse_mode || "";
+          const alreadyHtml = !reqMode && /<\/?(?:b|i|code|pre|a)\b/i.test(rawMsg);
           const preparedText = rawMsg
             ? (alreadyHtml
-                ? { text: typeof truncateSafeTelegramHtml === "function" ? truncateSafeTelegramHtml(rawMsg, 4090) : rawMsg.slice(0, 4090), parse_mode: "HTML" }
-                : prepareTelegramHtmlPayload(rawMsg, 4090))
+                ? { text: typeof truncateSafeTelegramHtml === "function" ? truncateSafeTelegramHtml(rawMsg, 4094) : rawMsg.slice(0, 4094), parse_mode: "HTML" }
+                : prepareTelegramMessagePayload(rawMsg, 4094, reqMode))
             : null;
           const safePreparedId = result.id ? String(result.id).trim().slice(0, 64) : undefined;
           const safeResult = {
@@ -503,7 +505,7 @@
           delete cleanOptions.message_thread_id;
           recordActualTelegramSendSlot(chatId);
           const safeMarkup = cleanOptions.reply_markup ? sanitizeReplyMarkup(cleanOptions.reply_markup) : undefined;
-          const prepared = prepareTelegramHtmlPayload(text, 4090);
+          const prepared = prepareTelegramMessagePayload(text, 4094, cleanOptions.parse_mode);
           const body = {
             ...cleanOptions,
             chat_id: chatId,
@@ -589,7 +591,9 @@
             }
             if (!res.ok) {
               if (res.status === 400 && isTelegramParseOrEntityError(errDesc)) {
-                const plainText = stripTelegramMarkupToPlainText(text, 4090);
+                const plainText = prepared.parse_mode === "MarkdownV2"
+                  ? stripMdV2ToPlainText(text, 4090)
+                  : stripTelegramMarkupToPlainText(text, 4090);
                 const plainBody = { ...body, text: plainText, parse_mode: undefined, reply_markup: safeMarkup };
                 res = await fetchWithTimeout(`${TELEGRAM_API}/sendMessage`, {
                   method: "POST",
@@ -675,7 +679,7 @@
           delete cleanPhotoOpts.message_thread_id;
           recordActualTelegramSendSlot(chatId);
           const safeMarkup = cleanPhotoOpts.reply_markup ? sanitizeReplyMarkup(cleanPhotoOpts.reply_markup) : undefined;
-          const prepared = prepareTelegramHtmlPayload(caption || "", 1020);
+          const prepared = prepareTelegramMessagePayload(caption || "", 1020, cleanPhotoOpts.parse_mode);
           const body = {
             ...cleanPhotoOpts,
             chat_id: chatId,
@@ -724,7 +728,9 @@
             }
             if (!res.ok) {
               if (res.status === 400 && isTelegramParseOrEntityError(errDesc)) {
-                const plainCaption = stripTelegramMarkupToPlainText(caption || "", 1020);
+                const plainCaption = prepared.parse_mode === "MarkdownV2"
+                  ? stripMdV2ToPlainText(caption || "", 1020)
+                  : stripTelegramMarkupToPlainText(caption || "", 1020);
                 const fallbackBody = {
                   ...body,
                   caption: plainCaption,
@@ -789,7 +795,7 @@
           trackStat("telegramCalls");
           const cleanOptions = normalizeLinkPreviewOptions(options, false);
           const safeMarkup = cleanOptions.reply_markup ? sanitizeReplyMarkup(cleanOptions.reply_markup) : undefined;
-          const prepared = prepareTelegramHtmlPayload(text, 4090);
+          const prepared = prepareTelegramMessagePayload(text, 4094, cleanOptions.parse_mode);
           const body = {
             ...cleanOptions,
             inline_message_id: inlineMessageId,
@@ -818,12 +824,70 @@
         }
       },
 
+      async editMessageMedia(chatId, messageId, mediaObj, options = {}) {
+        try {
+          trackStat("telegramCalls");
+          const safeMarkup = options?.reply_markup ? sanitizeReplyMarkup(options.reply_markup) : undefined;
+          const reqMode = mediaObj?.parse_mode || options?.parse_mode || "";
+          const rawCaption = mediaObj?.caption !== undefined ? String(mediaObj.caption) : "";
+          const prepared = rawCaption ? prepareTelegramMessagePayload(rawCaption, 1020, reqMode) : null;
+          const mediaPayload = {
+            type: mediaObj?.type || "photo",
+            media: mediaObj?.media || "",
+            ...(prepared ? { caption: prepared.text, parse_mode: prepared.parse_mode } : {}),
+            ...(typeof mediaObj?.show_caption_above_media === "boolean" ? { show_caption_above_media: mediaObj.show_caption_above_media } : {})
+          };
+          const body = {
+            chat_id: chatId,
+            message_id: messageId,
+            media: mediaPayload,
+            ...(safeMarkup ? { reply_markup: safeMarkup } : {})
+          };
+          let res = await fetchWithTimeout(`${TELEGRAM_API}/editMessageMedia`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+            _criticalSubrequest: true
+          }, 6500);
+          if (res.status === 429) {
+            const err429 = await res.json().catch(() => ({}));
+            registerAntiSpam429FloodWait(Number(err429?.parameters?.retry_after) || 5, chatId, resolvedBotToken);
+            return null;
+          }
+          if (!res.ok) {
+            const errJson = await res.json().catch(() => null);
+            const errDesc = String(errJson?.description || "").toLowerCase();
+            if (errDesc.includes("message is not modified")) return { ok: true, notModified: true };
+            if (res.status === 400 && prepared && isTelegramParseOrEntityError(errDesc)) {
+              const plainCap = prepared.parse_mode === "MarkdownV2"
+                ? stripMdV2ToPlainText(rawCaption, 1020)
+                : stripTelegramMarkupToPlainText(rawCaption, 1020);
+              const fbRes = await fetchWithTimeout(`${TELEGRAM_API}/editMessageMedia`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  ...body,
+                  media: { ...mediaPayload, caption: plainCap, parse_mode: undefined }
+                }),
+                _criticalSubrequest: true
+              }, 6000);
+              if (fbRes.ok) return await fbRes.json();
+              cancelResponseBody(fbRes);
+            }
+            return null;
+          }
+          return await res.json();
+        } catch (e) {
+          return null;
+        }
+      },
+
       async editMessageText(chatId, messageId, text, options = {}) {
         try {
           trackStat("telegramCalls");
           const cleanOptions = normalizeLinkPreviewOptions(options, true);
           const safeMarkup = cleanOptions.reply_markup ? sanitizeReplyMarkup(cleanOptions.reply_markup) : undefined;
-          const prepared = prepareTelegramHtmlPayload(text, 4090);
+          const prepared = prepareTelegramMessagePayload(text, 4094, cleanOptions.parse_mode);
           const body = {
             ...cleanOptions,
             chat_id: chatId,
@@ -853,7 +917,9 @@
               return { ok: true, notModified: true };
             }
             if (res.status === 400 && isTelegramParseOrEntityError(errDesc)) {
-              const plainText = stripTelegramMarkupToPlainText(text, 4090);
+              const plainText = prepared.parse_mode === "MarkdownV2"
+                ? stripMdV2ToPlainText(text, 4090)
+                : stripTelegramMarkupToPlainText(text, 4090);
               const fallbackBody = {
                 ...body,
                 text: plainText,

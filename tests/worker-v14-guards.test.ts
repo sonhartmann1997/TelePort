@@ -8574,6 +8574,114 @@ async function main() {
     console.log('[PASS] 26. Cloudflare Workers Free-Tier optimizations (Rounds 1-5: v14 v2 indexes, 1-query Cron, User-State ETag SQLite short-circuit, Wishes RAM+ETag, Devices ETag, App-Shell Edge Cache & 103 Early Hints) verified');
   }
 
+  // --------------------------------------------------------------------------
+  // 27. VIP Availability Watch Alerts (/api/v1/alerts & /api/v1/alerts/ack)
+  //     Pre-Auth 401 (0 D1 reads), Validation, ETag/304 RAM Cache, Admin Batch Trigger & Ack
+  // --------------------------------------------------------------------------
+  {
+    const qPreAuth = d1.queryCount;
+    const unauthGet = await callWorker('GET', '/api/v1/alerts');
+    assert.equal(unauthGet.status, 401, 'Unauthenticated GET /api/v1/alerts must return 401');
+    assert.equal(d1.queryCount - qPreAuth, 0, 'Pre-Auth 401 on /api/v1/alerts must execute 0 D1 queries');
+
+    const invalidMid = await callWorker('POST', '/api/v1/alerts', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+      body: { action: 'subscribe', media_id: '../etc/passwd', notify_app: true },
+    });
+    assert.equal(invalidMid.status, 400, 'Invalid media_id on /api/v1/alerts must return 400');
+
+    const subRes = await callWorker('POST', '/api/v1/alerts', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+      body: { action: 'subscribe', media_id: 'm_27205', notify_app: true, notify_bot: false },
+    });
+    assert.equal(subRes.status, 200, `Subscribe /api/v1/alerts failed: ${JSON.stringify(subRes.json)}`);
+    assert.equal(subRes.json.active, true);
+    assert.equal(subRes.json.media_id, 'm_27205');
+
+    // First GET populates per-user RAM cache + returns ETag
+    const a1 = await callWorker('GET', '/api/v1/alerts', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+    });
+    assert.equal(a1.status, 200);
+    assert.equal(a1.json.alerts.length, 1);
+    assert.equal(a1.json.alerts[0].media_id, 'm_27205');
+    assert.equal(a1.json.alerts[0].status, 'watching');
+    assert.equal((a1.json.alerts[0] as Record<string, unknown>).bot_chat_id_enc, undefined, 'Must never expose bot_chat_id_enc');
+    const aEtag = a1.headers.get('etag') || '';
+    assert.ok(aEtag.includes('tp1-alerts-'), `Expected tp1-alerts ETag, got: ${aEtag}`);
+
+    // Second GET with matching If-None-Match hits per-user RAM cache -> 304 with only 1 D1 query (auth JOIN)
+    const qBeforeAlerts304 = d1.queryCount;
+    const a2 = await callWorker('GET', '/api/v1/alerts', {
+      headers: { Authorization: `Bearer ${phoneToken}`, 'If-None-Match': aEtag },
+    });
+    assert.equal(a2.status, 304, 'Warm GET /api/v1/alerts with matching ETag must return 304');
+    assert.equal(
+      d1.queryCount - qBeforeAlerts304,
+      1,
+      `Expected 1 D1 query (auth only, 0 alert D1 reads) on warm /api/v1/alerts 304, got ${d1.queryCount - qBeforeAlerts304}`
+    );
+
+    // Admin catalog CAS batch upserting m_27205 automatically flips alert status to 'available'
+    const metaRow = sqlite
+      .prepare('SELECT catalog_revision_id, current_key_version FROM system_meta WHERE id = 1')
+      .get() as { catalog_revision_id: number; current_key_version: number };
+    const encMeta27205 = makeGcm02Envelope(1024, 241);
+    const batchAddRes = await callWorker('POST', '/api/v1/admin/batch', {
+      adminSign: true,
+      body: {
+        expected_catalog_revision_id: Number(metaRow.catalog_revision_id),
+        key_version: Number(metaRow.current_key_version || 1),
+        media_catalog: [
+          {
+            media_id: 'm_27205',
+            tmdb_id: 27205,
+            media_type: 'movie',
+            key_version: Number(metaRow.current_key_version || 1),
+            encrypted_meta_b64u: encMeta27205,
+          },
+        ],
+      },
+    });
+    assert.equal(batchAddRes.status, 200, `Admin batch for m_27205 failed: ${JSON.stringify(batchAddRes.json)}`);
+
+    // GET /api/v1/alerts now returns status='available' and pending_available_count=1
+    const a3 = await callWorker('GET', '/api/v1/alerts', {
+      headers: { Authorization: `Bearer ${phoneToken}`, 'If-None-Match': aEtag },
+    });
+    assert.equal(a3.status, 200, 'Alert transition to available must invalidate ETag and return 200');
+    assert.equal(a3.json.pending_available_count, 1);
+    assert.equal(a3.json.alerts[0].status, 'available');
+    assert.ok(Number(a3.json.alerts[0].available_at) > 0);
+
+    // POST /api/v1/alerts/ack marks alert as notified/acked
+    const ackRes = await callWorker('POST', '/api/v1/alerts/ack', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+      body: { media_ids: ['m_27205'] },
+    });
+    assert.equal(ackRes.status, 200);
+    assert.equal(ackRes.json.acked, 1);
+
+    const a4 = await callWorker('GET', '/api/v1/alerts', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+    });
+    assert.equal(a4.status, 200);
+    assert.equal(a4.json.pending_available_count, 0);
+    assert.equal(a4.json.alerts[0].status, 'notified');
+    assert.ok(Number(a4.json.alerts[0].app_acked_at) > 0);
+
+    // Subscribing again for an already-available catalog item reports already_available=true
+    const alreadyRes = await callWorker('POST', '/api/v1/alerts', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+      body: { action: 'subscribe', media_id: 'm_27205', notify_app: true },
+    });
+    assert.equal(alreadyRes.status, 200);
+    assert.equal(alreadyRes.json.already_available, true);
+    assert.equal(alreadyRes.json.active, false);
+
+    console.log('[PASS] 27. VIP Availability Watch Alerts (/api/v1/alerts, /api/v1/alerts/ack, 0-query 401, ETag/304 RAM cache & Admin CAS availability trigger) verified');
+  }
+
   console.log('\nALL TELEPORT V1.4-FINAL + K2–K6 WORKER-GUARDS & CHAOS TESTS PASSED');
 }
 

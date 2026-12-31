@@ -1665,14 +1665,18 @@
                             : null;
                           const hasV1HeroPlay = Boolean(v1HeroInfo);
                           const heroPlayLabel = hasV1HeroPlay ? v1HeroInfo.label : "Abspielen";
+                          const heroPlayShortLabel = hasV1HeroPlay ? (v1HeroInfo.shortLabel || v1HeroInfo.label) : "Abspielen";
                           const heroPlayTitle = hasV1HeroPlay ? v1HeroInfo.tooltip : "Direkt abspielen";
-                          const trailerBtnCls = hasV1HeroPlay ? "hero-btn-info hero-action-btn" : "hero-btn-play hero-action-btn";
+                          const trailerBtnCls = hasV1HeroPlay ? "hero-btn-info hero-action-btn act-btn-primary-pair" : "hero-btn-play hero-action-btn act-btn-primary-pair";
+                          const trailerIconHtml = hasV1HeroPlay
+                            ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>'
+                            : '<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>';
                           const hideHeroTrailerBtn = Boolean(hero._trailerChecked && hero._hasEmbeddableTrailer === false);
-                          return '<button type="button" id="heroBtnPlay" class="hero-btn-play hero-action-btn"' + (hasV1HeroPlay ? '' : ' style="display:none"') + ' onclick="triggerHeroSlidePrimaryPlayClient(event)" title="' + esc(heroPlayTitle) + '"><svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>' + esc(heroPlayLabel) + '</button>' +
-                            '<button type="button" id="heroBtnTrailer" class="' + trailerBtnCls + (hideHeroTrailerBtn ? ' is-trailer-unavailable' : '') + '"' + (hideHeroTrailerBtn ? ' hidden style="display:none" aria-hidden="true"' : '') + ' onclick="enterHeroForegroundTrailerModeClient(event,false)" title="Trailer direkt im Hauptslider einblenden"><svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>Trailer</button>';
+                          return '<button type="button" id="heroBtnPlay" class="hero-btn-play hero-action-btn act-btn-primary-pair" data-full-label="' + esc(heroPlayLabel) + '" data-short-label="' + esc(heroPlayShortLabel) + '"' + (hasV1HeroPlay ? '' : ' style="display:none"') + ' onclick="triggerHeroSlidePrimaryPlayClient(event)" title="' + esc(heroPlayTitle) + '" aria-label="' + esc(heroPlayLabel) + '"><svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg><span class="act-btn-label">' + esc(heroPlayLabel) + '</span></button>' +
+                            '<button type="button" id="heroBtnTrailer" class="' + trailerBtnCls + (hideHeroTrailerBtn ? ' is-trailer-unavailable' : '') + '"' + (hideHeroTrailerBtn ? ' hidden style="display:none" aria-hidden="true"' : '') + ' onclick="enterHeroForegroundTrailerModeClient(event,false)" title="Trailer direkt im Hauptslider einblenden" aria-label="Trailer">' + trailerIconHtml + '<span class="act-btn-label">Trailer</span></button>';
                         })() +
-                        '<button type="button" id="heroBtnDetails" class="hero-btn-info hero-action-btn" onclick="openDetails(\\''+ heroType +'\\',' + hero.id + ')"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>Details</button>' +
-                        '<button type="button" id="heroBtnWishlist" class="hero-btn-wishlist hero-action-btn ' + (isHeroSaved ? 'saved' : '') + '" data-hero-wl-key="' + heroCardKey + '" onclick="quickToggleCardWishlist(event,\\'' + heroType + '\\',' + hero.id + ')" title="' + (isHeroSaved ? 'Aus deiner Merkliste entfernen' : 'Direkt in deiner Merkliste speichern') + '">' + (isHeroSaved ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert' : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern') + '</button>' +
+                        '<button type="button" id="heroBtnDetails" class="hero-btn-info hero-action-btn act-btn-secondary" onclick="openDetails(\\''+ heroType +'\\',' + hero.id + ')" title="Details &amp; Besetzung öffnen" aria-label="Details"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg><span class="act-btn-label">Details</span></button>' +
+                        '<button type="button" id="heroBtnWishlist" class="hero-btn-wishlist hero-action-btn act-btn-secondary ' + (isHeroSaved ? 'saved' : '') + '" data-hero-wl-key="' + heroCardKey + '" onclick="quickToggleCardWishlist(event,\\'' + heroType + '\\',' + hero.id + ')" title="' + (isHeroSaved ? 'Aus deiner Merkliste entfernen' : 'Direkt in deiner Merkliste speichern') + '" aria-label="' + (isHeroSaved ? 'Gespeichert' : 'Speichern') + '">' + (isHeroSaved ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span class="act-btn-label">Gespeichert</span>' : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="act-btn-label">Speichern</span>') + '</button>' +
                       '</div>' +
                     '</div>' +
                   '</div>' +
@@ -1699,6 +1703,132 @@
         '</div>';
       }
 
+      function syncSmartActionBarLayoutClient(boxEl) {
+        if (!boxEl || !boxEl.isConnected) return;
+        const availW = boxEl.clientWidth || 0;
+        if (availW < 60) return;
+
+        // 1. Baseline wiederherstellen (damit beim Verbreitern alle Labels & Buttons sauber zurückkehren)
+        boxEl.classList.remove("is-compact-row", "is-icon-secondary", "is-ultra-compact");
+        boxEl.querySelectorAll(".act-btn-primary-pair[data-full-label]").forEach((btn) => {
+          const lbl = btn.querySelector(".act-btn-label");
+          const fullTxt = btn.getAttribute("data-full-label") || "";
+          if (lbl && fullTxt) lbl.textContent = fullTxt;
+        });
+
+        const isDetailBar = boxEl.id === "detailActionPrimaryGroupEl";
+        const moreBox = isDetailBar ? document.getElementById("modalMoreActionsBox") : null;
+        const moreBtn = isDetailBar ? document.getElementById("modalMoreActionsBtn") : null;
+        if (isDetailBar && moreBox) {
+          const movedNodes = Array.from(moreBox.querySelectorAll('[data-tp-auto-overflow="1"]'));
+          if (movedNodes.length > 0) {
+            movedNodes.forEach((node) => {
+              node.removeAttribute("data-tp-auto-overflow");
+              node.classList.remove("btn");
+              const ord = Number(node.getAttribute("data-act-order") || 99);
+              let inserted = false;
+              const curKids = Array.from(boxEl.children);
+              for (let i = 0; i < curKids.length; i++) {
+                const kOrd = Number(curKids[i].getAttribute("data-act-order") || 99);
+                if (kOrd > ord) {
+                  boxEl.insertBefore(node, curKids[i]);
+                  inserted = true;
+                  break;
+                }
+              }
+              if (!inserted) boxEl.appendChild(node);
+            });
+          }
+          if (moreBtn) moreBtn.classList.remove("has-overflow-items");
+        }
+
+        const isOverflowing = () => (boxEl.scrollWidth > boxEl.clientWidth + 2);
+
+        // Stufe 1: sanft engere Abstände & Padding (identisches Design, volle Labels)
+        if (isOverflowing()) {
+          boxEl.classList.add("is-compact-row");
+        }
+        // Stufe 2: sekundäre Buttons zu kompakten Glas-Icons -> Abspielen + Trailer bleiben voll sichtbar!
+        if (isOverflowing()) {
+          boxEl.classList.add("is-icon-secondary");
+        }
+        // Stufe 3a: langes Resume-Label (z. B. "Weiter: S01 · E02") auf "S01·E02" kürzen
+        if (isOverflowing()) {
+          boxEl.querySelectorAll(".act-btn-primary-pair[data-short-label]").forEach((btn) => {
+            if (btn.hidden || btn.style.display === "none") return;
+            const lbl = btn.querySelector(".act-btn-label");
+            const shortTxt = btn.getAttribute("data-short-label") || "";
+            if (lbl && shortTxt) lbl.textContent = shortTxt;
+          });
+        }
+        // Stufe 3b (Detailansicht): optionale Sekundär-Buttons sauber in "Mehr" (#modalMoreActionsBox) einklappen
+        if (isOverflowing() && isDetailBar && moreBox && moreBtn) {
+          const overflowOrder = ["detailCastToTvBtn", "modalNextRandomBtn", "detailDeliveryChipBtn", "modalDetailPlaylistBtn"];
+          let movedCount = 0;
+          for (let i = 0; i < overflowOrder.length; i++) {
+            if (!isOverflowing()) break;
+            const child = document.getElementById(overflowOrder[i]);
+            if (!child || child.parentElement !== boxEl) continue;
+            if (child.hidden || child.style.display === "none") continue;
+            child.setAttribute("data-tp-auto-overflow", "1");
+            child.classList.add("btn");
+            moreBox.insertBefore(child, moreBox.firstChild);
+            movedCount++;
+          }
+          moreBtn.classList.toggle("has-overflow-items", movedCount > 0);
+        }
+        // Stufe 4: Ultra-Compact-Sicherheitsnetz für sehr schmale Displays (<340px), garantiert 1-zeilig
+        if (isOverflowing()) {
+          boxEl.classList.add("is-ultra-compact");
+        }
+
+        if (typeof ResizeObserver === "function" && !boxEl._tpSmartFitRO) {
+          try {
+            const ro = new ResizeObserver(() => {
+              if (!boxEl.isConnected) {
+                try { ro.disconnect(); } catch (_de) {}
+                return;
+              }
+              if (boxEl._tpSmartFitRaf) return;
+              boxEl._tpSmartFitRaf = requestAnimationFrame(() => {
+                boxEl._tpSmartFitRaf = 0;
+                syncSmartActionBarLayoutClient(boxEl);
+              });
+            });
+            ro.observe(boxEl);
+            boxEl._tpSmartFitRO = ro;
+          } catch (_re) {}
+        }
+      }
+      window.syncSmartActionBarLayoutClient = syncSmartActionBarLayoutClient;
+
+      function scheduleSmartActionBarSyncClient(boxEl) {
+        const target = boxEl || null;
+        if (!target) return;
+        syncSmartActionBarLayoutClient(target);
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => {
+            if (target && target.isConnected) syncSmartActionBarLayoutClient(target);
+          });
+        }
+      }
+      window.scheduleSmartActionBarSyncClient = scheduleSmartActionBarSyncClient;
+
+      if (!window._tpSmartActionBarResizeBound) {
+        window._tpSmartActionBarResizeBound = true;
+        let smartActionResizeRaf = 0;
+        window.addEventListener("resize", () => {
+          if (smartActionResizeRaf) return;
+          smartActionResizeRaf = requestAnimationFrame(() => {
+            smartActionResizeRaf = 0;
+            const hBox = document.getElementById("heroActionsBox");
+            if (hBox) syncSmartActionBarLayoutClient(hBox);
+            const dBox = document.getElementById("detailActionPrimaryGroupEl");
+            if (dBox) syncSmartActionBarLayoutClient(dBox);
+          });
+        }, { passive: true });
+      }
+
       function resolveHeroSlideV1PlayInfoClient(hero, heroType) {
         if (!hero || !hero.id) return null;
         const cleanType = (hero.typeCode === "m" || hero.media_type === "movie" || hero.media_type === "m")
@@ -1711,7 +1841,31 @@
         const v1Lookup = typeof window.lookupTelePortV1CatalogEntryClient === "function"
           ? window.lookupTelePortV1CatalogEntryClient(cleanType, cleanId)
           : null;
-        if (!v1Lookup || !v1Lookup.entry) return null;
+        if (!v1Lookup || !v1Lookup.entry) {
+          const isVipNow = typeof isCurrentUserVip === "function" && isCurrentUserVip();
+          const hasD1VipMedia = Boolean(
+            isVipNow && (
+              hero.hasVip ||
+              hero.hasFiles ||
+              hero.vipQuality ||
+              (Array.isArray(hero.vipQualities) && hero.vipQualities.length > 0)
+            )
+          );
+          if (!hasD1VipMedia) return null;
+          return {
+            isV1: false,
+            isD1Vip: true,
+            typeCode: cleanType,
+            tmdbId: cleanId,
+            mediaId: (cleanType === "s" ? "tv_" : "m_") + cleanId,
+            season: 0,
+            episode: 0,
+            title: String(hero.title || hero.name || ("Titel #" + cleanId)),
+            label: "Abspielen",
+            shortLabel: "Abspielen",
+            tooltip: cleanType === "s" ? "Serie öffnen & abspielen" : "Film öffnen & abspielen"
+          };
+        }
         const meta = (v1Lookup.entry.meta && typeof v1Lookup.entry.meta === "object") ? v1Lookup.entry.meta : {};
         const title = String(hero.title || hero.name || meta.title || meta.name || ("Titel #" + cleanId));
         if (cleanType === "m") {
@@ -1724,6 +1878,7 @@
             episode: 0,
             title,
             label: "Abspielen",
+            shortLabel: "Abspielen",
             tooltip: "Film direkt im integrierten Player abspielen"
           };
         }
@@ -1793,6 +1948,7 @@
           title,
           epCode,
           label: hasResume ? ("Weiter: " + epCode) : "Abspielen",
+          shortLabel: hasResume ? epCode : "Abspielen",
           tooltip: "Serie direkt abspielen (" + epCode + ")"
         };
       }
@@ -1811,7 +1967,7 @@
         }
         if (typeof stopHeroRotationTimer === "function") stopHeroRotationTimer();
         if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();
-        if (typeof requestTelegramStream !== "function") {
+        if ((playInfo.isD1Vip && !playInfo.isV1) || typeof requestTelegramStream !== "function") {
           openDetails(playInfo.typeCode, playInfo.tmdbId);
           return;
         }
@@ -2018,13 +2174,18 @@
             if (playBtnDom) {
               playBtnDom.style.display = hasV1HeroPlayDom ? "" : "none";
               if (hasV1HeroPlayDom) {
+                const fullHeroLbl = String(v1HeroInfoDom.label || "Abspielen");
+                const shortHeroLbl = String(v1HeroInfoDom.shortLabel || fullHeroLbl);
                 playBtnDom.setAttribute("onclick", "triggerHeroSlidePrimaryPlayClient(event)");
                 playBtnDom.setAttribute("title", v1HeroInfoDom.tooltip);
+                playBtnDom.setAttribute("aria-label", fullHeroLbl);
+                playBtnDom.setAttribute("data-full-label", fullHeroLbl);
+                playBtnDom.setAttribute("data-short-label", shortHeroLbl);
                 playBtnDom.replaceChildren(
                   tpSvgElClient("svg", { "class": "ui-ico ui-ico-fill", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
                     tpSvgElClient("path", { d: "M7 5.5v13l11-6.5z" })
                   ]),
-                  document.createTextNode(String(v1HeroInfoDom.label || ""))
+                  tpElClient("span", { "class": "act-btn-label", text: fullHeroLbl })
                 );
               }
             }
@@ -2044,17 +2205,20 @@
             }
             const wlBtn = document.getElementById("heroBtnWishlist");
             if (wlBtn) {
+              const wlText = isHeroSaved ? "Gespeichert" : "Speichern";
               wlBtn.setAttribute("data-hero-wl-key", heroCardKey);
               wlBtn.setAttribute("onclick", "quickToggleCardWishlist(event,'" + heroType + "'," + hero.id + ")");
               wlBtn.setAttribute("title", isHeroSaved ? "Aus deiner Merkliste entfernen" : "Direkt in deiner Merkliste speichern");
+              wlBtn.setAttribute("aria-label", wlText);
               wlBtn.classList.toggle("saved", Boolean(isHeroSaved));
               wlBtn.replaceChildren(
                 tpSvgElClient("svg", { "class": "ui-ico", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
                   tpSvgElClient("path", { d: isHeroSaved ? "M20 6 9 17l-5-5" : "M12 5v14M5 12h14" })
                 ]),
-                document.createTextNode(isHeroSaved ? "Gespeichert" : "Speichern")
+                tpElClient("span", { "class": "act-btn-label", text: wlText })
               );
             }
+            scheduleSmartActionBarSyncClient(document.getElementById("heroActionsBox"));
             const prevArr = document.getElementById("heroPrevArrowBtn");
             if (prevArr) prevArr.setAttribute("onclick", "setHeroSlideIndex(" + (state.heroIndex - 1) + ")");
             const nextArr = document.getElementById("heroNextArrowBtn");
@@ -2128,6 +2292,7 @@
 
         const rebuiltHeroHtml = buildHeroBannerInnerHtml();
         tpMountSafeTemplateClient(container, rebuiltHeroHtml);
+        scheduleSmartActionBarSyncClient(document.getElementById("heroActionsBox"));
         if (!rebuiltHeroHtml) {
           if (typeof stopHeroRotationTimer === "function") stopHeroRotationTimer();
           if (typeof stopHeroBackgroundVideoTeaserClient === "function") stopHeroBackgroundVideoTeaserClient();

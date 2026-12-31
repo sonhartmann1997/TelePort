@@ -3485,6 +3485,21 @@ async function runTeleportV1ScheduledTick(event, env, ctx, prefetchedReplProbe =
     }
   }
 
+  // 1b. Budgeted VIP Availability Bot Alerts (Free-Tier safe: 1-row EXISTS probe when idle, max 6 DMs/tick with retry backoff)
+  if (typeof tpV20DrainDueBotVipAlerts === "function") {
+    try {
+      await tpV20DrainDueBotVipAlerts(env, rawDb, replNow, 6);
+    } catch (alertCronErr) {
+      console.warn(
+        "[tpV1Scheduled] VIP watch alerts drain skipped:",
+        tpV1RedactBotToken(
+          alertCronErr?.message || String(alertCronErr),
+          String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "")
+        )
+      );
+    }
+  }
+
   // 2. Daily D1 hygiene cleanup (strictly 0 D1 writes outside 03:00-03:09 UTC window or when no expired rows exist)
   const now = Number(event?.scheduledTime) > 0 ? Number(event.scheduledTime) : Date.now();
   const forceCleanup = Boolean(event?.forceCleanup);
@@ -3609,6 +3624,27 @@ async function runTeleportV1ScheduledTick(event, env, ctx, prefetchedReplProbe =
         .bind(now)
     );
   }
+
+  // Prune old notified/dismissed VIP watch alerts (> 30 days) during daily cleanup window
+  const staleAlertCutoff = now - 30 * 24 * 60 * 60 * 1000;
+  try {
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const staleAlertProbe = await rawDb
+      .prepare(
+        "SELECT EXISTS(SELECT 1 FROM vip_watch_alerts WHERE (status IN ('notified','dismissed') AND created_at < ?1) OR (status = 'available' AND available_at > 0 AND available_at < ?1)) AS has_stale"
+      )
+      .bind(staleAlertCutoff)
+      .first();
+    if (Number(staleAlertProbe?.has_stale || 0) === 1) {
+      cleanupStmts.push(
+        rawDb
+          .prepare(
+            "DELETE FROM vip_watch_alerts WHERE ((status IN ('notified','dismissed') AND created_at < ?1) OR (status = 'available' AND available_at > 0 AND available_at < ?1)) AND rowid IN (SELECT rowid FROM vip_watch_alerts WHERE (status IN ('notified','dismissed') AND created_at < ?1) OR (status = 'available' AND available_at > 0 AND available_at < ?1) LIMIT 500)"
+          )
+          .bind(staleAlertCutoff)
+      );
+    }
+  } catch {}
 
   if (cleanupStmts.length === 0) {
     tpV1LastCleanupAtByDb.set(rawDb, now);

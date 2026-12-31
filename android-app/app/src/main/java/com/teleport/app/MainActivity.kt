@@ -183,7 +183,7 @@ class MainActivity : Activity() {
     internal lateinit var statusTdlibPill: TextView
     internal lateinit var statusUploadPill: TextView
     internal lateinit var statusMenuPill: TextView
-    internal var statusBarUserHidden: Boolean = false
+    internal var statusBarUserHidden: Boolean = true
     internal lateinit var webView: WebView
     internal lateinit var fullscreenContainer: FrameLayout
     internal lateinit var setupOverlay: ScrollView
@@ -938,17 +938,45 @@ class MainActivity : Activity() {
         }
         val handledMagicLink = maybeHandleIncomingVipMagicLinkIntent(intent)
         val handledPairingQr = if (!handledMagicLink) maybeHandleIncomingPairingQrIntent(intent) else false
+        maybeHandleIncomingVipAlertIntent(intent)
         if (savedUrl != null) {
             configuredServerOrigin = ServerConfigStore.extractOrigin(savedUrl)
-            // Guided 3-Step First-Start Card (Smartphone & TV): If server URL is already saved
-            // but device has no keyring yet, automatically resume at Step 2 (QR/Code Pairing).
+            // Direkt die echte TelePort-Weboberfläche laden, ohne sie automatisch durch native Pairing-Overlays zu verdecken.
             loadTelePortUrl(
                 savedUrl,
-                autoStartWizardIfUnpaired = !handledMagicLink && !handledPairingQr && !ServerConfigStore.isOfflineOrigin(savedUrl)
+                autoStartWizardIfUnpaired = false
             )
         } else if (!handledMagicLink && !handledPairingQr) {
             showServerSetupScreen(canCancel = false)
         }
+    }
+
+    private var pendingVipAlertOpenType: String? = null
+    private var pendingVipAlertOpenTmdbId: Int = 0
+
+    private fun maybeHandleIncomingVipAlertIntent(intent: Intent?): Boolean {
+        val rawType = intent?.getStringExtra(VipAlertSyncWorker.EXTRA_OPEN_MEDIA_TYPE)?.trim().orEmpty()
+        val tmdbId = intent?.getIntExtra(VipAlertSyncWorker.EXTRA_OPEN_TMDB_ID, 0) ?: 0
+        if ((rawType != "m" && rawType != "s") || tmdbId <= 0) return false
+        pendingVipAlertOpenType = rawType
+        pendingVipAlertOpenTmdbId = tmdbId
+        intent?.removeExtra(VipAlertSyncWorker.EXTRA_OPEN_MEDIA_TYPE)
+        intent?.removeExtra(VipAlertSyncWorker.EXTRA_OPEN_TMDB_ID)
+        dispatchPendingVipAlertToWebViewIfReady()
+        return true
+    }
+
+    private fun dispatchPendingVipAlertToWebViewIfReady() {
+        val tc = pendingVipAlertOpenType ?: return
+        val id = pendingVipAlertOpenTmdbId
+        if ((tc != "m" && tc != "s") || id <= 0) return
+        val curOrigin = currentWebViewOrigin
+        if (curOrigin.isNullOrBlank() || !isTrustedOriginString(curOrigin)) return
+        pendingVipAlertOpenType = null
+        pendingVipAlertOpenTmdbId = 0
+        evaluateJsOnTrustedOrigin(
+            "if(typeof window.__tpOpenMediaFromNativeNotification==='function'){try{window.__tpOpenMediaFromNativeNotification('$tc',$id);}catch(_e){}}"
+        )
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -957,7 +985,9 @@ class MainActivity : Activity() {
         // Security invariant: NEVER accept ACTION_APK_INSTALL_RESULT on exported MainActivity.
         // PackageInstaller callbacks are exclusively authenticated via non-exported TeleportApkInstallResultReceiver.
         if (!maybeHandleIncomingVipMagicLinkIntent(intent)) {
-            maybeHandleIncomingPairingQrIntent(intent)
+            if (!maybeHandleIncomingPairingQrIntent(intent)) {
+                maybeHandleIncomingVipAlertIntent(intent)
+            }
         }
     }
 
@@ -1289,6 +1319,13 @@ class MainActivity : Activity() {
                         evaluateJsOnTrustedOrigin(
                             "if(typeof window.__tpOnNativeStatusChanged==='function'){try{window.__tpOnNativeStatusChanged();}catch(_e){}}"
                         )
+                    }
+                    if (pendingVipAlertOpenType != null && pendingVipAlertOpenTmdbId > 0) {
+                        mainHandler.postDelayed({
+                            if (!isFinishing && !isDestroyed) {
+                                dispatchPendingVipAlertToWebViewIfReady()
+                            }
+                        }, 600L)
                     }
                 }
             }
@@ -4958,6 +4995,69 @@ class MainActivity : Activity() {
                 statusBarUserHidden = !visible
                 updateStatusBarVisibility()
             }
+        }
+
+        @JavascriptInterface
+        fun requestNotificationPermission(): Boolean {
+            if (!isTrustedBridgeOrigin()) return false
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return false
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                VipAlertSyncWorker.ensureNotificationChannel(applicationContext)
+                return true
+            }
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+                VipAlertSyncWorker.ensureNotificationChannel(applicationContext)
+                return true
+            }
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                try {
+                    VipAlertSyncWorker.ensureNotificationChannel(applicationContext)
+                    requestPermissions(
+                        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                        REQUEST_CODE_POST_NOTIFICATIONS
+                    )
+                } catch (_e: Exception) {
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun showVipAvailableNotification(
+            mediaId: String?,
+            typeCode: String?,
+            tmdbId: Int,
+            title: String?,
+            quality: String?
+        ): Boolean {
+            if (!isTrustedBridgeOrigin()) return false
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return false
+            val cleanMid = (mediaId ?: "").trim()
+            val cleanType = (typeCode ?: "").trim()
+            if (cleanMid.isEmpty() || tmdbId <= 0) return false
+            return VipAlertSyncWorker.postVipAvailableNotification(
+                context = applicationContext,
+                mediaId = cleanMid,
+                typeCode = cleanType,
+                tmdbId = tmdbId,
+                title = title ?: "",
+                quality = quality ?: ""
+            )
+        }
+
+        @JavascriptInterface
+        fun syncWatchedVipAlerts(alertsJson: String?): Boolean {
+            if (!isTrustedBridgeOrigin()) return false
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return false
+            val payload = alertsJson ?: "[]"
+            activityScope.launch(Dispatchers.IO) {
+                try {
+                    VipAlertSyncWorker.saveWatchedAlertsAndSchedule(applicationContext, payload)
+                } catch (_e: Exception) {
+                }
+            }
+            return true
         }
     }
 }
