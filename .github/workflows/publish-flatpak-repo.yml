@@ -1,0 +1,188 @@
+name: Publish Flatpak Repo (GitHub Pages)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "tools/teleport-setup-flatpak/**"
+      - ".github/workflows/publish-flatpak-repo.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    name: Build OSTree Flatpak Repo & Deploy Pages
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install flatpak & ostree
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak ostree python3
+
+      - name: Build Flatpak OSTree repo & bundle
+        env:
+          SKIP_INSTALL: "1"
+          RUNTIME_VER: "50"
+          BUILD_BASE: "/tmp/teleport-flatpak-build"
+        run: |
+          bash tools/teleport-setup-flatpak/build-flatpak.sh
+
+      - name: Update OSTree repo metadata & assemble GitHub Pages site
+        env:
+          FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+          FLATPAK_GPG_KEY_ID: ${{ secrets.FLATPAK_GPG_KEY_ID }}
+          FLATPAK_GPG_PASSPHRASE: ${{ secrets.FLATPAK_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          APP_ID="io.teleport.SetupStudio"
+          PAGES_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
+          REPO_URL="${PAGES_URL}/repo/"
+          OUT_SITE="site"
+          rm -rf "${OUT_SITE}"
+          mkdir -p "${OUT_SITE}/repo"
+
+          # Copy exported OSTree repo
+          cp -a /tmp/teleport-flatpak-build/repo/. "${OUT_SITE}/repo/"
+
+          # Optional GPG signing when repository secrets are configured
+          GPG_ARGS=()
+          GPG_KEY_B64=""
+          if [ -n "${FLATPAK_GPG_PRIVATE_KEY}" ] && [ -n "${FLATPAK_GPG_KEY_ID}" ]; then
+            export GNUPGHOME="$(mktemp -d)"
+            chmod 700 "${GNUPGHOME}"
+            printf '%s\n' "${FLATPAK_GPG_PRIVATE_KEY}" | gpg --batch --import
+            GPG_ARGS=(--gpg-sign="${FLATPAK_GPG_KEY_ID}" --gpg-homedir="${GNUPGHOME}")
+            if [ -n "${FLATPAK_GPG_PASSPHRASE}" ]; then
+              GPG_ARGS+=(--gpg-args="--batch --pinentry-mode loopback --passphrase ${FLATPAK_GPG_PASSPHRASE}")
+            fi
+            GPG_KEY_B64="$(gpg --export "${FLATPAK_GPG_KEY_ID}" | base64 -w0)"
+            # Re-export signed commit on top of repo
+            flatpak build-export "${GPG_ARGS[@]}" "${OUT_SITE}/repo" /tmp/teleport-flatpak-build/build
+          fi
+
+          flatpak build-update-repo --generate-static-deltas --title="TelePort Setup Studio" "${GPG_ARGS[@]}" "${OUT_SITE}/repo"
+
+          # Copy offline bundle & icon
+          cp /tmp/teleport-flatpak-build/TelePort-Setup-Studio.flatpak "${OUT_SITE}/TelePort-Setup-Studio.flatpak"
+          cp tools/teleport-setup-flatpak/io.teleport.SetupStudio.svg "${OUT_SITE}/icon.svg"
+
+          # Generate 1-click .flatpakref file (opens in GNOME Software / Discover)
+          cat > "${OUT_SITE}/${APP_ID}.flatpakref" <<EOF
+          [Flatpak Ref]
+          Name=${APP_ID}
+          Branch=master
+          Title=TelePort Setup Studio
+          IsRuntime=false
+          Url=${REPO_URL}
+          RuntimeRepo=https://dl.flathub.org/repo/flathub.flatpakrepo
+          SuggestRemoteName=teleport-setup
+          EOF
+          if [ -n "${GPG_KEY_B64}" ]; then
+            printf 'GPGKey=%s\n' "${GPG_KEY_B64}" >> "${OUT_SITE}/${APP_ID}.flatpakref"
+          fi
+
+          # Extract version from metainfo.xml
+          APP_VER="$(python3 -c '
+          import xml.etree.ElementTree as ET
+          root = ET.parse("tools/teleport-setup-flatpak/io.teleport.SetupStudio.metainfo.xml").getroot()
+          rel = root.find("./releases/release")
+          print(rel.attrib.get("version", "latest") if rel is not None else "latest")
+          ')"
+          BUILD_DATE="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          SHORT_SHA="${GITHUB_SHA::7}"
+
+          # Determine remote-add flag depending on GPG signing
+          if [ -n "${GPG_KEY_B64}" ]; then
+            INSTALL_CMD="flatpak install --user -y ${PAGES_URL}/${APP_ID}.flatpakref"
+            REMOTE_NOTE="GPG-signiertes Repository (automatische Updates via flatpak update)."
+          else
+            INSTALL_CMD="flatpak remote-add --user --if-not-exists --no-gpg-verify teleport-setup ${REPO_URL} && flatpak install --user -y teleport-setup ${APP_ID}"
+            REMOTE_NOTE="Hinweis: Repo ist aktuell ohne GPG-Schlüssel (daher einmalig --no-gpg-verify). Danach aktualisiert flatpak update automatisch!"
+          fi
+
+          cat > "${OUT_SITE}/index.html" <<EOF
+          <!doctype html>
+          <html lang="de">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <title>TelePort Setup Studio — Flatpak Repository</title>
+            <style>
+              :root { --bg:#0b0f17; --card:#121826; --border:#263248; --text:#e6edf7; --muted:#9aa7bd; --accent:#38bdf8; --ok:#34d399; }
+              * { box-sizing:border-box; }
+              body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.55; }
+              .wrap { max-width:760px; margin:40px auto; padding:0 20px 60px; }
+              .hero { background:linear-gradient(135deg,#10192b,#142238); border:1px solid var(--border); border-radius:18px; padding:28px; display:flex; gap:20px; align-items:center; flex-wrap:wrap; }
+              .hero img { width:72px; height:72px; border-radius:16px; }
+              h1 { margin:0; font-size:1.55rem; }
+              .meta { color:var(--muted); font-size:0.9rem; margin-top:4px; }
+              .btns { display:flex; flex-wrap:wrap; gap:12px; margin-top:20px; }
+              a.btn { text-decoration:none; padding:11px 18px; border-radius:10px; font-weight:600; font-size:0.92rem; display:inline-block; }
+              a.primary { background:var(--accent); color:#06121f; }
+              a.secondary { border:1px solid var(--border); background:var(--card); color:var(--text); }
+              .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:20px 22px; margin-top:18px; }
+              .card h2 { margin:0 0 10px; font-size:1.05rem; }
+              pre { background:#090d14; border:1px solid var(--border); border-radius:10px; padding:12px 14px; overflow-x:auto; font-size:0.84rem; color:#dbeafe; margin:0; }
+              .note { color:var(--muted); font-size:0.84rem; margin-top:10px; }
+            </style>
+          </head>
+          <body>
+            <div class="wrap">
+              <div class="hero">
+                <img src="./icon.svg" alt="TelePort Setup Studio Icon">
+                <div>
+                  <h1>TelePort Setup Studio</h1>
+                  <div class="meta">Version ${APP_VER} · Commit <code>${SHORT_SHA}</code> · Build ${BUILD_DATE}</div>
+                </div>
+              </div>
+
+              <div class="btns">
+                <a class="btn primary" href="./${APP_ID}.flatpakref">1-Klick Install (.flatpakref)</a>
+                <a class="btn secondary" href="./TelePort-Setup-Studio.flatpak">Offline-Bundle (.flatpak)</a>
+              </div>
+
+              <div class="card">
+                <h2>Installation &amp; automatische Updates über Terminal</h2>
+                <pre><code>${INSTALL_CMD}</code></pre>
+                <p class="note">${REMOTE_NOTE}</p>
+              </div>
+
+              <div class="card">
+                <h2>Aktualisieren</h2>
+                <pre><code>flatpak update ${APP_ID}</code></pre>
+                <p class="note">Jeder Push nach <code>main</code> in <code>tools/teleport-setup-flatpak/</code> aktualisiert dieses Repository automatisch.</p>
+              </div>
+            </div>
+          </body>
+          </html>
+          EOF
+
+          # Keep .nojekyll so GitHub Pages serves OSTree summary/refs/objects verbatim
+          touch "${OUT_SITE}/.nojekyll"
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

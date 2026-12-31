@@ -21,6 +21,7 @@
     </ul>
   </description>
   <launchable type="desktop-id">io.teleport.SetupStudio.desktop</launchable>
+  <url type="homepage">https://sonhartmann1997.github.io/TelePort/</url>
   <branding>
     <color type="primary" scheme_preference="light">#dbeafe</color>
     <color type="primary" scheme_preference="dark">#172554</color>
