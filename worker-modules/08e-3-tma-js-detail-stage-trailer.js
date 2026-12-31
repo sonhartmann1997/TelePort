@@ -552,70 +552,44 @@
         const isPrimaryTrailerBtn = Boolean(primaryBtn && String(primaryBtn.getAttribute("onclick") || "").includes("enterDetailForegroundTrailerModeClient"));
         const filmIco = '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>';
         const playIco = '<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>';
-        const setBtnVisibility = (btn, visible) => {
+        const statusAttr = isSeedOnly ? "checking" : (hasTrailer ? "available" : "youtube-fallback");
+        const ensureVisibleBtn = (btn) => {
           if (!btn) return;
           const prevHidden = Boolean(btn.hidden);
-          btn.hidden = !visible;
-          btn.style.display = visible ? "" : "none";
-          if (visible) btn.removeAttribute("aria-hidden");
-          else btn.setAttribute("aria-hidden", "true");
-          if (prevHidden !== !visible && typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          btn.classList.remove("is-trailer-unavailable");
+          btn.setAttribute("data-trailer-status", statusAttr);
+          btn.hidden = false;
+          btn.style.display = "";
+          btn.removeAttribute("aria-hidden");
+          if (prevHidden && typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
-          if (!visible && typeof currentSpatialEl !== "undefined" && currentSpatialEl === btn) {
-            const fallbackBtn = document.getElementById("detailPrimaryPlayBtn") !== btn && document.getElementById("detailPrimaryPlayBtn") && !document.getElementById("detailPrimaryPlayBtn").hidden
-              ? document.getElementById("detailPrimaryPlayBtn")
-              : (document.getElementById("modalWishlistBtn") || document.getElementById("modalMoreActionsBtn"));
-            if (fallbackBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(fallbackBtn, false);
-          }
         };
-        if (isSeedOnly) {
-          if (trBtn) {
-            trBtn.classList.remove("is-trailer-unavailable");
-            setBtnVisibility(trBtn, true);
-            tpMountSafeTemplateClient(trBtn, filmIco + '<span class="act-btn-label">Trailer</span>');
-          }
-          if (isPrimaryTrailerBtn && primaryBtn) {
-            primaryBtn.classList.remove("is-trailer-unavailable");
-            setBtnVisibility(primaryBtn, true);
-            tpMountSafeTemplateClient(primaryBtn, playIco + '<span class="act-btn-label">Trailer</span>');
-          }
-          if (isPrimaryTrailerBtn && stickyPrimaryBtn) {
-            stickyPrimaryBtn.classList.remove("is-trailer-unavailable");
-            setBtnVisibility(stickyPrimaryBtn, true);
-            tpMountSafeTemplateClient(stickyPrimaryBtn, playIco + '<span class="act-btn-label">Trailer</span>');
-          }
-          if (typeof window.scheduleSmartActionBarSyncClient === "function") {
-            window.scheduleSmartActionBarSyncClient(document.getElementById("detailActionPrimaryGroupEl"));
-          }
-          return;
-        }
         if (trBtn) {
-          trBtn.classList.toggle("is-trailer-unavailable", !hasTrailer);
-          setBtnVisibility(trBtn, Boolean(hasTrailer));
-          if (hasTrailer) {
-            tpMountSafeTemplateClient(trBtn, filmIco + '<span class="act-btn-label">Trailer</span>');
-            trBtn.setAttribute(
-              "title",
-              count > 1 ? ("Trailer im Vordergrund abspielen (" + count + " Clips verfügbar)") : "Alle Elemente ausblenden & Trailer im Vordergrund abspielen"
-            );
-          }
+          ensureVisibleBtn(trBtn);
+          tpMountSafeTemplateClient(trBtn, filmIco + '<span class="act-btn-label">Trailer</span>');
+          trBtn.setAttribute(
+            "title",
+            hasTrailer
+              ? (count > 1 ? ("Trailer im Vordergrund abspielen (" + count + " Clips verfügbar)") : "Alle Elemente ausblenden & Trailer im Vordergrund abspielen")
+              : (isSeedOnly ? "Trailer im Vordergrund abspielen" : "Trailer auf YouTube / SmartTube suchen")
+          );
         }
         if (isPrimaryTrailerBtn && primaryBtn) {
-          primaryBtn.classList.toggle("is-trailer-unavailable", !hasTrailer);
-          setBtnVisibility(primaryBtn, Boolean(hasTrailer));
-          if (hasTrailer) {
-            tpMountSafeTemplateClient(primaryBtn, playIco + '<span class="act-btn-label">Trailer</span>');
-            primaryBtn.setAttribute("title", "Trailer direkt im Vordergrund abspielen");
-          }
+          ensureVisibleBtn(primaryBtn);
+          tpMountSafeTemplateClient(primaryBtn, playIco + '<span class="act-btn-label">Trailer</span>');
+          primaryBtn.setAttribute(
+            "title",
+            hasTrailer || isSeedOnly ? "Trailer direkt im Vordergrund abspielen" : "Trailer auf YouTube / SmartTube suchen"
+          );
         }
         if (isPrimaryTrailerBtn && stickyPrimaryBtn) {
-          stickyPrimaryBtn.classList.toggle("is-trailer-unavailable", !hasTrailer);
-          setBtnVisibility(stickyPrimaryBtn, Boolean(hasTrailer));
-          if (hasTrailer) {
-            tpMountSafeTemplateClient(stickyPrimaryBtn, playIco + '<span class="act-btn-label">Trailer</span>');
-            stickyPrimaryBtn.setAttribute("title", "Trailer direkt im Vordergrund abspielen");
-          }
+          ensureVisibleBtn(stickyPrimaryBtn);
+          tpMountSafeTemplateClient(stickyPrimaryBtn, playIco + '<span class="act-btn-label">Trailer</span>');
+          stickyPrimaryBtn.setAttribute(
+            "title",
+            hasTrailer || isSeedOnly ? "Trailer direkt im Vordergrund abspielen" : "Trailer auf YouTube / SmartTube suchen"
+          );
         }
         if (typeof window.scheduleSmartActionBarSyncClient === "function") {
           window.scheduleSmartActionBarSyncClient(document.getElementById("detailActionPrimaryGroupEl"));
@@ -625,7 +599,7 @@
         }
       }
 
-      function activateDetailKenBurnsFallbackClient() {
+      function activateDetailKenBurnsFallbackClient(opts = null) {
         clearDetailBgTeaserTimersClient();
         cancelDetailCinemaEndcardCountdownClient(true);
         if (detailCinemaDockIdleTimer) {
@@ -675,6 +649,9 @@
           } else if (focusWasInStage && typeof currentSpatialEl !== "undefined" && currentSpatialEl && (typeof isSpatialElTrulyVisibleClient !== "function" || !isSpatialElTrulyVisibleClient(currentSpatialEl))) {
             if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
             currentSpatialEl = null;
+          }
+          if (opts && opts.openYoutubeIfForeground && typeof openYoutubeTrailerSearchFallbackClient === "function") {
+            openYoutubeTrailerSearchFallbackClient(state.activeDetails?.title || "", state.activeDetails?.year || "");
           }
         }
       }
@@ -1217,7 +1194,7 @@
         if (nextIdx < detailBgTeaserCandidates.length) {
           mountDetailTrailerCandidateAtIndexClient(nextIdx, keepUnmuted, 0);
         } else {
-          activateDetailKenBurnsFallbackClient();
+          activateDetailKenBurnsFallbackClient({ openYoutubeIfForeground: true });
         }
       }
 
@@ -1414,10 +1391,12 @@
         detailBgTeaserCandidateIdx = 0;
 
         if (candidates.length === 0) {
-          activateDetailKenBurnsFallbackClient();
+          activateDetailKenBurnsFallbackClient({ openYoutubeIfForeground: false });
           if (immediateForeground) {
-            if (typeof showHudToast === "function") {
-              showHudToast("ℹ️ Kein direkt abspielbarer Trailer verfügbar");
+            if (typeof openYoutubeTrailerSearchFallbackClient === "function") {
+              openYoutubeTrailerSearchFallbackClient(state.activeDetails?.title || "", state.activeDetails?.year || "");
+            } else if (typeof showHudToast === "function") {
+              showHudToast("🔎 Öffne Trailer-Suche auf YouTube…");
             }
             const fallbackFocusBtn = document.getElementById("detailPrimaryPlayBtn") || document.getElementById("detailTrailerBtn") || document.getElementById("modalWishlistBtn");
             if (fallbackFocusBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
@@ -1749,7 +1728,11 @@
             return;
           }
           syncDetailTrailerAvailabilityUiClient(false, false, 0);
-          showHudToast("ℹ️ Kein Trailer verfügbar");
+          if (typeof openYoutubeTrailerSearchFallbackClient === "function") {
+            openYoutubeTrailerSearchFallbackClient(state.activeDetails?.title || "", state.activeDetails?.year || "");
+          } else {
+            showHudToast("🔎 Öffne Trailer-Suche auf YouTube…");
+          }
           return;
         }
         if (detailBgTeaserTimer) {

@@ -34,6 +34,15 @@
         <package android:name="com.coloros.packageinstaller" />
         <package android:name="com.vivo.packageinstaller" />
         <package android:name="com.huawei.packageinstaller" />
+        <!-- YouTube & SmartTube / SmartTubeNext apps for TV & Mobile trailer fallback -->
+        <package android:name="com.teamsmart.videomanager.tv" />
+        <package android:name="com.liskovsoft.smarttubetv.beta" />
+        <package android:name="com.liskovsoft.smarttubetv2.beta" />
+        <package android:name="com.liskovsoft.videomanager" />
+        <package android:name="com.google.android.youtube.tv" />
+        <package android:name="com.amazon.firetv.youtube" />
+        <package android:name="com.google.android.youtube" />
+        <package android:name="app.revanced.android.youtube" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:mimeType="application/vnd.android.package-archive" />

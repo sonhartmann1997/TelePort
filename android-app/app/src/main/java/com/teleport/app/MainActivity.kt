@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.SearchManager
 import android.content.ActivityNotFoundException
 import android.content.ComponentCallbacks2
 import android.content.Context
@@ -2859,8 +2860,38 @@ class MainActivity : Activity() {
                 if (isTv) listOf("de.swr.avp.ard.tv", "de.swr.ard.avp.mobile.android.phone")
                 else listOf("de.swr.ard.avp.mobile.android.phone", "de.swr.avp.ard.tv")
             host.endsWith("mubi.com") -> listOf("com.mubi")
+            host == "youtu.be" || host == "youtube.com" || host.endsWith(".youtube.com") ->
+                if (isTv) {
+                    listOf(
+                        "com.teamsmart.videomanager.tv",
+                        "com.liskovsoft.smarttubetv.beta",
+                        "com.liskovsoft.smarttubetv2.beta",
+                        "com.liskovsoft.videomanager",
+                        "com.google.android.youtube.tv",
+                        "com.amazon.firetv.youtube",
+                        "com.google.android.youtube"
+                    )
+                } else {
+                    listOf(
+                        "app.revanced.android.youtube",
+                        "com.google.android.youtube",
+                        "com.teamsmart.videomanager.tv",
+                        "com.liskovsoft.smarttubetv.beta",
+                        "com.google.android.youtube.tv"
+                    )
+                }
             else -> emptyList()
         }
+    }
+
+    private fun resolveYoutubeSearchQuery(parsedUri: Uri): String? {
+        val host = (parsedUri.host ?: "").lowercase(Locale.ROOT)
+        if (host != "youtube.com" && !host.endsWith(".youtube.com")) return null
+        val path = (parsedUri.path ?: "").lowercase(Locale.ROOT)
+        if (!path.startsWith("/results")) return null
+        val q = (parsedUri.getQueryParameter("search_query") ?: "").trim()
+        if (q.isEmpty()) return null
+        return q.take(160)
     }
 
     internal fun openSafeExternalIntent(url: String, isTelegram: Boolean = false, isOtpAuth: Boolean = false) {
@@ -2876,18 +2907,37 @@ class MainActivity : Activity() {
         }
         val isTv = ServerConfigStore.isTvPlatform(platformName)
         val tgNativeUri = if (!isOtpAuth) resolveTelegramNativeUri(parsedUri) else null
+        val ytSearchQuery = if (!isOtpAuth && tgNativeUri == null) resolveYoutubeSearchQuery(parsedUri) else null
         val preferredPkgs = if (!isOtpAuth) preferredPackagesForExternalUri(parsedUri, isTv) else emptyList()
         val targetUris = buildList {
             if (tgNativeUri != null) add(tgNativeUri)
             add(parsedUri)
         }
 
-        // 1. Prefer installed native app (Telegram client or streaming app like Netflix / Disney+ / Prime Video)
+        // 1. Prefer installed native app (SmartTube / YouTube TV, Telegram client, or streaming app like Netflix / Disney+ / Prime Video)
         for (pkg in preferredPkgs) {
+            if (ytSearchQuery != null) {
+                // SmartTubeNext, YouTube for Android TV, Fire TV YouTube & YouTube Mobile all handle ACTION_SEARCH cleanly
+                try {
+                    val searchIntent = Intent(Intent.ACTION_SEARCH).apply {
+                        setPackage(pkg)
+                        putExtra(SearchManager.QUERY, ytSearchQuery)
+                        putExtra("query", ytSearchQuery)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(searchIntent)
+                    return
+                } catch (_ignored: Exception) {
+                    // Package not installed or does not expose ACTION_SEARCH -> try ACTION_VIEW with search_query
+                }
+            }
             for (candidateUri in targetUris) {
                 try {
                     val targetedIntent = Intent(Intent.ACTION_VIEW, candidateUri).apply {
                         setPackage(pkg)
+                        if (ytSearchQuery != null) {
+                            putExtra("search_query", ytSearchQuery)
+                        }
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                     startActivity(targetedIntent)
@@ -2916,6 +2966,8 @@ class MainActivity : Activity() {
             isOtpAuth -> "Keine Authenticator-App gefunden. Nutze stattdessen den manuellen Setup-Schlüssel."
             effectiveIsTelegram && isTv ->
                 "Telegram ist auf diesem Fernseher nicht installiert. Nutze den 2-Schritt-SAS-QR-Code über dein Handy."
+            ytSearchQuery != null && isTv ->
+                "Keine YouTube- oder SmartTube-App gefunden. Installiere YouTube oder SmartTube für Trailer."
             else -> "Keine passende App zum Öffnen dieses Links gefunden."
         }
         Toast.makeText(this, msg, Toast.LENGTH_LONG).show()

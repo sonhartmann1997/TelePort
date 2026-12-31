@@ -395,10 +395,48 @@
         if (window.TelePortNative && typeof window.TelePortNative.openExternalUrl === "function") {
           try { window.TelePortNative.openExternalUrl(safeHref); return true; } catch (_e) {}
         }
+        if (
+          typeof isRealTelegramMiniAppClient === "function" &&
+          isRealTelegramMiniAppClient() &&
+          window.Telegram &&
+          window.Telegram.WebApp &&
+          typeof window.Telegram.WebApp.openLink === "function"
+        ) {
+          try { window.Telegram.WebApp.openLink(safeHref); return true; } catch (_e) {}
+        }
         try { window.open(safeHref, "_blank", "noopener,noreferrer"); return true; } catch (_e) {}
         return false;
       }
       window.openExternalUrlSafe = openExternalUrlSafe;
+
+      function buildYoutubeTrailerSearchUrlClient(title, year) {
+        const rawYear = String(year || "").trim();
+        const yearMatch = rawYear && rawYear !== "K.A." ? rawYear.match(/(?:19|20)\\d{2}/) : null;
+        const cleanYear = yearMatch ? yearMatch[0] : "";
+        let cleanTitle = String(title || "").replace(/\\s+/g, " ").trim();
+        if (cleanYear && cleanTitle) {
+          const dupYearRe = new RegExp("(?:\\\\s*\\\\(" + cleanYear + "\\\\)|\\\\s+" + cleanYear + ")$");
+          cleanTitle = cleanTitle.replace(dupYearRe, "").trim();
+        }
+        const parts = [];
+        if (cleanTitle) parts.push(cleanTitle);
+        if (cleanYear) parts.push(cleanYear);
+        parts.push("Trailer Deutsch");
+        const query = parts.join(" ").trim() || "Film Trailer Deutsch";
+        return "https://www.youtube.com/results?search_query=" + encodeURIComponent(query);
+      }
+      window.buildYoutubeTrailerSearchUrlClient = buildYoutubeTrailerSearchUrlClient;
+
+      function openYoutubeTrailerSearchFallbackClient(title, year) {
+        const ytSearchUrl = buildYoutubeTrailerSearchUrlClient(title, year);
+        openExternalUrlSafe(ytSearchUrl);
+        if (typeof showHudToast === "function") {
+          const isNativeAndroid = Boolean(window.TelePortNative && typeof window.TelePortNative.openExternalUrl === "function");
+          showHudToast(isNativeAndroid ? "🔎 Öffne Trailer-Suche in YouTube / SmartTube…" : "🔎 Öffne Trailer-Suche auf YouTube…");
+        }
+        return ytSearchUrl;
+      }
+      window.openYoutubeTrailerSearchFallbackClient = openYoutubeTrailerSearchFallbackClient;
 
       function buildBestTelegramDeepLinkClient(openUrl, opts) {
         const o = opts && typeof opts === "object" ? opts : {};

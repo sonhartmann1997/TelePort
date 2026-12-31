@@ -230,4 +230,79 @@ describe('Hover & Android Native Deep-Link Regression Guards', () => {
     assert.match(kt, /resolveTelegramNativeUri/);
     assert.match(kt, /tg:\/\/privatepost/);
   });
+
+  it('prioritizes SmartTubeNext before stock YouTube TV and supports ACTION_SEARCH in Android MainActivity.kt & AndroidManifest.xml', () => {
+    const kt = fs.readFileSync(
+      path.resolve('android-app/app/src/main/java/com/teleport/app/MainActivity.kt'),
+      'utf8'
+    );
+    const manifest = fs.readFileSync(
+      path.resolve('android-app/app/src/main/AndroidManifest.xml'),
+      'utf8'
+    );
+    const smartTubeIdx = kt.indexOf('"com.teamsmart.videomanager.tv"');
+    const smartTubeBetaIdx = kt.indexOf('"com.liskovsoft.smarttubetv.beta"');
+    const ytTvIdx = kt.indexOf('"com.google.android.youtube.tv"');
+    const fireTvYtIdx = kt.indexOf('"com.amazon.firetv.youtube"');
+    assert.ok(smartTubeIdx > 0, 'MainActivity.kt must include SmartTube stable package');
+    assert.ok(smartTubeBetaIdx > smartTubeIdx, 'MainActivity.kt must include SmartTube beta package');
+    assert.ok(ytTvIdx > smartTubeBetaIdx, 'On TV, SmartTubeNext must be prioritized before stock YouTube TV');
+    assert.ok(fireTvYtIdx > ytTvIdx, 'MainActivity.kt must include Amazon Fire TV YouTube package');
+    assert.match(kt, /resolveYoutubeSearchQuery/);
+    assert.match(kt, /Intent\.ACTION_SEARCH/);
+    assert.match(kt, /SearchManager\.QUERY/);
+    assert.match(manifest, /com\.teamsmart\.videomanager\.tv/);
+    assert.match(manifest, /com\.liskovsoft\.smarttubetv\.beta/);
+    assert.match(manifest, /com\.google\.android\.youtube\.tv/);
+    assert.match(manifest, /com\.amazon\.firetv\.youtube/);
+  });
+
+  it('keeps Hero and Detail Trailer buttons always visible with YouTube/SmartTube fallback instead of hiding them', () => {
+    const iconsModule = fs.readFileSync(
+      path.resolve('worker-modules/08c-1b-tma-js-icons-share-qr.js'),
+      'utf8'
+    );
+    const heroEngine = fs.readFileSync(
+      path.resolve('worker-modules/08d-1-tma-js-hero-trailer-engine.js'),
+      'utf8'
+    );
+    const heroControls = fs.readFileSync(
+      path.resolve('worker-modules/08d-2-tma-js-hero-slider-controls.js'),
+      'utf8'
+    );
+    const detailTrailer = fs.readFileSync(
+      path.resolve('worker-modules/08e-3-tma-js-detail-stage-trailer.js'),
+      'utf8'
+    );
+    const detailStage = fs.readFileSync(
+      path.resolve('worker-modules/08f-1-tma-js-detail-stage-episodes.js'),
+      'utf8'
+    );
+
+    assert.match(iconsModule, /function buildYoutubeTrailerSearchUrlClient\(/);
+    assert.match(iconsModule, /function openYoutubeTrailerSearchFallbackClient\(/);
+    assert.match(iconsModule, /window\.Telegram\.WebApp\.openLink/);
+
+    // Hero Trailer button must never be hidden when no embeddable trailer exists
+    const syncHeroFn = heroEngine.slice(
+      heroEngine.indexOf('function syncHeroTrailerAvailabilityButtonClient'),
+      heroEngine.indexOf('function resolveHeroSlideTypeCodeClient')
+    );
+    assert.doesNotMatch(syncHeroFn, /btn\.hidden\s*=\s*true/);
+    assert.doesNotMatch(syncHeroFn, /btn\.style\.display\s*=\s*["']none["']/);
+    assert.match(syncHeroFn, /youtube-fallback/);
+    assert.match(heroEngine, /openYoutubeTrailerSearchFallbackClient\(/);
+    assert.doesNotMatch(heroControls, /hideHeroTrailerBtn/);
+
+    // Detail & Sticky Trailer buttons must never be hidden on missing embed
+    const syncDetailFn = detailTrailer.slice(
+      detailTrailer.indexOf('function syncDetailTrailerAvailabilityUiClient'),
+      detailTrailer.indexOf('function activateDetailKenBurnsFallbackClient')
+    );
+    assert.doesNotMatch(syncDetailFn, /btn\.hidden\s*=\s*!visible/);
+    assert.match(syncDetailFn, /youtube-fallback/);
+    assert.match(detailTrailer, /openYoutubeTrailerSearchFallbackClient\(/);
+    assert.doesNotMatch(detailStage, /hidePrimaryTrailerBtnNow/);
+    assert.doesNotMatch(detailStage, /stickyTrailerMissing/);
+  });
 });

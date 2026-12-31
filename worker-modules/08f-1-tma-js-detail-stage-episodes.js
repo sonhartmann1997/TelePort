@@ -574,8 +574,15 @@
           ? 'triggerDetailHeroPrimaryPlayClient()'
           : 'enterDetailForegroundTrailerModeClient(event)';
 
-        const hidePrimaryTrailerBtnNow = Boolean(!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer);
-        const hideSecondaryTrailerBtnNow = Boolean(!isSeedOnly && !hasVerifiedDetailTrailer);
+        const detailTrailerStatusAttr = isSeedOnly
+          ? "checking"
+          : (hasVerifiedDetailTrailer ? "available" : "youtube-fallback");
+        const primaryTrailerTitleAttr = hasVipStreams
+          ? ""
+          : (detailTrailerStatusAttr === "youtube-fallback" ? "Trailer auf YouTube / SmartTube suchen" : "Trailer direkt im Vordergrund abspielen");
+        const secondaryTrailerTitleAttr = detailTrailerStatusAttr === "youtube-fallback"
+          ? "Trailer auf YouTube / SmartTube suchen"
+          : (detailTrailerCandCount > 1 ? ("Trailer im Vordergrund abspielen (" + detailTrailerCandCount + " Clips verfügbar)") : "Alle Elemente ausblenden & Trailer im Vordergrund abspielen (ohne Neuladen)");
         const canShowVipAlertBtnNow = Boolean(
           !hasVipStreams &&
           !isSeedOnly &&
@@ -584,11 +591,11 @@
         );
         const isVipAlertActiveNow = canShowVipAlertBtnNow && isVipWatchAlertActiveClient(type, d.id || id);
         const primaryActionButtonsHtml =
-          '<button type="button" id="detailPrimaryPlayBtn" class="detail-btn-play-white act-btn-primary-pair' + (hidePrimaryTrailerBtnNow ? ' is-trailer-unavailable' : '') + '" data-act-order="0" data-full-label="' + esc(primaryPlayBtnLabel) + '" data-short-label="' + esc(primaryPlayBtnShortLabel) + '"' + (hidePrimaryTrailerBtnNow ? ' hidden style="display:none" aria-hidden="true"' : '') + ' onclick="' + primaryClickJs + '" title="' + (hasVipStreams ? '' : 'Trailer direkt im Vordergrund abspielen') + '" aria-label="' + esc(primaryPlayBtnLabel) + '">' +
+          '<button type="button" id="detailPrimaryPlayBtn" class="detail-btn-play-white act-btn-primary-pair" data-act-order="0" data-full-label="' + esc(primaryPlayBtnLabel) + '" data-short-label="' + esc(primaryPlayBtnShortLabel) + '"' + (hasVipStreams ? '' : (' data-trailer-status="' + detailTrailerStatusAttr + '"')) + ' onclick="' + primaryClickJs + '" title="' + primaryTrailerTitleAttr + '" aria-label="' + esc(primaryPlayBtnLabel) + '">' +
             primaryPlayBtnHtml +
           '</button>' +
           (hasVipStreams ? (
-            '<button type="button" id="detailTrailerBtn" class="detail-btn-glass act-btn-primary-pair' + (hideSecondaryTrailerBtnNow ? ' is-trailer-unavailable' : '') + '" data-act-order="1"' + (hideSecondaryTrailerBtnNow ? ' hidden style="display:none" aria-hidden="true"' : '') + ' onclick="enterDetailForegroundTrailerModeClient(event)" title="' + (detailTrailerCandCount > 1 ? ('Trailer im Vordergrund abspielen (' + detailTrailerCandCount + ' Clips verfügbar)') : 'Alle Elemente ausblenden & Trailer im Vordergrund abspielen (ohne Neuladen)') + '" aria-label="Trailer"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg><span class="act-btn-label">Trailer</span></button>'
+            '<button type="button" id="detailTrailerBtn" class="detail-btn-glass act-btn-primary-pair" data-act-order="1" data-trailer-status="' + detailTrailerStatusAttr + '" onclick="enterDetailForegroundTrailerModeClient(event)" title="' + secondaryTrailerTitleAttr + '" aria-label="Trailer"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg><span class="act-btn-label">Trailer</span></button>'
           ) : (canShowVipAlertBtnNow ? (
             '<button type="button" id="detailVipAlertBtn" class="detail-btn-glass tp-vip-alert-btn act-btn-secondary' + (isVipAlertActiveNow ? ' is-alert-active' : '') + '" data-act-order="1" aria-pressed="' + (isVipAlertActiveNow ? 'true' : 'false') + '" aria-label="' + (isVipAlertActiveNow ? 'VIP-Benachrichtigung aktiv' : 'Benachrichtigen, sobald im VIP-Katalog') + '" title="' + (isVipAlertActiveNow ? 'Benachrichtigung aktiv — tippen zum Ausschalten' : 'Benachrichtigen, sobald dieser Titel im VIP-Katalog verfügbar ist') + '" onclick="toggleVipWatchAlertClient(\\'' + type + '\\',' + Number(d.id || id) + ',\\'' + escJs(d.title || '') + '\\',\\'' + escJs(d.year || '') + '\\')"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg><span class="act-btn-label">' + (isVipAlertActiveNow ? 'Benachrichtigung aktiv' : 'Benachrichtigen') + '</span></button>'
           ) : '')) +
@@ -754,13 +761,14 @@
           if (stickyPlayBtn) {
             mountIfChangedClient(stickyPlayBtn, primaryPlayBtnHtml);
             stickyPlayBtn.setAttribute("onclick", primaryClickJs);
-            const stickyTrailerMissing = Boolean(!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer);
-            stickyPlayBtn.classList.toggle("is-trailer-unavailable", stickyTrailerMissing);
-            stickyPlayBtn.hidden = stickyTrailerMissing;
-            stickyPlayBtn.style.display = stickyTrailerMissing ? "none" : "";
-            if (stickyTrailerMissing) stickyPlayBtn.setAttribute("aria-hidden", "true");
-            else stickyPlayBtn.removeAttribute("aria-hidden");
-            stickyPlayBtn.setAttribute("title", stickyTrailerMissing ? "" : (hasVipStreams ? "" : "Trailer direkt im Vordergrund abspielen"));
+            stickyPlayBtn.classList.remove("is-trailer-unavailable");
+            stickyPlayBtn.hidden = false;
+            stickyPlayBtn.style.display = "";
+            stickyPlayBtn.removeAttribute("aria-hidden");
+            if (!hasVipStreams) {
+              stickyPlayBtn.setAttribute("data-trailer-status", detailTrailerStatusAttr);
+            }
+            stickyPlayBtn.setAttribute("title", primaryTrailerTitleAttr);
           }
           const stickyWishBtn = document.getElementById("modalStickyWishlistBtn");
           if (stickyWishBtn) {
@@ -912,7 +920,7 @@
                 ((d.vote && d.vote !== "0.0") ? ('<span class="hero-meta-star" style="font-size:13px">★ ' + esc(d.vote) + '</span>') : '') +
               '</div>' +
               '<div class="detail-sticky-mini-actions">' +
-                '<button type="button" id="detailStickyPrimaryPlayBtn" class="detail-btn-play-white' + (hidePrimaryTrailerBtnNow ? ' is-trailer-unavailable' : '') + '"' + (hidePrimaryTrailerBtnNow ? ' hidden style="display:none" aria-hidden="true"' : '') + ' onclick="' + primaryClickJs + '" title="' + (hasVipStreams ? '' : 'Trailer direkt im Vordergrund abspielen') + '">' + primaryPlayBtnHtml + '</button>' +
+                '<button type="button" id="detailStickyPrimaryPlayBtn" class="detail-btn-play-white"' + (hasVipStreams ? '' : (' data-trailer-status="' + detailTrailerStatusAttr + '"')) + ' onclick="' + primaryClickJs + '" title="' + primaryTrailerTitleAttr + '">' + primaryPlayBtnHtml + '</button>' +
                 '<button type="button" id="modalStickyWishlistBtn" class="detail-btn-glass ' + (d.isSaved ? "saved" : "") + '" aria-pressed="' + (d.isSaved ? "true" : "false") + '" onclick="toggleWishlistItem(\\'' + type + '\\',' + Number(d.id) + ')" title="Auf die Merkliste setzen / entfernen" aria-label="' + (d.isSaved ? 'Gespeichert' : 'Speichern') + '">' + (d.isSaved ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span class="sticky-btn-label">Gespeichert</span>' : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="sticky-btn-label">Speichern</span>') + '</button>' +
                 '<button type="button" class="detail-btn-glass" onclick="scrollDetailModalToHeroStageTopClient()" title="Nach oben zur Übersicht" aria-label="Nach oben zur Übersicht"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg><span class="sticky-btn-label">Übersicht</span></button>' +
                 '<button type="button" class="btn close-slate tp-close-btn is-glass" onclick="closeDetailModal()" title="Detailansicht schließen (Esc)" aria-label="Detailansicht schließen"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
