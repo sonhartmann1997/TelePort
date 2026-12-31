@@ -2387,6 +2387,15 @@
               '<button id="sidebarFranchisesBtn" class="btn" onclick="closeFilterSidebar();loadFranchisesHub()" title="Alle Filmreihen & Filmuniversen öffnen">' +
                 '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Welten & Reihen' +
               '</button>' +
+              '<button type="button" id="sidebarWishlistHubBtn" class="btn" style="grid-column:1 / -1;justify-content:space-between" onclick="closeFilterSidebar();openUnifiedWishlistHubClient()" title="Merkliste & eigene Playlisten öffnen">' +
+                '<span style="display:inline-flex;align-items:center;gap:7px;min-width:0;overflow:hidden;text-overflow:ellipsis">' +
+                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>' +
+                  '<span>Merkliste &amp; Playlisten</span>' +
+                '</span>' +
+                '<span class="sidebar-account-cta">' +
+                  ((Array.isArray(state.cachedWishlistItems) && state.cachedWishlistItems.length > 0) ? (String(state.cachedWishlistItems.length) + ' Titel') : 'Öffnen') +
+                '</span>' +
+              '</button>' +
             '</div>' +
           '</div>' +
 

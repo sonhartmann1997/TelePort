@@ -1714,7 +1714,11 @@
           return true;
         });
         state.cachedWishlistItems = mappedItems;
-        state.cachedWishlistFolders = [];
+        if (typeof window.mergeLocalPlaylistsIntoStateClient === "function") {
+          window.mergeLocalPlaylistsIntoStateClient();
+        } else if (!Array.isArray(state.cachedWishlistFolders)) {
+          state.cachedWishlistFolders = [];
+        }
         const preservedEpKeys = [];
         savedKeysSet.forEach((k) => {
           if (String(k || "").startsWith("ep_")) preservedEpKeys.push(k);
@@ -1873,6 +1877,17 @@
         const recBtn = document.getElementById("tvElevBtnRecent");
         if (wlBtn) wlBtn.classList.toggle("active-tab", state.rightMenuTab === "wishlist");
         if (recBtn) recBtn.classList.toggle("active-tab", state.rightMenuTab === "recent");
+        const topWlBtn = document.getElementById("navBtnWishlist");
+        if (topWlBtn) {
+          const elev = document.getElementById("tvQuickJumpElevator");
+          const isDrawerWlOpen = Boolean(
+            state.rightMenuTab === "wishlist" &&
+            elev &&
+            !elev.classList.contains("is-dismissed") &&
+            elev.classList.contains("has-subpanel")
+          );
+          topWlBtn.classList.toggle("is-unified-open", Boolean(isDrawerWlOpen || state.currentView === "wishlist"));
+        }
       }
 
       function getRightMenuEraCatalogClient() {
@@ -1910,7 +1925,7 @@
         if (!state.rmType) state.rmType = "all";
         if (state.rmQuery === undefined) state.rmQuery = "";
         if (!state.rmRenderLimit || state.rmRenderLimit < 12) state.rmRenderLimit = getRightMenuPageSizeClient();
-        if (state.rmAzExpanded === undefined) state.rmAzExpanded = !isRightMenuTvModeClient();
+        if (state.rmAzExpanded === undefined) state.rmAzExpanded = false;
       }
 
       function resetRightMenuFiltersClient() {
@@ -1955,10 +1970,23 @@
         const isWishlist = tabMode === "wishlist";
         let rawList = [];
         if (isWishlist) {
+          if (typeof window.mergeLocalPlaylistsIntoStateClient === "function") {
+            window.mergeLocalPlaylistsIntoStateClient();
+          }
           const allItems = Array.isArray(state.cachedWishlistItems) ? state.cachedWishlistItems : [];
           const folders = Array.isArray(state.cachedWishlistFolders) ? state.cachedWishlistFolders : [];
-          const disabledFolderIds = new Set(folders.filter(f => f.enabled === false).map(f => f.id));
-          rawList = allItems.filter(i => i && (!i.folderId || !disabledFolderIds.has(i.folderId)));
+          const disabledFolderIds = new Set(folders.filter(f => f && f.enabled === false).map(f => f.id));
+          const enabledItems = allItems.filter(i => i && (!i.folderId || !disabledFolderIds.has(i.folderId)));
+          const curFolder = String(state.wlFolder || "root");
+          if (curFolder === "root") {
+            rawList = enabledItems;
+          } else if (curFolder === "cat_movies") {
+            rawList = enabledItems.filter(i => i.contentType === "movie" || i.folderId === "cat_movies");
+          } else if (curFolder === "cat_series") {
+            rawList = enabledItems.filter(i => i.contentType === "series" || i.contentType === "episode");
+          } else {
+            rawList = allItems.filter(i => i && String(i.folderId || "") === curFolder);
+          }
         } else {
           rawList = Array.isArray(recentViewedList) ? recentViewedList.slice() : [];
         }
@@ -1977,6 +2005,7 @@
             uid: it.uid || (tc + "_" + targetId),
             tc,
             targetId,
+            folderId: String(it.folderId || ""),
             title: String(it.title || "Titel"),
             poster: it.poster || "",
             yearNum,
@@ -2390,6 +2419,13 @@
         if (typeof closeSearchGenreDropdownOverlay === "function") {
           closeSearchGenreDropdownOverlay(false);
         }
+        if (typeof closeSearchAutocompleteBoxClient === "function") {
+          closeSearchAutocompleteBoxClient();
+        }
+        const topSearchInp = document.getElementById("searchInput");
+        if (topSearchInp && document.activeElement === topSearchInp && typeof topSearchInp.blur === "function") {
+          try { topSearchInp.blur(); } catch (_e) {}
+        }
         if (state.sidebarOpen && typeof closeFilterSidebar === "function") {
           closeFilterSidebar(true);
         }
@@ -2426,6 +2462,7 @@
       function closeRightMenuOverlayClient(ev = null, suppressHoverUntilLeave = true) {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         const elev = document.getElementById("tvQuickJumpElevator");
+        const elevBackdrop = document.getElementById("elevatorBackdrop");
         const wasOpen = Boolean(
           elev && (
             elev.classList.contains("has-subpanel") ||
@@ -2434,8 +2471,11 @@
           )
         );
         state.rightMenuTab = null;
+        if (elevBackdrop) {
+          elevBackdrop.classList.remove("is-forced-overlay");
+        }
         if (elev) {
-          elev.classList.remove("has-subpanel", "is-visible", "is-hover-expanded");
+          elev.classList.remove("has-subpanel", "is-visible", "is-hover-expanded", "is-forced-overlay");
           if (suppressHoverUntilLeave) {
             window.__rmDismissedUntil = Date.now() + 650;
             elev.classList.add("is-dismissed");
@@ -2466,6 +2506,70 @@
         }
         syncTelegramBackButtonClient();
       }
+
+      function selectUnifiedWishlistFolderClient(folderId) {
+        const nextFolder = String(folderId || "root");
+        state.wlFolder = nextFolder;
+        state.rmRenderLimit = getRightMenuPageSizeClient();
+        if (state.rightMenuTab === "wishlist") {
+          renderRightMenuSubPanelContentClient(false);
+        }
+        if (state.currentView === "wishlist" && typeof renderWishlistViewDomOnly === "function") {
+          renderWishlistViewDomOnly();
+        }
+      }
+      window.selectUnifiedWishlistFolderClient = selectUnifiedWishlistFolderClient;
+
+      async function openUnifiedWishlistHubClient(opts = {}) {
+        const options = (opts && typeof opts === "object") ? opts : {};
+        const elev = document.getElementById("tvQuickJumpElevator");
+        const elevBackdrop = document.getElementById("elevatorBackdrop");
+        if (!elev) {
+          if (typeof loadWishlist === "function") loadWishlist(options.folderId || state.wlFolder || "root");
+          return;
+        }
+        const alreadyOpenWl = Boolean(
+          state.rightMenuTab === "wishlist" &&
+          !elev.classList.contains("is-dismissed") &&
+          elev.classList.contains("has-subpanel")
+        );
+        if (alreadyOpenWl && !options.forceOpen && !options.folderId) {
+          closeRightMenuOverlayClient(null, true);
+          return;
+        }
+        if (options.folderId) {
+          state.wlFolder = String(options.folderId);
+        }
+        if (state.sidebarOpen && typeof closeFilterSidebar === "function") {
+          closeFilterSidebar(true);
+        }
+        if (typeof closeSearchGenreDropdownOverlay === "function") {
+          closeSearchGenreDropdownOverlay(false);
+        }
+        if (typeof closeSearchAutocompleteBoxClient === "function") {
+          closeSearchAutocompleteBoxClient();
+        }
+        cancelRightEdgeHoverOpenClient();
+        window.__rmDismissedUntil = 0;
+        const needsForcedOverlay = Boolean(
+          document.body &&
+          (document.body.classList.contains("in-hero-slider") || document.body.classList.contains("tp-modal-open"))
+        );
+        elev.classList.remove("is-dismissed");
+        elev.classList.toggle("is-forced-overlay", needsForcedOverlay);
+        if (elevBackdrop) {
+          elevBackdrop.classList.toggle("is-forced-overlay", needsForcedOverlay);
+        }
+        elev.classList.add("is-visible", "is-hover-expanded");
+        if (state.rightMenuTab === "wishlist" && elev.classList.contains("has-subpanel")) {
+          renderRightMenuSubPanelContentClient(false);
+          syncRightMenuBadgesClient();
+          return;
+        }
+        await toggleRightMenuSubPanelClient("wishlist", true);
+        syncRightMenuBadgesClient();
+      }
+      window.openUnifiedWishlistHubClient = openUnifiedWishlistHubClient;
 
       // Touch-Wischgesten für linke & rechte Sidebar mit strengem Fehlauslösungs-Schutz:
       // - Öffnen nur direkt am schmalen Bildschirmrand (<= 30px), nur bei streng waagerechtem, bewusstem Wisch (Winkel-Lock, Mindestweg, max. 650ms)
@@ -2728,9 +2832,14 @@
         const eraSel = document.getElementById("rmEraSelect");
         const yrInp = document.getElementById("rmYearInput");
         const yrClr = document.getElementById("rmYearClearBtn");
+        const qInp = document.getElementById("rmQueryInput");
+        const qClr = document.getElementById("rmQueryClearBtn");
+        const minInp = document.getElementById("rmMinRatingInput");
+        const maxInp = document.getElementById("rmMaxRatingInput");
         const resetBtn = document.getElementById("rmHeaderResetBtn");
         const hasManualYear = Boolean(state.rmYear && String(state.rmYear).trim().length > 0);
         const hasEra = Boolean(state.rmEra && !hasManualYear);
+        const hasQuery = Boolean(state.rmQuery && String(state.rmQuery).trim().length > 0);
         if (eraSel) {
           if (eraSel.value !== (hasEra ? state.rmEra : "")) {
             eraSel.value = hasEra ? state.rmEra : "";
@@ -2748,8 +2857,36 @@
         if (yrClr) {
           yrClr.style.display = hasManualYear ? "inline-flex" : "none";
         }
+        if (qInp) {
+          qInp.classList.toggle("rm-ctrl-active", hasQuery);
+        }
+        if (qClr) {
+          qClr.style.display = hasQuery ? "inline-flex" : "none";
+        }
+        if (minInp) {
+          minInp.classList.toggle("rm-ctrl-active", Boolean(state.rmMinRating !== "" && state.rmMinRating !== undefined && state.rmMinRating !== null));
+        }
+        if (maxInp) {
+          maxInp.classList.toggle("rm-ctrl-active", Boolean(state.rmMaxRating !== "" && state.rmMaxRating !== undefined && state.rmMaxRating !== null));
+        }
         if (resetBtn) {
           resetBtn.style.display = hasActiveRightMenuFiltersClient() ? "inline-flex" : "none";
+        }
+      }
+
+      function clearRightMenuQueryClient(ev) {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        state.rmQuery = "";
+        const qInp = document.getElementById("rmQueryInput");
+        if (qInp) qInp.value = "";
+        syncRightMenuTimeFilterDomClient();
+        renderRightMenuSubPanelEntriesOnlyClient();
+        if (qInp) {
+          if (shouldUseAutoSpatialFocusClient() && typeof setSpatialFocus === "function") {
+            setSpatialFocus(qInp, false, "left");
+          } else {
+            try { qInp.focus(); } catch (_e) {}
+          }
         }
       }
 
@@ -2802,6 +2939,24 @@
           renderRightMenuSubPanelEntriesOnlyClient();
           return;
         }
+        if (field === "rmMinRating" || field === "rmMaxRating") {
+          let norm = String(val || "").replace(/,/g, ".").replace(/[^0-9.]/g, "");
+          const dotIdx = norm.indexOf(".");
+          if (dotIdx !== -1) {
+            norm = norm.slice(0, dotIdx + 1) + norm.slice(dotIdx + 1).replace(/[.]/g, "").slice(0, 1);
+          }
+          if (norm.length > 0 && norm !== ".") {
+            const num = parseFloat(norm);
+            if (!Number.isNaN(num) && num > 10) norm = "10";
+          }
+          state[field] = norm;
+          const inpEl = document.getElementById(field === "rmMinRating" ? "rmMinRatingInput" : "rmMaxRatingInput");
+          if (inpEl && inpEl.value !== norm) inpEl.value = norm;
+          state.rmRenderLimit = getRightMenuPageSizeClient();
+          syncRightMenuTimeFilterDomClient();
+          renderRightMenuSubPanelEntriesOnlyClient();
+          return;
+        }
         state[field] = val;
         if (field === "rmLetter" && hasMountedEntries) {
           const nextLtr = String(val || "ALL").toUpperCase();
@@ -2813,8 +2968,10 @@
             }
             const azToggleBtn = document.getElementById("rmAzToggleBtn");
             if (azToggleBtn) {
-              const showAz = !isRightMenuTvModeClient() || Boolean(state.rmAzExpanded) || nextLtr !== "ALL";
-              azToggleBtn.textContent = "A–Z" + (nextLtr !== "ALL" ? (" (" + nextLtr + ")") : "") + (showAz ? " ▴" : " ▾");
+              const showAz = Boolean(state.rmAzExpanded);
+              azToggleBtn.classList.toggle("is-active", nextLtr !== "ALL");
+              azToggleBtn.setAttribute("aria-expanded", showAz ? "true" : "false");
+              azToggleBtn.textContent = "A–Z" + (nextLtr !== "ALL" ? (" · " + nextLtr) : "") + (showAz ? " ▴" : " ▾");
             }
             state.rmRenderLimit = getRightMenuPageSizeClient();
             syncRightMenuTimeFilterDomClient();
@@ -2874,11 +3031,15 @@
         const rmKey = String(it.uid || (it.tc + "_" + Number(it.targetId)));
         let rightActionsHtml = "";
         if (!isTvMode) {
+          const plAssignBtnHtml = tabMode === "wishlist"
+            ? ('<button type="button" class="btn rm-entry-pl-btn" onclick="event.stopPropagation();openWishlistFolderAssignPopupClient(\\'' + escJs(it.uid) + '\\',\\'' + escJs(it.title) + '\\',\\'' + escJs(it.folderId || "") + '\\',' + (it.tc === "s" ? "true" : "false") + ')" title="In Playlist verschieben" aria-label="In Playlist verschieben">' + uiIcoClient("folder", "ui-ico-xs") + '</button>')
+            : '';
           const delActionHtml = tabMode === "wishlist"
             ? ('<button type="button" class="btn danger rm-entry-del-btn" onclick="deleteWishlistItemFromRightMenuClient(event,\\'' + escJs(it.uid) + '\\')" title="Aus Merkliste entfernen" aria-label="Aus Merkliste entfernen">' + uiIcoClient("trash", "ui-ico-xs") + '</button>')
             : ('<button type="button" class="btn danger rm-entry-del-btn" onclick="removeRecentViewedItem(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')" title="Aus Verlauf entfernen" aria-label="Aus Verlauf entfernen">' + uiIcoClient("x", "ui-ico-xs") + '</button>');
           rightActionsHtml =
             '<div style="display:flex;align-items:center;gap:5px;flex-shrink:0">' +
+              plAssignBtnHtml +
               '<button type="button" class="btn rm-entry-play-btn" onclick="event.stopPropagation();closeRightMenuOverlayClient(null,true);playInstantTrailerFromCard(event,\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ',\\'' + escJs(it.title) + '\\',\\'' + escJs(it.poster || "") + '\\')" title="Trailer direkt abspielen" aria-label="Trailer direkt abspielen">' + uiIcoClient("play", "ui-ico-xs") + '</button>' +
               delActionHtml +
             '</div>';
@@ -2917,9 +3078,10 @@
           window._rmLastFilteredItems = [];
           window._rmLastTabMode = tabMode;
           window._rmLastRenderedCount = 0;
-          return '<div style="padding:18px 12px;text-align:center;color:var(--text-muted);font-size:12px;background:var(--bg-elevated);border-radius:10px;border:1px dashed var(--border-subtle)">' +
+          return '<div class="rm-empty-state">' +
             (tabMode === "wishlist"
-              ? (isTelePortV1WatchlistAccessAllowedClient() ? 'Keine passenden Einträge in deiner Merkliste gefunden.' : '🔒 Richte dein TelePort-V1-Gerät ein oder logge dich ein, um deine Merkliste zu nutzen.')
+              ? ('<div style="margin-bottom:10px">' + (isTelePortV1WatchlistAccessAllowedClient() ? 'Noch keine passenden Titel in dieser Ansicht.' : 'Erstelle sofort eine lokale Playlist oder richte dein TelePort-V1-Gerät für Cloud-Sync ein.') + '</div>' +
+                 '<button type="button" class="btn blue" onclick="openPlaylistCreatorModalClient()">+ Playlist erstellen</button>')
               : 'Keine passenden Einträge unter „Zuletzt gesehen“ gefunden.') +
           '</div>';
         }
@@ -3086,63 +3248,92 @@
 
         const azLetters = ["ALL", ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ".split(""), "#"];
         const curLetter = String(state.rmLetter || "ALL").toUpperCase();
-        const showAzStrip = !isTvMode || Boolean(state.rmAzExpanded) || curLetter !== "ALL";
-        const azSectionHtml = isTvMode
-          ? (
-              '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-                '<button type="button" id="rmAzToggleBtn" class="btn rm-az-toggle-btn" style="padding:3px 8px;font-size:10.5px" onclick="toggleRightMenuAzStripClient()">' +
-                  'A–Z' + (curLetter !== "ALL" ? (' (' + esc(curLetter) + ')') : '') + (showAzStrip ? ' ▴' : ' ▾') +
-                '</button>' +
-              '</div>' +
-              (showAzStrip
-                ? '<div class="rm-az-strip">' +
-                    azLetters.map(ltr =>
-                      '<button type="button" data-rm-letter="' + esc(ltr) + '" class="rm-az-chip ' + (curLetter === ltr ? 'active' : '') + '" onclick="setRightMenuFilterFieldClient(\\'rmLetter\\',\\'' + ltr + '\\')">' + (ltr === "ALL" ? "Alle" : ltr) + '</button>'
-                    ).join("") +
-                  '</div>'
-                : '')
-            )
-          : (
-              '<div class="rm-az-strip">' +
-                azLetters.map(ltr =>
-                  '<button type="button" data-rm-letter="' + esc(ltr) + '" class="rm-az-chip ' + (curLetter === ltr ? 'active' : '') + '" onclick="setRightMenuFilterFieldClient(\\'rmLetter\\',\\'' + ltr + '\\')">' + (ltr === "ALL" ? "Alle" : ltr) + '</button>'
-                ).join("") +
-              '</div>'
-            );
+        const showAzStrip = Boolean(state.rmAzExpanded);
+        const hasQuery = Boolean(state.rmQuery && String(state.rmQuery).trim().length > 0);
+        const hasMinRating = Boolean(state.rmMinRating !== "" && state.rmMinRating !== undefined && state.rmMinRating !== null);
+        const hasMaxRating = Boolean(state.rmMaxRating !== "" && state.rmMaxRating !== undefined && state.rmMaxRating !== null);
+        const azStripHtml = showAzStrip
+          ? ('<div class="rm-az-strip" role="group" aria-label="Anfangsbuchstabe filtern">' +
+              azLetters.map(ltr =>
+                '<button type="button" data-rm-letter="' + esc(ltr) + '" class="rm-az-chip ' + (curLetter === ltr ? 'active' : '') + '" onclick="setRightMenuFilterFieldClient(\\'rmLetter\\',\\'' + ltr + '\\')">' + (ltr === "ALL" ? "Alle" : ltr) + '</button>'
+              ).join("") +
+            '</div>')
+          : '';
+
+        let playlistBarHtml = "";
+        if (isWishlist) {
+          const allWlItems = Array.isArray(state.cachedWishlistItems) ? state.cachedWishlistItems : [];
+          const foldersArr = Array.isArray(state.cachedWishlistFolders) ? state.cachedWishlistFolders : [];
+          const curWlFolder = String(state.wlFolder || "root");
+          const disabledSet = new Set(foldersArr.filter(f => f && f.enabled === false).map(f => f.id));
+          const enabledWl = allWlItems.filter(i => i && (!i.folderId || !disabledSet.has(i.folderId)));
+          const movCnt = enabledWl.filter(i => i.contentType === "movie" || i.folderId === "cat_movies").length;
+          const serCnt = enabledWl.filter(i => i.contentType === "series" || i.contentType === "episode").length;
+          const activeCustomFolder = foldersArr.find(f => f && String(f.id) === curWlFolder) || null;
+          playlistBarHtml =
+            '<div class="rm-playlist-bar" role="tablist" aria-label="Merkliste & Playlisten">' +
+              '<button type="button" id="rmPlChip_root" class="rm-pl-chip ' + (curWlFolder === "root" ? "active" : "") + '" onclick="selectUnifiedWishlistFolderClient(\\'root\\')">Alle <span class="rm-pl-chip-count">' + enabledWl.length + '</span></button>' +
+              '<button type="button" id="rmPlChip_movies" class="rm-pl-chip ' + (curWlFolder === "cat_movies" ? "active" : "") + '" onclick="selectUnifiedWishlistFolderClient(\\'cat_movies\\')">Filme <span class="rm-pl-chip-count">' + movCnt + '</span></button>' +
+              '<button type="button" id="rmPlChip_series" class="rm-pl-chip ' + (curWlFolder === "cat_series" ? "active" : "") + '" onclick="selectUnifiedWishlistFolderClient(\\'cat_series\\')">Serien <span class="rm-pl-chip-count">' + serCnt + '</span></button>' +
+              foldersArr.map((f) => {
+                if (!f || !f.id) return "";
+                const fCnt = allWlItems.filter(i => i && String(i.folderId || "") === String(f.id)).length;
+                const fIcon = f.icon ? (esc(f.icon) + " ") : "";
+                return '<button type="button" class="rm-pl-chip ' + (curWlFolder === String(f.id) ? "active" : "") + '" onclick="selectUnifiedWishlistFolderClient(\\'' + escJs(f.id) + '\\')">' + fIcon + esc(f.name) + ' <span class="rm-pl-chip-count">' + fCnt + '</span></button>';
+              }).join("") +
+              (activeCustomFolder
+                ? '<button type="button" id="rmPlEditActiveBtn" class="rm-pl-edit-inline" onclick="openPlaylistCreatorModalClient(\\'' + escJs(activeCustomFolder.id) + '\\')" title="Aktive Playlist bearbeiten">' + uiIcoClient("edit", "ui-ico-xs") + 'Bearbeiten</button>'
+                : '') +
+              '<button type="button" id="rmPlCreateBtn" class="rm-pl-chip is-add-btn" onclick="openPlaylistCreatorModalClient()" title="Neue Playlist mit wenigen Klicks erstellen">+ Playlist</button>' +
+            '</div>';
+        }
 
         tpMountSafeTemplateClient(subPanel,
           '<div class="sidebar-subpanel-top" style="flex-shrink:0">' +
             '<div class="sidebar-subpanel-title">' +
               uiIcoClient(isWishlist ? "bookmark" : "clock", "ui-ico-sm") +
-              '<span>' + (isWishlist ? 'Merkliste' : 'Zuletzt gesehen') + '</span>' +
+              '<span>' + (isWishlist ? 'Merkliste &amp; Playlisten' : 'Zuletzt gesehen') + '</span>' +
               '<span id="rmHeaderCountBadge" class="tv-elev-count-badge">' + items.length + ' / ' + totalRaw + '</span>' +
             '</div>' +
-            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+            '<div class="rm-subpanel-actions">' +
               (isWishlist
-                ? '<button type="button" id="rmSubFullViewBtn" class="btn blue" style="padding:3px 8px;font-size:10.5px" onclick="closeRightMenuOverlayClient(event,true);loadWishlist(\\'root\\')" title="Komplette Merkliste & Playlisten-Verwaltung im Hauptfenster öffnen">' + uiIcoClient("folder", "ui-ico-xs") + 'Vollansicht</button>'
-                : (totalRaw > 0 ? '<button type="button" id="rmSubClearRecentBtn" class="btn danger" style="padding:3px 8px;font-size:10.5px" onclick="clearAllRecentViewed()" title="Gesamten Verlauf leeren">' + uiIcoClient("trash", "ui-ico-xs") + 'Leeren</button>' : '')) +
-              '<button type="button" id="rmHeaderResetBtn" class="btn danger" style="padding:3px 8px;font-size:10.5px;display:' + (hasActiveFilter ? 'inline-flex' : 'none') + '" onclick="resetRightMenuFiltersClient()" title="Alle Sortierungen & Filter zurücksetzen">' + uiIcoClient("reset", "ui-ico-xs") + 'Reset</button>' +
+                ? '<button type="button" id="rmSubFullViewBtn" class="btn blue" onclick="closeRightMenuOverlayClient(event,true);loadWishlist(state.wlFolder || \\'root\\')" title="Komplette Merkliste & Playlisten-Verwaltung im Hauptfenster öffnen">' + uiIcoClient("folder", "ui-ico-xs") + 'Vollansicht</button>'
+                : (totalRaw > 0 ? '<button type="button" id="rmSubClearRecentBtn" class="btn danger" onclick="clearAllRecentViewed()" title="Gesamten Verlauf leeren">' + uiIcoClient("trash", "ui-ico-xs") + 'Leeren</button>' : '')) +
+              '<button type="button" id="rmHeaderResetBtn" class="btn danger" style="display:' + (hasActiveFilter ? 'inline-flex' : 'none') + '" onclick="resetRightMenuFiltersClient()" title="Alle Sortierungen & Filter zurücksetzen">' + uiIcoClient("reset", "ui-ico-xs") + 'Reset</button>' +
               '<button type="button" id="rmSubBackBtn" class="btn" onclick="closeRightMenuSubPanelClient(true)" title="Panel schließen (Pfeil rechts)">Übersicht<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>' +
             '</div>' +
           '</div>' +
+          playlistBarHtml +
           '<div class="rm-filter-panel">' +
-            '<div class="rm-filter-row">' +
-              '<select id="rmSortSelect" class="rm-ctrl-select" style="flex:1 1 175px" onchange="setRightMenuFilterFieldClient(\\'rmSort\\',this.value)" title="Sortierung wählen">' +
-                '<option value="added_desc"' + (state.rmSort === "added_desc" ? " selected" : "") + '>Hinzugefügt: Neueste zuerst</option>' +
-                '<option value="added_asc"' + (state.rmSort === "added_asc" ? " selected" : "") + '>Hinzugefügt: Älteste zuerst</option>' +
-                '<option value="rating_desc"' + (state.rmSort === "rating_desc" ? " selected" : "") + '>TMDb-Bewertung (Höchste)</option>' +
-                '<option value="rating_asc"' + (state.rmSort === "rating_asc" ? " selected" : "") + '>TMDb-Bewertung (Niedrigste)</option>' +
-                '<option value="year_desc"' + (state.rmSort === "year_desc" ? " selected" : "") + '>Erscheinungsjahr (Neueste)</option>' +
-                '<option value="year_asc"' + (state.rmSort === "year_asc" ? " selected" : "") + '>Erscheinungsjahr (Älteste)</option>' +
-                '<option value="title_asc"' + (state.rmSort === "title_asc" ? " selected" : "") + '>Alphabetisch (A–Z)</option>' +
-                '<option value="title_desc"' + (state.rmSort === "title_desc" ? " selected" : "") + '>Alphabetisch (Z–A)</option>' +
+            '<div class="rm-filter-search-row">' +
+              '<div class="rm-search-wrap">' +
+                '<svg class="ui-ico rm-search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
+                '<input id="rmQueryInput" type="search" inputmode="search" autocomplete="off" spellcheck="false" aria-label="Titel filtern" class="rm-ctrl-input ' + (hasQuery ? 'rm-ctrl-active' : '') + '" placeholder="Titel filtern…" value="' + esc(state.rmQuery || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmQuery\\',this.value,true)" onkeydown="if(event.key===\\'Escape\\'&&this.value){event.preventDefault();event.stopPropagation();clearRightMenuQueryClient(event);}" title="Einträge nach Titel durchsuchen (einfach lostippen)" />' +
+                '<button type="button" id="rmQueryClearBtn" class="rm-query-clear-btn" style="display:' + (hasQuery ? 'inline-flex' : 'none') + '" onclick="clearRightMenuQueryClient(event)" title="Suchtext löschen" aria-label="Suchtext löschen"><svg class="ui-ico" style="width:9.5px;height:9.5px;stroke-width:2.5" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
+              '</div>' +
+              '<button type="button" id="rmAzToggleBtn" class="btn rm-az-toggle-btn ' + (curLetter !== "ALL" ? 'is-active' : '') + '" aria-expanded="' + (showAzStrip ? 'true' : 'false') + '" onclick="toggleRightMenuAzStripClient()" title="A–Z Buchstabenfilter ein- oder ausblenden">' +
+                'A–Z' + (curLetter !== "ALL" ? (' · ' + esc(curLetter)) : '') + (showAzStrip ? ' ▴' : ' ▾') +
+              '</button>' +
+            '</div>' +
+            '<div class="rm-filter-grid-2">' +
+              '<select id="rmSortSelect" class="rm-ctrl-select ' + (state.rmSort && state.rmSort !== "added_desc" ? 'rm-ctrl-active' : '') + '" onchange="setRightMenuFilterFieldClient(\\'rmSort\\',this.value)" title="Sortierung wählen">' +
+                '<option value="added_desc"' + (state.rmSort === "added_desc" ? " selected" : "") + '>Hinzugefügt: Neueste</option>' +
+                '<option value="added_asc"' + (state.rmSort === "added_asc" ? " selected" : "") + '>Hinzugefügt: Älteste</option>' +
+                '<option value="rating_desc"' + (state.rmSort === "rating_desc" ? " selected" : "") + '>Bewertung: Höchste</option>' +
+                '<option value="rating_asc"' + (state.rmSort === "rating_asc" ? " selected" : "") + '>Bewertung: Niedrigste</option>' +
+                '<option value="year_desc"' + (state.rmSort === "year_desc" ? " selected" : "") + '>Jahr: Neueste</option>' +
+                '<option value="year_asc"' + (state.rmSort === "year_asc" ? " selected" : "") + '>Jahr: Älteste</option>' +
+                '<option value="title_asc"' + (state.rmSort === "title_asc" ? " selected" : "") + '>Titel: A–Z</option>' +
+                '<option value="title_desc"' + (state.rmSort === "title_desc" ? " selected" : "") + '>Titel: Z–A</option>' +
               '</select>' +
-              '<select id="rmTypeSelect" class="rm-ctrl-select" onchange="setRightMenuFilterFieldClient(\\'rmType\\',this.value)" title="Nach Film oder Serie filtern">' +
+              '<select id="rmTypeSelect" class="rm-ctrl-select ' + (state.rmType && state.rmType !== "all" ? 'rm-ctrl-active' : '') + '" onchange="setRightMenuFilterFieldClient(\\'rmType\\',this.value)" title="Nach Film oder Serie filtern">' +
                 '<option value="all"' + (state.rmType === "all" ? " selected" : "") + '>Alle Typen</option>' +
                 '<option value="m"' + (state.rmType === "m" ? " selected" : "") + '>Filme</option>' +
                 '<option value="s"' + (state.rmType === "s" ? " selected" : "") + '>Serien</option>' +
               '</select>' +
-              '<select id="rmFskSelect" class="rm-ctrl-select" onchange="setRightMenuFilterFieldClient(\\'rmFsk\\',this.value)" title="Nach FSK-Altersfreigabe filtern">' +
+            '</div>' +
+            '<div class="rm-filter-grid-3">' +
+              '<select id="rmFskSelect" class="rm-ctrl-select ' + (state.rmFsk && state.rmFsk !== "ALL" ? 'rm-ctrl-active' : '') + '" onchange="setRightMenuFilterFieldClient(\\'rmFsk\\',this.value)" title="Nach FSK-Altersfreigabe filtern">' +
                 '<option value="ALL"' + (state.rmFsk === "ALL" ? " selected" : "") + '>Alle FSK</option>' +
                 '<option value="0"' + (state.rmFsk === "0" ? " selected" : "") + '>FSK 0</option>' +
                 '<option value="6"' + (state.rmFsk === "6" ? " selected" : "") + '>FSK 6</option>' +
@@ -3151,32 +3342,29 @@
                 '<option value="18"' + (state.rmFsk === "18" ? " selected" : "") + '>FSK 18</option>' +
                 '<option value="?"' + (state.rmFsk === "?" ? " selected" : "") + '>FSK ?</option>' +
               '</select>' +
-            '</div>' +
-            '<div class="rm-filter-row">' +
-              '<div class="rm-time-filter-group">' +
-                '<select id="rmEraSelect" class="rm-ctrl-select ' + (hasActiveEra ? 'rm-ctrl-active' : (hasManualYear ? 'rm-ctrl-superseded' : '')) + '" onchange="setRightMenuFilterFieldClient(\\'rmEra\\',this.value)" title="' + (hasManualYear ? 'Epoche automatisch deaktiviert (manuelles Jahr aktiv) – Epoche wählen zum Umschalten' : 'Epoche / Jahrzehnt auswählen (deaktiviert manuelles Jahr automatisch)') + '">' +
-                  '<option value=""' + (!hasActiveEra ? " selected" : "") + '>Epoche (Alle)</option>' +
-                  eraCatalog.map(er => {
-                    const cnt = rawYears.filter(y => y >= er.min && y <= er.max).length;
-                    const suffix = cnt > 0 ? (" (" + cnt + ")") : "";
-                    return '<option value="' + esc(er.id) + '"' + (hasActiveEra && state.rmEra === er.id ? ' selected' : '') + '>' + esc(er.label) + suffix + '</option>';
-                  }).join("") +
-                '</select>' +
-                '<div class="rm-year-input-wrap">' +
-                  '<input id="rmYearInput" type="text" inputmode="numeric" maxlength="4" aria-label="Erscheinungsjahr"' + (isTvMode ? '' : ' list="rmAvailableYearsList"') + ' class="rm-ctrl-input ' + (hasManualYear ? 'rm-ctrl-active' : (hasActiveEra ? 'rm-ctrl-superseded' : '')) + '" style="width:82px;padding-right:22px" placeholder="od. Jahr..." value="' + esc(state.rmYear || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmYear\\',this.value,true)" onkeydown="if(event.key===\\'Escape\\'&&this.value){event.preventDefault();event.stopPropagation();clearRightMenuManualYearClient(event);}" title="Exaktes Erscheinungsjahr eingeben (z. B. 2024 – deaktiviert Epoche automatisch)" />' +
-                  '<button type="button" id="rmYearClearBtn" class="rm-year-clear-btn" style="display:' + (hasManualYear ? 'inline-flex' : 'none') + '" onclick="clearRightMenuManualYearClient(event)" title="Manuelles Jahr löschen" aria-label="Manuelles Jahr löschen"><svg class="ui-ico" style="width:9.5px;height:9.5px;stroke-width:2.5" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
-                '</div>' +
+              '<select id="rmEraSelect" class="rm-ctrl-select ' + (hasActiveEra ? 'rm-ctrl-active' : (hasManualYear ? 'rm-ctrl-superseded' : '')) + '" onchange="setRightMenuFilterFieldClient(\\'rmEra\\',this.value)" title="' + (hasManualYear ? 'Epoche automatisch deaktiviert (manuelles Jahr aktiv) – Epoche wählen zum Umschalten' : 'Epoche / Jahrzehnt auswählen (deaktiviert manuelles Jahr automatisch)') + '">' +
+                '<option value=""' + (!hasActiveEra ? " selected" : "") + '>Epoche (Alle)</option>' +
+                eraCatalog.map(er => {
+                  const cnt = rawYears.filter(y => y >= er.min && y <= er.max).length;
+                  const suffix = cnt > 0 ? (" (" + cnt + ")") : "";
+                  return '<option value="' + esc(er.id) + '"' + (hasActiveEra && state.rmEra === er.id ? ' selected' : '') + '>' + esc(er.label) + suffix + '</option>';
+                }).join("") +
+              '</select>' +
+              '<div class="rm-year-input-wrap">' +
+                '<input id="rmYearInput" type="text" inputmode="numeric" maxlength="4" aria-label="Erscheinungsjahr"' + (isTvMode ? '' : ' list="rmAvailableYearsList"') + ' class="rm-ctrl-input ' + (hasManualYear ? 'rm-ctrl-active' : (hasActiveEra ? 'rm-ctrl-superseded' : '')) + '" placeholder="Jahr…" value="' + esc(state.rmYear || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmYear\\',this.value,true)" onkeydown="if(event.key===\\'Escape\\'&&this.value){event.preventDefault();event.stopPropagation();clearRightMenuManualYearClient(event);}" title="Exaktes Erscheinungsjahr eingeben (z. B. 2024 – deaktiviert Epoche automatisch)" />' +
+                '<button type="button" id="rmYearClearBtn" class="rm-year-clear-btn" style="display:' + (hasManualYear ? 'inline-flex' : 'none') + '" onclick="clearRightMenuManualYearClient(event)" title="Manuelles Jahr löschen" aria-label="Manuelles Jahr löschen"><svg class="ui-ico" style="width:9.5px;height:9.5px;stroke-width:2.5" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
                 (isTvMode ? '' : ('<datalist id="rmAvailableYearsList">' + availableYears.map(y => '<option value="' + y + '"></option>').join("") + '</datalist>')) +
               '</div>' +
-              '<div style="display:inline-flex;align-items:center;gap:4px;background:var(--bg-elevated);padding:2px 6px;border-radius:7px;border:1px solid rgba(148,163,184,0.22)">' +
-                '<span style="font-size:10.5px;color:#fbbf24;font-weight:800">★</span>' +
-                '<input id="rmMinRatingInput" type="number" aria-label="Mindest-Bewertung" class="rm-ctrl-input" style="width:48px;padding:2px 4px;border:none;background:transparent" min="0" max="10" step="0.5" placeholder="Min" value="' + esc(state.rmMinRating !== undefined && state.rmMinRating !== null ? String(state.rmMinRating) : "") + '" oninput="setRightMenuFilterFieldClient(\\'rmMinRating\\',this.value,true)" title="Mindest-Bewertung (0.0 – 10.0)" />' +
-                '<span style="font-size:10px;color:var(--muted)">–</span>' +
-                '<input id="rmMaxRatingInput" type="number" aria-label="Maximal-Bewertung" class="rm-ctrl-input" style="width:48px;padding:2px 4px;border:none;background:transparent" min="0" max="10" step="0.5" placeholder="Max" value="' + esc(state.rmMaxRating !== undefined && state.rmMaxRating !== null ? String(state.rmMaxRating) : "") + '" oninput="setRightMenuFilterFieldClient(\\'rmMaxRating\\',this.value,true)" title="Maximal-Bewertung (0.0 – 10.0)" />' +
-              '</div>' +
-              '<input id="rmQueryInput" type="search" inputmode="search" autocomplete="off" aria-label="Titel filtern" class="rm-ctrl-input" style="flex:1 1 110px;min-width:95px" placeholder="Titel filtern..." value="' + esc(state.rmQuery || "") + '" oninput="setRightMenuFilterFieldClient(\\'rmQuery\\',this.value,true)" onkeydown="if(event.key===\\'Escape\\'&&this.value){event.preventDefault();event.stopPropagation();this.value=\\'\\';setRightMenuFilterFieldClient(\\'rmQuery\\',\\'\\',true);}" title="Einträge nach Titel durchsuchen" />' +
             '</div>' +
-            azSectionHtml +
+            '<div class="rm-rating-row">' +
+              '<span class="rm-rating-label"><span class="rm-rating-star" aria-hidden="true">★</span>Bewertung</span>' +
+              '<div class="rm-rating-inputs">' +
+                '<input id="rmMinRatingInput" type="text" inputmode="decimal" maxlength="4" aria-label="Mindest-Bewertung" class="rm-ctrl-input rm-rating-input ' + (hasMinRating ? 'rm-ctrl-active' : '') + '" placeholder="Min" value="' + esc(hasMinRating ? String(state.rmMinRating) : "") + '" oninput="setRightMenuFilterFieldClient(\\'rmMinRating\\',this.value,true)" onkeydown="if(event.key===\\'Escape\\'&&this.value){event.preventDefault();event.stopPropagation();this.value=\\'\\';setRightMenuFilterFieldClient(\\'rmMinRating\\',\\'\\',true);}" title="Mindest-Bewertung (0.0 – 10.0)" />' +
+                '<span class="rm-rating-sep" aria-hidden="true">–</span>' +
+                '<input id="rmMaxRatingInput" type="text" inputmode="decimal" maxlength="4" aria-label="Maximal-Bewertung" class="rm-ctrl-input rm-rating-input ' + (hasMaxRating ? 'rm-ctrl-active' : '') + '" placeholder="Max" value="' + esc(hasMaxRating ? String(state.rmMaxRating) : "") + '" oninput="setRightMenuFilterFieldClient(\\'rmMaxRating\\',this.value,true)" onkeydown="if(event.key===\\'Escape\\'&&this.value){event.preventDefault();event.stopPropagation();this.value=\\'\\';setRightMenuFilterFieldClient(\\'rmMaxRating\\',\\'\\',true);}" title="Maximal-Bewertung (0.0 – 10.0)" />' +
+              '</div>' +
+            '</div>' +
+            azStripHtml +
           '</div>' +
           '<div id="rmEntriesScrollMount" class="rm-entries-scroll">' +
             buildRightMenuEntriesHtmlClient(items, tabMode) +

@@ -2069,7 +2069,7 @@
           return;
         }
 
-        // In Filter-Inputs des rechten Menüs beendet Enter/OK sauber die Texteingabe, damit D-Pad/Pfeiltasten direkt wieder navigieren!
+        // In Filter-Inputs des rechten Menüs beendet Enter/OK sauber die Texteingabe und springt bei Treffern im Suchfeld direkt zum ersten Eintrag!
         if (
           isConfirmSelectKeyClient(ev) &&
           isTypingInInput &&
@@ -2079,8 +2079,11 @@
         ) {
           ev.preventDefault();
           if (!ev.repeat) {
+            const firstMatchCard = activeEl.id === "rmQueryInput"
+              ? document.querySelector("#rmEntriesScrollMount .rm-entry-card")
+              : null;
             activeEl.blur();
-            setSpatialFocus(activeEl, false);
+            setSpatialFocus(firstMatchCard || activeEl, Boolean(firstMatchCard), "down");
           }
           return;
         }
@@ -2138,7 +2141,7 @@
           return;
         }
 
-        // Type-to-Search: Sobald auf der Tastatur ein Buchstabe/Zahl getippt wird, startet automatisch die Suche!
+        // Type-to-Search: Sobald auf der Tastatur ein Buchstabe/Zahl getippt wird, startet automatisch die Suche (im offenen rechten Untermenü direkt in #rmQueryInput)!
         if (!isTypingInInput && !ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key.length === 1 && /[a-zA-Z0-9äöüÄÖÜß]/.test(ev.key)) {
           const modalOpen = Boolean(document.getElementById("modalRoot")?.firstElementChild);
           const blockingOverlayOpen = Boolean(getTopBlockingModalOverlayClient());
@@ -2149,8 +2152,15 @@
             !elevForType.classList.contains("is-dismissed") &&
             (elevForType.classList.contains("has-subpanel") || elevForType.classList.contains("is-visible") || elevForType.classList.contains("is-hover-expanded"))
           );
+          const rmSubOpen = Boolean(rmOpen && elevForType && elevForType.classList.contains("has-subpanel"));
           const genreOverlayOpenType = Boolean(document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open"));
-          if (
+          if (rmSubOpen && !modalOpen && !blockingOverlayOpen && !fgCinemaOpen && !state.sidebarOpen) {
+            const rmQ = document.getElementById("rmQueryInput");
+            if (rmQ) {
+              setSpatialFocus(rmQ, false);
+              rmQ.focus();
+            }
+          } else if (
             !modalOpen &&
             !blockingOverlayOpen &&
             !fgCinemaOpen &&

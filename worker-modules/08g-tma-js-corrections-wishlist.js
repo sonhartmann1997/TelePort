@@ -1601,88 +1601,293 @@
       }
 
       let wishlistFolderMutationInFlight = false;
+      const TP_LOCAL_PLAYLISTS_PREFIX = "tp_playlists_v1_";
+      const TP_PL_CREATOR_PRESETS = [
+        { icon: "🎬", name: "Filmabend" },
+        { icon: "🍿", name: "Wochenende" },
+        { icon: "🔥", name: "Favoriten" },
+        { icon: "👨‍👩‍👧", name: "Familie" },
+        { icon: "📺", name: "Binge-Serien" },
+        { icon: "✨", name: "Klassiker" }
+      ];
+      const TP_PL_CREATOR_ICONS = ["🎬", "🍿", "🔥", "⭐", "📺", "👨‍👩‍👧", "🚀", "🌙"];
+      let _tpPlCreatorDraft = null;
 
-      async function moveWishlistItemToFolderClient(uid, targetFolderId) {
-        if (!state.isAuthenticated || !uid || wishlistFolderMutationInFlight) return;
-        const isZeroWorkerOffline = Boolean(
-          window._tpLastWorkerOffline ||
-          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
-          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
-        );
-        if (isZeroWorkerOffline) {
-          showHudToast("⚠️ Ordner-Zuweisung erfordert eine aktive Server-Verbindung.");
-          return;
-        }
-        wishlistFolderMutationInFlight = true;
-        try {
-          const r = await apiFetchJson(API_BASE + "/wishlist", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ chatId, action: "move_item_folder", uid, targetFolderId })
-          });
-          if (!r || !r.ok) {
-            showHudToast("⚠️ " + (r?.error || "Konnte Eintrag nicht verschieben."));
-            return;
+      function getLocalPlaylistsStorageKeyClient() {
+        const cleanCid = String(chatId || "").trim().replace(/[^a-zA-Z0-9_-]/g, "");
+        return TP_LOCAL_PLAYLISTS_PREFIX + (cleanCid || "local");
+      }
+
+      function normalizeCanonicalPlaylistItemIdClient(rawUid, isSerHint = false) {
+        const s = String(rawUid || "").trim();
+        if (!s) return "";
+        if (typeof toCanonicalMediaIdClient === "function") {
+          if (s.startsWith("m_") || s.startsWith("tv_") || s.startsWith("s_")) {
+            return toCanonicalMediaIdClient(s);
           }
-          const folders = Array.isArray(state.cachedWishlistFolders) ? state.cachedWishlistFolders : [];
-          const fObj = folders.find(f => String(f.id) === String(r.folderId));
-          showHudToast("📁 Verschoben nach: " + (fObj ? fObj.name : "Standard-Merkliste"));
-          closeSubModalOverlayClient();
-          if (Array.isArray(state.cachedWishlistItems)) {
-            const nextItems = state.cachedWishlistItems.slice();
-            const idx = nextItems.findIndex(i => i && String(i.uid) === String(uid));
-            if (idx !== -1) {
-              const nextUid = String(r.uid || uid);
-              const nextFolder = r.folderId || targetFolderId;
-              const movedItem = { ...nextItems[idx], uid: nextUid, folderId: nextFolder };
-              const dupIdx = nextItems.findIndex((i, iIdx) => iIdx !== idx && i && String(i.uid) === nextUid);
-              if (dupIdx !== -1) {
-                nextItems[dupIdx] = movedItem;
-                nextItems.splice(idx, 1);
-              } else {
-                nextItems[idx] = movedItem;
-              }
-              commitLocalWishlistCacheMutationClient(nextItems, folders);
-              return;
+          if (/^[0-9]+$/.test(s)) {
+            return toCanonicalMediaIdClient(isSerHint ? "s" : "m", s);
+          }
+        }
+        if (s.startsWith("s_")) return "tv_" + s.slice(2);
+        return s;
+      }
+
+      function loadLocalPlaylistsStoreClient() {
+        try {
+          const raw = localStorage.getItem(getLocalPlaylistsStorageKeyClient());
+          if (!raw) return { playlists: [] };
+          const parsed = JSON.parse(raw);
+          if (!parsed || !Array.isArray(parsed.playlists)) return { playlists: [] };
+          const cleaned = parsed.playlists
+            .filter(p => p && typeof p.id === "string" && typeof p.name === "string" && p.name.trim())
+            .map(p => ({
+              id: String(p.id),
+              name: String(p.name).trim().slice(0, 48),
+              icon: String(p.icon || "🎬").slice(0, 6),
+              type: "playlist",
+              isJsonPlaylist: true,
+              enabled: p.enabled !== false,
+              createdAt: Number(p.createdAt || Date.now()),
+              itemIds: Array.isArray(p.itemIds)
+                ? Array.from(new Set(p.itemIds.map(x => normalizeCanonicalPlaylistItemIdClient(x)).filter(Boolean)))
+                : []
+            }));
+          return { playlists: cleaned };
+        } catch (_e) {
+          return { playlists: [] };
+        }
+      }
+
+      function saveLocalPlaylistsStoreClient(store) {
+        try {
+          const list = store && Array.isArray(store.playlists) ? store.playlists : [];
+          const sanitized = list.map(p => ({
+            id: String(p.id),
+            name: String(p.name || "Playlist").trim().slice(0, 48),
+            icon: String(p.icon || "🎬").slice(0, 6),
+            enabled: p.enabled !== false,
+            createdAt: Number(p.createdAt || Date.now()),
+            itemIds: Array.isArray(p.itemIds)
+              ? Array.from(new Set(p.itemIds.map(x => normalizeCanonicalPlaylistItemIdClient(x)).filter(Boolean)))
+              : []
+          }));
+          localStorage.setItem(getLocalPlaylistsStorageKeyClient(), JSON.stringify({ playlists: sanitized }));
+        } catch (_e) {}
+      }
+
+      function resolveCatalogMetaByCanonicalIdClient(canonId) {
+        const cleanId = normalizeCanonicalPlaylistItemIdClient(canonId);
+        if (!cleanId) return null;
+        const isTv = cleanId.startsWith("tv_");
+        const numId = Number(cleanId.replace(/^(?:m_|tv_|s_)/, "")) || 0;
+        if (!numId) return null;
+        const existing = (Array.isArray(state.cachedWishlistItems) ? state.cachedWishlistItems : []).find(it => {
+          if (!it) return false;
+          const itCanon = normalizeCanonicalPlaylistItemIdClient(it.media_id || it.uid || ((it.contentType === "series" ? "tv_" : "m_") + it.tmdbId));
+          return itCanon === cleanId;
+        });
+        if (existing) return existing;
+        const pools = [];
+        if (state.activeDetails && Number(state.activeDetails.id) === numId) {
+          const adTv = state.activeDetails.typeCode === "s";
+          if (adTv === isTv) pools.push(state.activeDetails);
+        }
+        if (Array.isArray(recentViewedList)) pools.push(...recentViewedList);
+        if (Array.isArray(state.items)) pools.push(...state.items);
+        if (Array.isArray(state.heroSlides)) pools.push(...state.heroSlides);
+        if (Array.isArray(state.lastRenderedItems)) pools.push(...state.lastRenderedItems);
+        if (window.TelePortCatalog && typeof window.TelePortCatalog.getCatalogItem === "function") {
+          try {
+            const direct = window.TelePortCatalog.getCatalogItem(cleanId);
+            if (direct) pools.push(direct);
+          } catch (_e) {}
+        }
+        if (!pools.length && window.TelePortCatalog && typeof window.TelePortCatalog.getAllCatalogItems === "function") {
+          try {
+            const catAll = window.TelePortCatalog.getAllCatalogItems();
+            if (Array.isArray(catAll)) pools.push(...catAll);
+          } catch (_e) {}
+        }
+        for (let i = 0; i < pools.length; i++) {
+          const c = pools[i];
+          if (!c) continue;
+          const cId = Number(c.tmdbId || c.tmdb_id || c.id || 0);
+          if (cId !== numId) continue;
+          const cIsTv = Boolean(c.contentType === "series" || c.media_type === "tv" || c.media_type === "series" || c.mediaType === "tv" || c.mediaType === "series" || c.type === "s" || c.type === "series" || c.typeCode === "s");
+          if (cIsTv !== isTv) continue;
+          const yrRaw = String(c.year || c.release_year || c.release_date || c.first_air_date || c.releaseDate || "").slice(0, 4);
+          return {
+            uid: cleanId,
+            media_id: cleanId,
+            contentType: isTv ? "series" : "movie",
+            tmdbId: numId,
+            title: String(c.title || c.name || ("Titel #" + numId)),
+            year: /^[0-9]{4}$/.test(yrRaw) ? yrRaw : "K. A.",
+            fsk: String(c.fsk || ""),
+            rating: Number(c.vote_average || c.rating || 0) || 0,
+            vote_average: Number(c.vote_average || c.rating || 0) || 0,
+            poster_path: String(c.poster_path || ""),
+            poster: String(c.poster || c.poster_path || ""),
+            addedAt: Number(c.addedAt || Date.now())
+          };
+        }
+        return null;
+      }
+
+      function mergeLocalPlaylistsIntoStateClient() {
+        const store = loadLocalPlaylistsStoreClient();
+        const existingFolders = Array.isArray(state.cachedWishlistFolders) ? state.cachedWishlistFolders : [];
+        const byId = new Map();
+        for (let i = 0; i < existingFolders.length; i++) {
+          const f = existingFolders[i];
+          if (f && f.id) byId.set(String(f.id), { ...f });
+        }
+        for (let i = 0; i < store.playlists.length; i++) {
+          const lp = store.playlists[i];
+          if (!lp || !lp.id) continue;
+          const prev = byId.get(String(lp.id)) || {};
+          byId.set(String(lp.id), {
+            ...prev,
+            id: String(lp.id),
+            name: lp.name,
+            icon: lp.icon || prev.icon || "🎬",
+            type: "playlist",
+            isJsonPlaylist: true,
+            enabled: lp.enabled !== false,
+            createdAt: lp.createdAt || prev.createdAt || Date.now(),
+            itemIds: lp.itemIds
+          });
+        }
+        const mergedFolders = Array.from(byId.values());
+        state.cachedWishlistFolders = mergedFolders;
+
+        const itemToFolder = new Map();
+        for (let i = 0; i < store.playlists.length; i++) {
+          const lp = store.playlists[i];
+          const ids = Array.isArray(lp.itemIds) ? lp.itemIds : [];
+          for (let j = 0; j < ids.length; j++) {
+            itemToFolder.set(ids[j], lp.id);
+          }
+        }
+        const curItems = Array.isArray(state.cachedWishlistItems) ? state.cachedWishlistItems.slice() : [];
+        const presentIds = new Set();
+        for (let i = 0; i < curItems.length; i++) {
+          const it = curItems[i];
+          if (!it) continue;
+          const isSer = it.contentType === "series" || it.contentType === "episode" || it.type === "s";
+          const canon = normalizeCanonicalPlaylistItemIdClient(it.media_id || it.uid || ((isSer ? "tv_" : "m_") + (it.tmdbId || it.id || "")), isSer);
+          if (canon) {
+            presentIds.add(canon);
+            const assignedFolder = itemToFolder.get(canon);
+            if (assignedFolder) {
+              it.folderId = assignedFolder;
+            } else if (it.folderId && !byId.has(String(it.folderId)) && it.folderId !== "cat_movies" && it.folderId !== "cat_series") {
+              it.folderId = isSer ? "cat_series" : "cat_movies";
             }
           }
-          invalidateClientWishlistCache();
-          loadWishlist(state.wlFolder, true);
-        } catch (err) {
-          showHudToast("⚠️ " + (err?.message || "Konnte Eintrag nicht verschieben."));
-        } finally {
-          wishlistFolderMutationInFlight = false;
+        }
+        // Hydrate any playlist-assigned catalog items that are present locally (e.g. preview/offline)
+        itemToFolder.forEach((folderId, canonId) => {
+          if (presentIds.has(canonId)) return;
+          const resolved = resolveCatalogMetaByCanonicalIdClient(canonId);
+          if (resolved) {
+            resolved.folderId = folderId;
+            curItems.unshift(resolved);
+            presentIds.add(canonId);
+          }
+        });
+        state.cachedWishlistItems = curItems;
+        return mergedFolders;
+      }
+      window.mergeLocalPlaylistsIntoStateClient = mergeLocalPlaylistsIntoStateClient;
+
+      function refreshUnifiedWishlistViewsClient() {
+        mergeLocalPlaylistsIntoStateClient();
+        if (typeof syncRightMenuBadgesClient === "function") {
+          syncRightMenuBadgesClient();
+        }
+        if (state.rightMenuTab === "wishlist" && typeof renderRightMenuSubPanelContentClient === "function") {
+          renderRightMenuSubPanelContentClient(false);
+        }
+        if (state.currentView === "wishlist" && typeof renderWishlistViewDomOnly === "function") {
+          renderWishlistViewDomOnly();
+        }
+      }
+
+      async function moveWishlistItemToFolderClient(uid, targetFolderId) {
+        if (!uid || wishlistFolderMutationInFlight) return;
+        const cleanTarget = String(targetFolderId || "cat_movies");
+        const matched = (Array.isArray(state.cachedWishlistItems) ? state.cachedWishlistItems : []).find(
+          i => i && (String(i.uid) === String(uid) || String(i.media_id) === String(uid))
+        );
+        const isSerHint = Boolean(matched && (matched.contentType === "series" || matched.contentType === "episode"));
+        const canonId = normalizeCanonicalPlaylistItemIdClient(matched ? (matched.media_id || matched.uid) : uid, isSerHint);
+
+        // 1. Sofort lokal im Zero-Knowledge-Store speichern (funktioniert sofort, offline & auf Fire TV)
+        const store = loadLocalPlaylistsStoreClient();
+        for (let i = 0; i < store.playlists.length; i++) {
+          const p = store.playlists[i];
+          p.itemIds = (Array.isArray(p.itemIds) ? p.itemIds : []).filter(x => x !== canonId);
+          if (String(p.id) === cleanTarget && canonId) {
+            p.itemIds.push(canonId);
+          }
+        }
+        saveLocalPlaylistsStoreClient(store);
+
+        if (Array.isArray(state.cachedWishlistItems) && matched) {
+          matched.folderId = cleanTarget;
+        }
+        const folders = mergeLocalPlaylistsIntoStateClient();
+        const fObj = folders.find(f => String(f.id) === cleanTarget);
+        showHudToast("📁 Zugewiesen: " + (fObj ? ((fObj.icon ? fObj.icon + " " : "") + fObj.name) : "Standard-Merkliste"));
+        closeSubModalOverlayClient();
+        refreshUnifiedWishlistViewsClient();
+
+        // 2. Best-Effort Server-Sync wenn eingeloggt & online
+        if (state.isAuthenticated && !isWishlistFolderWorkerOfflineClient()) {
+          wishlistFolderMutationInFlight = true;
+          try {
+            await apiFetchJson(API_BASE + "/wishlist", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ chatId, action: "move_item_folder", uid, targetFolderId: cleanTarget })
+            }).catch(() => null);
+          } finally {
+            wishlistFolderMutationInFlight = false;
+          }
         }
       }
 
       function openWishlistFolderAssignPopupClient(uid, title, currentFolderId, isSer) {
-        const folders = state.cachedWishlistFolders || [];
+        const folders = mergeLocalPlaylistsIntoStateClient();
         const mount = ensureSubModalMountClient();
         const defaultCat = isSer ? "cat_series" : "cat_movies";
         const curFolder = currentFolderId || defaultCat;
+        const canonUid = normalizeCanonicalPlaylistItemIdClient(uid, Boolean(isSer));
         tpMountSafeTemplateClient(mount, '<div class="submodal-backdrop" onclick="if(event.target===this)closeSubModalOverlayClient()">' +
             '<div class="submodal-box" role="dialog" aria-modal="true" aria-label="Playlist oder Ordner zuweisen" style="max-width:440px">' +
               '<div class="tp-overlay-header">' +
-                '<div class="tp-overlay-title ui-inline" style="color:#38bdf8">' + uiIcoClient("folder", "ui-ico-sm") + '<span>Playlist / Ordner zuweisen</span></div>' +
+                '<div class="tp-overlay-title ui-inline" style="color:#38bdf8">' + uiIcoClient("folder", "ui-ico-sm") + '<span>In Playlist einordnen</span></div>' +
                 '<button type="button" class="btn close-slate tp-close-btn" onclick="closeSubModalOverlayClient()" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
               '</div>' +
-              '<div style="font-size:12px;color:var(--muted);margin-bottom:10px">Wähle den Ziel-Ordner für <b style="color:var(--text)">' + esc(title) + '</b>:</div>' +
+              '<div style="font-size:12px;color:var(--muted);margin-bottom:10px">Wähle eine Playlist für <b style="color:var(--text)">' + esc(title) + '</b>:</div>' +
               '<div style="display:flex;flex-direction:column;gap:6px;max-height:280px;overflow-y:auto;margin-bottom:12px">' +
-                '<button type="button" class="btn ' + ((curFolder === "cat_movies" || curFolder === "cat_series" || !curFolder) ? "blue" : "") + '" style="justify-content:space-between;padding:8px 12px" onclick="moveWishlistItemToFolderClient(\\'' + escJs(uid) + '\\',\\'' + defaultCat + '\\')">' +
+                '<button type="button" class="btn ' + ((curFolder === "cat_movies" || curFolder === "cat_series" || !curFolder) ? "blue" : "") + '" style="justify-content:space-between;padding:9px 12px" onclick="moveWishlistItemToFolderClient(\\'' + escJs(uid) + '\\',\\'' + defaultCat + '\\')">' +
                   '<span>' + (isSer ? '📺 Standard (Serien)' : '🎬 Standard (Filme)') + '</span>' +
                   '<span>' + ((curFolder === "cat_movies" || curFolder === "cat_series" || !curFolder) ? "✓ Aktiv" : "Wählen") + '</span>' +
                 '</button>' +
                 folders.map(f => {
                   const isAct = curFolder === f.id;
-                  const fIcon = (f.type === "playlist" || f.isJsonPlaylist) ? "🎵" : "📁";
-                  return '<button type="button" class="btn ' + (isAct ? "blue" : "") + '" style="justify-content:space-between;padding:8px 12px" onclick="moveWishlistItemToFolderClient(\\'' + escJs(uid) + '\\',\\'' + escJs(f.id) + '\\')">' +
-                    '<span>' + fIcon + ' ' + esc(f.name) + '</span>' +
+                  const fIcon = f.icon || ((f.type === "playlist" || f.isJsonPlaylist) ? "🎵" : "📁");
+                  return '<button type="button" class="btn ' + (isAct ? "blue" : "") + '" style="justify-content:space-between;padding:9px 12px" onclick="moveWishlistItemToFolderClient(\\'' + escJs(uid) + '\\',\\'' + escJs(f.id) + '\\')">' +
+                    '<span>' + esc(fIcon) + ' ' + esc(f.name) + '</span>' +
                     '<span>' + (isAct ? "✓ Aktiv" : "Wählen") + '</span>' +
                   '</button>';
                 }).join("") +
               '</div>' +
               '<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
-                '<button type="button" class="btn" onclick="closeSubModalOverlayClient();createNewFolderPrompt(true)">➕ Neue Playlist anlegen</button>' +
+                '<button type="button" class="btn blue" onclick="closeSubModalOverlayClient();openPlaylistCreatorModalClient(null,{preselectMediaId:\\'' + escJs(canonUid) + '\\'})">➕ Neue Playlist</button>' +
                 '<button type="button" class="btn close-slate" onclick="closeSubModalOverlayClient()">Schließen</button>' +
               '</div>' +
             '</div>' +
@@ -1698,6 +1903,402 @@
           if (initFocus) setTimeout(() => { if (initFocus.isConnected && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(initFocus, false); }, 20);
         }
       }
+
+      async function openDetailPlaylistAssignClient(type, id) {
+        const normType = (type === "s" || type === "tv" || type === "series") ? "s" : "m";
+        const canonId = normalizeCanonicalPlaylistItemIdClient((normType === "s" ? "tv_" : "m_") + String(id || ""), normType === "s");
+        const title = String((state.activeDetails && Number(state.activeDetails.id) === Number(id) && state.activeDetails.title) || ("Titel #" + id));
+        const folders = mergeLocalPlaylistsIntoStateClient();
+        const existing = (Array.isArray(state.cachedWishlistItems) ? state.cachedWishlistItems : []).find(
+          it => it && normalizeCanonicalPlaylistItemIdClient(it.media_id || it.uid) === canonId
+        );
+        if (!existing) {
+          const resolved = resolveCatalogMetaByCanonicalIdClient(canonId);
+          if (resolved) {
+            state.cachedWishlistItems = [resolved].concat(Array.isArray(state.cachedWishlistItems) ? state.cachedWishlistItems : []);
+          }
+          if (typeof isTelePortV1WatchlistAccessAllowedClient === "function" && isTelePortV1WatchlistAccessAllowedClient() && typeof toggleWishlistItem === "function") {
+            const alreadySaved = typeof isMediaSavedInWatchlistClient === "function" ? isMediaSavedInWatchlistClient(normType, id) : false;
+            if (!alreadySaved) {
+              await toggleWishlistItem(normType, id);
+            }
+          }
+        }
+        if (!folders.length) {
+          openPlaylistCreatorModalClient(null, { preselectMediaId: canonId });
+          return;
+        }
+        openWishlistFolderAssignPopupClient(canonId, title, existing ? existing.folderId : "", normType === "s");
+      }
+      window.openDetailPlaylistAssignClient = openDetailPlaylistAssignClient;
+
+      function getPlaylistCreatorCandidatesClient(extraSelectedIds) {
+        const byCanon = new Map();
+        const pushCand = (raw, sourceTag) => {
+          if (!raw) return;
+          const isEp = raw.contentType === "episode";
+          const isSer = Boolean(raw.contentType === "series" || isEp || raw.media_type === "tv" || raw.type === "s" || raw.typeCode === "s");
+          const numId = Number(isEp ? raw.seriesId : (raw.tmdbId || raw.tmdb_id || raw.id || 0));
+          if (!numId) return;
+          const canonId = (isSer ? "tv_" : "m_") + String(numId);
+          if (byCanon.has(canonId)) return;
+          if (typeof window.isMediaAllowedByActiveProfileClient === "function") {
+            if (!window.isMediaAllowedByActiveProfileClient(raw, isSer ? "s" : "m", numId)) return;
+          }
+          const yrRaw = String(raw.year || raw.release_date || raw.first_air_date || raw.releaseDate || "").slice(0, 4);
+          byCanon.set(canonId, {
+            canonId,
+            tmdbId: numId,
+            isSer,
+            title: String(raw.title || raw.name || ("Titel #" + numId)),
+            year: /^[0-9]{4}$/.test(yrRaw) ? yrRaw : "",
+            rating: Number(raw.vote_average || raw.rating || 0) || 0,
+            poster: String(raw.poster || raw.poster_path || ""),
+            sourceTag
+          });
+        };
+        if (Array.isArray(extraSelectedIds)) {
+          for (let i = 0; i < extraSelectedIds.length; i++) {
+            const meta = resolveCatalogMetaByCanonicalIdClient(extraSelectedIds[i]);
+            if (meta) pushCand(meta, "Merkliste");
+          }
+        }
+        const wlItems = getProfileSafeWishlistItemsClient();
+        for (let i = 0; i < wlItems.length; i++) pushCand(wlItems[i], "Merkliste");
+        if (Array.isArray(recentViewedList)) {
+          for (let i = 0; i < recentViewedList.length; i++) pushCand(recentViewedList[i], "Zuletzt");
+        }
+        if (Array.isArray(state.items)) {
+          for (let i = 0; i < state.items.length && byCanon.size < 45; i++) {
+            pushCand(state.items[i], "Katalog");
+          }
+        }
+        if (Array.isArray(state.heroSlides)) {
+          for (let i = 0; i < state.heroSlides.length && byCanon.size < 45; i++) {
+            pushCand(state.heroSlides[i], "Highlight");
+          }
+        }
+        if (Array.isArray(state.lastRenderedItems)) {
+          for (let i = 0; i < state.lastRenderedItems.length && byCanon.size < 45; i++) {
+            pushCand(state.lastRenderedItems[i], "Katalog");
+          }
+        }
+        if (byCanon.size < 35 && window.TelePortCatalog && typeof window.TelePortCatalog.getAllCatalogItems === "function") {
+          try {
+            const catItems = window.TelePortCatalog.getAllCatalogItems();
+            if (Array.isArray(catItems)) {
+              for (let i = 0; i < catItems.length && byCanon.size < 45; i++) {
+                pushCand(catItems[i], "Katalog");
+              }
+            }
+          } catch (_e) {}
+        }
+        return Array.from(byCanon.values());
+      }
+
+      function renderPlaylistCreatorPickListOnlyClient() {
+        const draft = _tpPlCreatorDraft;
+        const listEl = document.getElementById("tpPlCreatorPickList");
+        const cntEl = document.getElementById("tpPlCreatorSelCount");
+        if (cntEl && draft) {
+          cntEl.textContent = String(draft.selectedIds.size) + " gewählt";
+        }
+        if (!listEl || !draft) return;
+        const q = String(draft.filterQuery || "").trim().toLowerCase();
+        const filtered = q
+          ? draft.candidates.filter(c => c.title.toLowerCase().includes(q) || c.year.includes(q))
+          : draft.candidates;
+        if (!filtered.length) {
+          tpMountSafeTemplateClient(listEl, '<div style="font-size:12px;color:var(--muted);padding:10px 6px;text-align:center">Keine passenden Titel gefunden – du kannst die Playlist auch leer anlegen und später füllen.</div>');
+          return;
+        }
+        const isTv = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+        tpMountSafeTemplateClient(listEl, filtered.slice(0, isTv ? 20 : 40).map((c) => {
+          const isChecked = draft.selectedIds.has(c.canonId);
+          const thumb = resolvePosterUrlClient(c.poster, "w92", "");
+          return '<button type="button" class="tp-pl-pick-row ' + (isChecked ? 'is-checked' : '') + '" data-pl-cid="' + esc(c.canonId) + '" aria-pressed="' + (isChecked ? 'true' : 'false') + '" onclick="tpPlCreatorToggleItemClient(\\'' + escJs(c.canonId) + '\\',this)">' +
+            '<span style="display:flex;align-items:center;gap:9px;min-width:0;flex:1">' +
+              (thumb
+                ? '<img src="' + esc(thumb) + '" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" style="width:28px;height:40px;object-fit:cover;border-radius:5px;flex-shrink:0;background:var(--bg-elevated)" />'
+                : '<span style="width:28px;height:40px;border-radius:5px;background:var(--bg-elevated);display:inline-flex;align-items:center;justify-content:center;font-size:13px;flex-shrink:0">' + (c.isSer ? "📺" : "🎬") + '</span>') +
+              '<span style="min-width:0;flex:1;display:flex;flex-direction:column;gap:2px">' +
+                '<span style="font-size:12.5px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(c.title) + '</span>' +
+                '<span style="font-size:10.5px;color:var(--muted)">' + (c.isSer ? 'Serie' : 'Film') + (c.year ? (' · ' + esc(c.year)) : '') + (c.rating > 0 ? (' · ★ ' + c.rating.toFixed(1)) : '') + ' · ' + esc(c.sourceTag) + '</span>' +
+              '</span>' +
+            '</span>' +
+            '<span class="tp-pl-pick-check" aria-hidden="true">' + (isChecked ? '✓' : '') + '</span>' +
+          '</button>';
+        }).join(""));
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+      }
+
+      function tpPlCreatorPickPresetClient(idx) {
+        if (!_tpPlCreatorDraft) return;
+        const p = TP_PL_CREATOR_PRESETS[Number(idx)];
+        if (!p) return;
+        _tpPlCreatorDraft.name = p.name;
+        _tpPlCreatorDraft.icon = p.icon;
+        const nameInp = document.getElementById("tpPlCreatorNameInp");
+        if (nameInp) nameInp.value = p.name;
+        document.querySelectorAll(".tp-pl-preset-btn").forEach((el, i) => {
+          el.classList.toggle("is-selected", i === Number(idx));
+        });
+        document.querySelectorAll(".tp-pl-icon-btn").forEach((el) => {
+          el.classList.toggle("is-selected", el.getAttribute("data-pl-icon") === p.icon);
+        });
+      }
+      window.tpPlCreatorPickPresetClient = tpPlCreatorPickPresetClient;
+
+      function tpPlCreatorPickIconClient(iconStr) {
+        if (!_tpPlCreatorDraft) return;
+        _tpPlCreatorDraft.icon = String(iconStr || "🎬");
+        document.querySelectorAll(".tp-pl-icon-btn").forEach((el) => {
+          el.classList.toggle("is-selected", el.getAttribute("data-pl-icon") === _tpPlCreatorDraft.icon);
+        });
+      }
+      window.tpPlCreatorPickIconClient = tpPlCreatorPickIconClient;
+
+      function tpPlCreatorFilterListClient(val) {
+        if (!_tpPlCreatorDraft) return;
+        _tpPlCreatorDraft.filterQuery = String(val || "");
+        renderPlaylistCreatorPickListOnlyClient();
+      }
+      window.tpPlCreatorFilterListClient = tpPlCreatorFilterListClient;
+
+      function tpPlCreatorToggleItemClient(canonId, btnEl) {
+        if (!_tpPlCreatorDraft || !canonId) return;
+        const nextChecked = !_tpPlCreatorDraft.selectedIds.has(canonId);
+        if (nextChecked) _tpPlCreatorDraft.selectedIds.add(canonId);
+        else _tpPlCreatorDraft.selectedIds.delete(canonId);
+        if (btnEl) {
+          btnEl.classList.toggle("is-checked", nextChecked);
+          btnEl.setAttribute("aria-pressed", nextChecked ? "true" : "false");
+          const chk = btnEl.querySelector(".tp-pl-pick-check");
+          if (chk) chk.textContent = nextChecked ? "✓" : "";
+        }
+        const cntEl = document.getElementById("tpPlCreatorSelCount");
+        if (cntEl) cntEl.textContent = String(_tpPlCreatorDraft.selectedIds.size) + " gewählt";
+        if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("light");
+      }
+      window.tpPlCreatorToggleItemClient = tpPlCreatorToggleItemClient;
+
+      async function savePlaylistFromCreatorClient() {
+        const draft = _tpPlCreatorDraft;
+        if (!draft) return;
+        const nameInp = document.getElementById("tpPlCreatorNameInp");
+        const finalName = String((nameInp ? nameInp.value : draft.name) || "").trim().slice(0, 48);
+        if (!finalName) {
+          showHudToast("⚠️ Bitte einen Playlist-Namen wählen oder eine Vorlage antippen.");
+          if (nameInp) {
+            try { nameInp.focus(); } catch (_e) {}
+          }
+          return;
+        }
+        const selectedArr = Array.from(draft.selectedIds);
+        const store = loadLocalPlaylistsStoreClient();
+        const isEdit = Boolean(draft.editFolderId);
+        const plId = isEdit
+          ? String(draft.editFolderId)
+          : ("pl_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 7));
+
+        // Remove selected items from other custom playlists so each item has a clear primary playlist
+        for (let i = 0; i < store.playlists.length; i++) {
+          const p = store.playlists[i];
+          if (String(p.id) !== plId && Array.isArray(p.itemIds)) {
+            p.itemIds = p.itemIds.filter(x => !draft.selectedIds.has(x));
+          }
+        }
+        const existingIdx = store.playlists.findIndex(p => String(p.id) === plId);
+        const nextRec = {
+          id: plId,
+          name: finalName,
+          icon: draft.icon || "🎬",
+          enabled: existingIdx !== -1 ? (store.playlists[existingIdx].enabled !== false) : true,
+          createdAt: existingIdx !== -1 ? store.playlists[existingIdx].createdAt : Date.now(),
+          itemIds: selectedArr
+        };
+        if (existingIdx !== -1) store.playlists[existingIdx] = nextRec;
+        else store.playlists.push(nextRec);
+        saveLocalPlaylistsStoreClient(store);
+
+        // If user has active TelePort V1 watchlist, persist any newly selected catalog items into V1 watchlist too
+        const canV1Write = Boolean(
+          typeof isTelePortV1WatchlistAccessAllowedClient === "function" &&
+          isTelePortV1WatchlistAccessAllowedClient() &&
+          window.TelePortCatalog &&
+          typeof window.TelePortCatalog.setWatchlistItem === "function"
+        );
+        if (canV1Write && selectedArr.length > 0) {
+          const isLocalZeroWorker = isWishlistFolderWorkerOfflineClient();
+          for (let i = 0; i < selectedArr.length; i++) {
+            const cid = selectedArr[i];
+            const isTv = cid.startsWith("tv_");
+            const numId = Number(cid.replace(/^(?:m_|tv_|s_)/, "")) || 0;
+            const alreadySaved = typeof isMediaSavedInWatchlistClient === "function" ? isMediaSavedInWatchlistClient(isTv ? "s" : "m", numId) : false;
+            if (!alreadySaved && numId > 0) {
+              const cand = draft.candidates.find(c => c.canonId === cid) || resolveCatalogMetaByCanonicalIdClient(cid);
+              if (cand) {
+                try {
+                  await window.TelePortCatalog.setWatchlistItem({
+                    media_id: cid,
+                    is_deleted: 0,
+                    item: {
+                      title: String(cand.title || ""),
+                      media_type: isTv ? "tv" : "movie",
+                      tmdb_id: numId,
+                      year: String(cand.year || ""),
+                      poster_path: String(cand.poster || ""),
+                      vote_average: Number(cand.rating || 0),
+                      genres: ""
+                    }
+                  }, !isLocalZeroWorker);
+                } catch (_e) {}
+              }
+            }
+          }
+          if (typeof syncWishlistFromTelePortV1Client === "function") {
+            syncWishlistFromTelePortV1Client({ skipWishlistViewRender: true });
+          }
+        }
+
+        // Best-effort server create/rename sync when authenticated & online
+        if (state.isAuthenticated && !isWishlistFolderWorkerOfflineClient()) {
+          apiFetchJson(API_BASE + "/wishlist", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              chatId,
+              action: isEdit ? "rename_playlist" : "create_folder",
+              folderId: isEdit ? plId : undefined,
+              name: finalName,
+              isPlaylist: true
+            })
+          }).catch(() => null);
+        }
+
+        state.wlFolder = plId;
+        _tpPlCreatorDraft = null;
+        closeSubModalOverlayClient();
+        refreshUnifiedWishlistViewsClient();
+        showHudToast((nextRec.icon || "🎬") + " Playlist „" + finalName + "“ " + (isEdit ? "gespeichert" : "erstellt") + " (" + selectedArr.length + " Titel)");
+      }
+      window.savePlaylistFromCreatorClient = savePlaylistFromCreatorClient;
+
+      async function deletePlaylistFromCreatorClient() {
+        const draft = _tpPlCreatorDraft;
+        if (!draft || !draft.editFolderId) return;
+        const fid = draft.editFolderId;
+        const fname = draft.name;
+        closeSubModalOverlayClient();
+        await deletePlaylistFolderTma(fid, fname);
+      }
+      window.deletePlaylistFromCreatorClient = deletePlaylistFromCreatorClient;
+
+      function openPlaylistCreatorModalClient(editFolderId = null, opts = {}) {
+        const options = (opts && typeof opts === "object") ? opts : {};
+        const folders = mergeLocalPlaylistsIntoStateClient();
+        const existingFolder = editFolderId
+          ? (folders.find(f => f && String(f.id) === String(editFolderId)) || null)
+          : null;
+        const selectedIds = new Set();
+        if (existingFolder) {
+          const store = loadLocalPlaylistsStoreClient();
+          const lp = store.playlists.find(p => String(p.id) === String(existingFolder.id));
+          if (lp && Array.isArray(lp.itemIds)) {
+            lp.itemIds.forEach(id => selectedIds.add(id));
+          }
+          (Array.isArray(state.cachedWishlistItems) ? state.cachedWishlistItems : []).forEach(it => {
+            if (it && String(it.folderId || "") === String(existingFolder.id)) {
+              const isSer = it.contentType === "series" || it.contentType === "episode";
+              const cid = normalizeCanonicalPlaylistItemIdClient(it.media_id || it.uid || ((isSer ? "tv_" : "m_") + it.tmdbId), isSer);
+              if (cid) selectedIds.add(cid);
+            }
+          });
+        }
+        if (options.preselectMediaId) {
+          const cid = normalizeCanonicalPlaylistItemIdClient(options.preselectMediaId);
+          if (cid) selectedIds.add(cid);
+        }
+        const candidates = getPlaylistCreatorCandidatesClient(Array.from(selectedIds));
+        _tpPlCreatorDraft = {
+          editFolderId: existingFolder ? String(existingFolder.id) : null,
+          name: existingFolder ? String(existingFolder.name || "") : "",
+          icon: existingFolder ? String(existingFolder.icon || "🎬") : "🎬",
+          filterQuery: "",
+          selectedIds,
+          candidates
+        };
+
+        const isTv = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+        const mount = ensureSubModalMountClient();
+        tpMountSafeTemplateClient(mount,
+          '<div class="submodal-backdrop" onclick="if(event.target===this)closeSubModalOverlayClient()">' +
+            '<div class="submodal-box tp-pl-creator-box" role="dialog" aria-modal="true" aria-label="' + (existingFolder ? 'Playlist bearbeiten' : 'Neue Playlist erstellen') + '">' +
+              '<div class="tp-overlay-header">' +
+                '<div class="tp-overlay-title ui-inline" style="color:var(--accent-primary,#38bdf8)">' +
+                  '<span>' + (existingFolder ? 'Playlist bearbeiten' : 'Playlist-Creator') + '</span>' +
+                '</div>' +
+                '<button type="button" class="btn close-slate tp-close-btn" onclick="closeSubModalOverlayClient()" title="Schließen (Esc)" aria-label="Schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
+              '</div>' +
+              '<div>' +
+                '<div class="tp-pl-section-label"><span>Schnell-Vorlagen (1 Klick · ohne Tippen)</span></div>' +
+                '<div class="tp-pl-presets-row">' +
+                  TP_PL_CREATOR_PRESETS.map((p, idx) =>
+                    '<button type="button" class="tp-pl-preset-btn ' + (_tpPlCreatorDraft.name === p.name ? 'is-selected' : '') + '" onclick="tpPlCreatorPickPresetClient(' + idx + ')">' +
+                      '<span>' + esc(p.icon) + '</span><span>' + esc(p.name) + '</span>' +
+                    '</button>'
+                  ).join("") +
+                '</div>' +
+              '</div>' +
+              '<div>' +
+                '<div class="tp-pl-section-label"><span>Name &amp; Symbol</span></div>' +
+                '<input id="tpPlCreatorNameInp" class="tma-input" type="text" maxlength="48" autocomplete="off" placeholder="z. B. Sci-Fi Abend, Lieblingsserien..." value="' + esc(_tpPlCreatorDraft.name) + '" oninput="if(_tpPlCreatorDraft)_tpPlCreatorDraft.name=this.value" onkeydown="if(event.key===\\'Enter\\'){event.preventDefault();const sb=document.getElementById(\\'tpPlCreatorSaveBtn\\');if(sb)sb.focus();}" style="width:100%;box-sizing:border-box;margin-bottom:8px;padding:9px 12px;font-size:13px" />' +
+                '<div class="tp-pl-icon-row" role="group" aria-label="Symbol wählen">' +
+                  TP_PL_CREATOR_ICONS.map((ic) =>
+                    '<button type="button" class="tp-pl-icon-btn ' + (_tpPlCreatorDraft.icon === ic ? 'is-selected' : '') + '" data-pl-icon="' + esc(ic) + '" onclick="tpPlCreatorPickIconClient(\\'' + escJs(ic) + '\\')" aria-label="Symbol ' + esc(ic) + '">' + esc(ic) + '</button>'
+                  ).join("") +
+                '</div>' +
+              '</div>' +
+              '<div>' +
+                '<div class="tp-pl-section-label"><span>Titel hinzufügen</span><span id="tpPlCreatorSelCount" style="color:var(--accent-primary,#38bdf8)">' + selectedIds.size + ' gewählt</span></div>' +
+                (!isTv ? '<input id="tpPlCreatorPickFilterInp" class="tma-input" type="search" inputmode="search" autocomplete="off" placeholder="Titel filtern..." oninput="tpPlCreatorFilterListClient(this.value)" style="width:100%;box-sizing:border-box;margin-bottom:7px;padding:7px 10px;font-size:12px" />' : '') +
+                '<div id="tpPlCreatorPickList" class="tp-pl-pick-list"></div>' +
+              '</div>' +
+              '<div class="tp-pl-creator-footer">' +
+                '<div style="display:flex;gap:6px;align-items:center">' +
+                  (existingFolder ? '<button type="button" class="btn danger" onclick="deletePlaylistFromCreatorClient()">' + uiIcoClient("trash", "ui-ico-xs") + 'Löschen</button>' : '') +
+                '</div>' +
+                '<div style="display:flex;gap:8px;align-items:center;margin-left:auto">' +
+                  '<button type="button" class="btn close-slate" onclick="closeSubModalOverlayClient()">Abbrechen</button>' +
+                  '<button type="button" id="tpPlCreatorSaveBtn" class="btn blue" onclick="savePlaylistFromCreatorClient()">' + (existingFolder ? 'Änderungen speichern' : 'Playlist erstellen') + '</button>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+
+        renderPlaylistCreatorPickListOnlyClient();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
+        if (typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+          const firstPreset = mount.querySelector(".tp-pl-preset-btn") || document.getElementById("tpPlCreatorSaveBtn");
+          if (firstPreset) {
+            setTimeout(() => { if (firstPreset.isConnected && shouldUseAutoSpatialFocusClient()) jumpSpatialFocus(firstPreset, false); }, 25);
+          }
+        } else if (!isTv) {
+          const nameInp = document.getElementById("tpPlCreatorNameInp");
+          if (nameInp && !existingFolder) {
+            setTimeout(() => { try { nameInp.focus(); } catch (_e) {} }, 25);
+          }
+        }
+      }
+      window.openPlaylistCreatorModalClient = openPlaylistCreatorModalClient;
 
       function getProfileSafeWishlistItemsClient() {
         const raw = Array.isArray(state.cachedWishlistItems) ? state.cachedWishlistItems : [];
@@ -1950,6 +2551,7 @@
           onchange: String(prevFocusEl.getAttribute && prevFocusEl.getAttribute("onchange") || ""),
           wasResetBtn: Boolean(prevFocusEl.getAttribute && String(prevFocusEl.getAttribute("onclick") || "").includes("resetWishlistFiltersQuickClient"))
         } : null;
+        mergeLocalPlaylistsIntoStateClient();
         const allItems = getProfileSafeWishlistItemsClient();
         const folders = state.cachedWishlistFolders || [];
         const cur = state.wlFolder || "root";
@@ -1970,9 +2572,12 @@
           ...folders.map(f => {
             const isEn = f.enabled !== false;
             const fCount = allItems.filter(i => i.folderId === f.id).length;
-            const fIcoName = !isEn ? 'radio_off' : ((f.type === 'playlist' || f.isJsonPlaylist) ? 'music' : 'folder');
-            return '<button class="btn ui-inline '+(cur===f.id?'active':'')+'" style="'+(isEn?'':'opacity:0.65;border-style:dashed')+'" onclick="loadWishlist(\\''+escJs(f.id)+'\\')">' + uiIcoClient(fIcoName, "ui-ico-xs") + '<span>' + esc(f.name) + ' (' + fCount + ')</span></button>';
-          })
+            const fIconLead = f.icon
+              ? ('<span>' + esc(f.icon) + '</span>')
+              : uiIcoClient(!isEn ? 'radio_off' : ((f.type === 'playlist' || f.isJsonPlaylist) ? 'music' : 'folder'), "ui-ico-xs");
+            return '<button class="btn ui-inline '+(cur===f.id?'active':'')+'" style="'+(isEn?'':'opacity:0.65;border-style:dashed')+'" onclick="loadWishlist(\\''+escJs(f.id)+'\\')">' + fIconLead + '<span>' + esc(f.name) + ' (' + fCount + ')</span></button>';
+          }),
+          '<button type="button" class="btn blue ui-inline" onclick="openPlaylistCreatorModalClient()"><span>+ Neue Playlist</span></button>'
         ].join(" ");
 
         const smartPlaylistsPanelHtml = isManageOpen ? (
@@ -2083,7 +2688,9 @@
           '<div class="section-title tp-view-header">' +
             '<span class="tp-view-header-title"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg><span>Merkliste &amp; Playlisten (<span id="wishlistCountSpan">' + filteredItems.length + '</span> Einträge)</span></span>' +
             '<div class="tp-view-header-actions">' +
-              (folders.length > 0 ? '<button type="button" class="btn ' + (isManageOpen ? 'active' : '') + '" onclick="toggleWishlistFoldersManager()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Ordner &amp; Playlisten (' + folders.length + ') ' + (isManageOpen ? '▴' : '▾') + '</button>' : '') +
+              '<button type="button" id="wlFullscreenCreateBtn" class="btn blue" onclick="openPlaylistCreatorModalClient()">+ Playlist</button>' +
+              '<button type="button" class="btn" onclick="openUnifiedWishlistHubClient({forceOpen:true})" title="Kompakte Seitenleiste öffnen">Seitenleiste</button>' +
+              (folders.length > 0 ? '<button type="button" class="btn ' + (isManageOpen ? 'active' : '') + '" onclick="toggleWishlistFoldersManager()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Verwalten (' + folders.length + ') ' + (isManageOpen ? '▴' : '▾') + '</button>' : '') +
               '<button type="button" class="btn close-slate tp-close-btn" onclick="const q=(document.getElementById(\\'searchInput\\')?.value||\\'\\').trim();if(q){state.currentView=\\'discover\\';runSearch(false,q);}else{goHome();}" title="Ansicht schließen · Zurück zum Katalog" aria-label="Ansicht schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
             '</div>' +
           '</div>' +
@@ -2297,15 +2904,27 @@
         const canUseWl = typeof isTelePortV1WatchlistAccessAllowedClient === "function"
           ? isTelePortV1WatchlistAccessAllowedClient()
           : Boolean(state.isAuthenticated);
+        const mergedLocalFolders = typeof mergeLocalPlaylistsIntoStateClient === "function"
+          ? mergeLocalPlaylistsIntoStateClient()
+          : [];
+        const hasLocalPlaylistsOrItems = Boolean(
+          mergedLocalFolders.length > 0 ||
+          (Array.isArray(state.cachedWishlistItems) && state.cachedWishlistItems.length > 0)
+        );
+        if (!canUseWl && hasLocalPlaylistsOrItems) {
+          renderWishlistViewDomOnly();
+          return;
+        }
         if (!canUseWl) {
           tpMountSafeTemplateClient(root, '<div class="section">' +
             '<div class="panel-box" style="border-color:rgba(14,165,233,0.4)">' +
-              '<div class="section-title"><span>🔒 Merkliste im Gast-Modus nicht verfügbar</span></div>' +
+              '<div class="section-title"><span>🔒 Merkliste &amp; Playlisten</span></div>' +
               '<p style="font-size:12.5px;color:var(--text-muted);line-height:1.5;margin-bottom:12px">' +
-                'Richte dein TelePort-V1-Gerät ein oder melde dich an, um deine Ende-zu-Ende-verschlüsselte Merkliste über alle Geräte zu synchronisieren.' +
+                'Richte dein TelePort-V1-Gerät ein, um deine Merkliste über alle Geräte zu synchronisieren – oder erstelle sofort lokal deine erste eigene Playlist.' +
               '</p>' +
               '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-                '<button id="wlGuestLoginBtn" class="btn blue" onclick="openAccountModal()">🔐 Jetzt einrichten / anmelden</button>' +
+                '<button id="wlGuestCreatePlBtn" class="btn blue" onclick="openPlaylistCreatorModalClient()">➕ Playlist erstellen</button>' +
+                '<button id="wlGuestLoginBtn" class="btn" onclick="openAccountModal()">🔐 Gerät einrichten / anmelden</button>' +
                 '<button class="btn" onclick="goHome()">🏠 Zurück zum Katalog</button>' +
               '</div>' +
             '</div>' +
@@ -2313,7 +2932,7 @@
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
-          const guestBtn = document.getElementById("wlGuestLoginBtn");
+          const guestBtn = document.getElementById("wlGuestCreatePlBtn") || document.getElementById("wlGuestLoginBtn");
           if (guestBtn && typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
             jumpSpatialFocus(guestBtn, false);
           } else if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
@@ -2479,166 +3098,74 @@
         );
       }
 
-      async function createNewFolderPrompt(isPlaylist = true) {
-        if (!state.isAuthenticated) { openAccountModal(); return; }
-        if (isWishlistFolderWorkerOfflineClient()) {
-          showHudToast("⚠️ Ordner- & Playlist-Verwaltung erfordert eine aktive Server-Verbindung.");
-          return;
-        }
-        if (wishlistFolderMutationInFlight) return;
-        const name = await showCustomPrompt(isPlaylist ? "🎵 Custom Name für die neue Playlist:" : "📁 Name für den neuen Merklisten-Ordner:", "");
-        if (!name || !name.trim() || wishlistFolderMutationInFlight) return;
-        wishlistFolderMutationInFlight = true;
-        try {
-          const r = await apiFetchJson(API_BASE + "/wishlist", {
-            method: "POST",
-            headers: {"Content-Type":"application/json"},
-            body: JSON.stringify({ chatId, action: "create_folder", name: name.trim(), isPlaylist: Boolean(isPlaylist) })
-          });
-          if (!r || !r.ok) {
-            showHudToast("⚠️ " + (r?.error || "Konnte nicht erstellt werden."));
-            return;
-          }
-          showHudToast("✅ " + (isPlaylist ? "Playlist" : "Ordner") + " „" + name.trim() + "“ erstellt");
-          if (r.folder && Array.isArray(state.cachedWishlistItems)) {
-            const prevFolders = Array.isArray(state.cachedWishlistFolders) ? state.cachedWishlistFolders : [];
-            const nextFolders = prevFolders.some(f => f && String(f.id) === String(r.folder.id))
-              ? prevFolders.map(f => (f && String(f.id) === String(r.folder.id)) ? r.folder : f)
-              : prevFolders.concat([r.folder]);
-            commitLocalWishlistCacheMutationClient(state.cachedWishlistItems, nextFolders);
-            return;
-          }
-          invalidateClientWishlistCache();
-          loadWishlist(state.wlFolder, true);
-        } catch (err) {
-          showHudToast("⚠️ " + (err?.message || "Konnte nicht erstellt werden."));
-        } finally {
-          wishlistFolderMutationInFlight = false;
-        }
+      async function createNewFolderPrompt(_isPlaylist = true) {
+        openPlaylistCreatorModalClient();
       }
 
       async function togglePlaylistFolderTma(folderId) {
-        if (!state.isAuthenticated || wishlistFolderMutationInFlight) return;
-        if (isWishlistFolderWorkerOfflineClient()) {
-          showHudToast("⚠️ Ordner- & Playlist-Verwaltung erfordert eine aktive Server-Verbindung.");
-          return;
+        if (!folderId || wishlistFolderMutationInFlight) return;
+        const store = loadLocalPlaylistsStoreClient();
+        const lp = store.playlists.find(p => String(p.id) === String(folderId));
+        if (lp) {
+          lp.enabled = !(lp.enabled !== false);
+          saveLocalPlaylistsStoreClient(store);
         }
-        wishlistFolderMutationInFlight = true;
-        try {
-          const r = await apiFetchJson(API_BASE + "/wishlist", {
-            method: "POST",
-            headers: {"Content-Type":"application/json"},
-            body: JSON.stringify({ chatId, action: "toggle_playlist", folderId })
-          });
-          if (!r || !r.ok) {
-            showHudToast("⚠️ " + (r?.error || "Status konnte nicht geändert werden."));
-            return;
+        if (Array.isArray(state.cachedWishlistFolders)) {
+          state.cachedWishlistFolders = state.cachedWishlistFolders.map(f =>
+            (f && String(f.id) === String(folderId)) ? { ...f, enabled: !(f.enabled !== false) } : f
+          );
+        }
+        refreshUnifiedWishlistViewsClient();
+        if (state.isAuthenticated && !isWishlistFolderWorkerOfflineClient()) {
+          wishlistFolderMutationInFlight = true;
+          try {
+            await apiFetchJson(API_BASE + "/wishlist", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ chatId, action: "toggle_playlist", folderId })
+            }).catch(() => null);
+          } finally {
+            wishlistFolderMutationInFlight = false;
           }
-          if (Array.isArray(state.cachedWishlistItems) && Array.isArray(state.cachedWishlistFolders)) {
-            const nextFolders = state.cachedWishlistFolders.map(f => {
-              if (!f || String(f.id) !== String(folderId)) return f;
-              if (r.folder && typeof r.folder === "object") return { ...f, ...r.folder };
-              return { ...f, enabled: r.enabled !== undefined ? Boolean(r.enabled) : !(f.enabled !== false) };
-            });
-            commitLocalWishlistCacheMutationClient(state.cachedWishlistItems, nextFolders);
-            return;
-          }
-          invalidateClientWishlistCache();
-          loadWishlist(state.wlFolder, true);
-        } catch (err) {
-          showHudToast("⚠️ " + (err?.message || "Status konnte nicht geändert werden."));
-        } finally {
-          wishlistFolderMutationInFlight = false;
         }
       }
 
-      async function renamePlaylistFolderTma(folderId, currentName) {
-        if (!state.isAuthenticated || wishlistFolderMutationInFlight) return;
-        if (isWishlistFolderWorkerOfflineClient()) {
-          showHudToast("⚠️ Ordner- & Playlist-Verwaltung erfordert eine aktive Server-Verbindung.");
-          return;
-        }
-        const nextName = await showCustomPrompt("✏️ Neuer Custom Name für die Playlist / den Ordner:", currentName || "");
-        if (!nextName || !nextName.trim() || wishlistFolderMutationInFlight) return;
-        wishlistFolderMutationInFlight = true;
-        try {
-          const r = await apiFetchJson(API_BASE + "/wishlist", {
-            method: "POST",
-            headers: {"Content-Type":"application/json"},
-            body: JSON.stringify({ chatId, action: "rename_playlist", folderId, name: nextName.trim() })
-          });
-          if (!r || !r.ok) {
-            showHudToast("⚠️ " + (r?.error || "Umbenennen fehlgeschlagen."));
-            return;
-          }
-          const finalName = String((r.folder && r.folder.name) || nextName.trim());
-          showHudToast("✅ Umbenannt in „" + finalName + "“");
-          if (Array.isArray(state.cachedWishlistItems) && Array.isArray(state.cachedWishlistFolders)) {
-            const nextFolders = state.cachedWishlistFolders.map(f =>
-              (f && String(f.id) === String(folderId)) ? { ...f, ...(r.folder || {}), name: finalName } : f
-            );
-            commitLocalWishlistCacheMutationClient(state.cachedWishlistItems, nextFolders);
-            return;
-          }
-          invalidateClientWishlistCache();
-          loadWishlist(state.wlFolder, true);
-        } catch (err) {
-          showHudToast("⚠️ " + (err?.message || "Umbenennen fehlgeschlagen."));
-        } finally {
-          wishlistFolderMutationInFlight = false;
-        }
+      async function renamePlaylistFolderTma(folderId, _currentName) {
+        if (!folderId) return;
+        openPlaylistCreatorModalClient(folderId);
       }
 
       async function deletePlaylistFolderTma(folderId, currentName) {
-        if (!state.isAuthenticated || wishlistFolderMutationInFlight) return;
-        if (isWishlistFolderWorkerOfflineClient()) {
-          showHudToast("⚠️ Ordner- & Playlist-Verwaltung erfordert eine aktive Server-Verbindung.");
-          return;
-        }
-        const ok = await showCustomConfirm('Playlist "' + (currentName || folderId) + '" inklusive aller zugehörigen Einträge aus der Merkliste löschen?', '🗑️ Löschen');
+        if (!folderId || wishlistFolderMutationInFlight) return;
+        const ok = await showCustomConfirm('Playlist "' + (currentName || folderId) + '" wirklich entfernen? (Gespeicherte Titel bleiben in deiner Merkliste erhalten.)', '🗑️ Entfernen');
         if (!ok || wishlistFolderMutationInFlight) return;
-        wishlistFolderMutationInFlight = true;
-        try {
-          const r = await apiFetchJson(API_BASE + "/wishlist", {
-            method: "POST",
-            headers: {"Content-Type":"application/json"},
-            body: JSON.stringify({ chatId, action: "delete_playlist", folderId })
-          });
-          if (!r || !r.ok) {
-            showHudToast("⚠️ " + (r?.error || "Playlist konnte nicht gelöscht werden."));
-            return;
-          }
-          if (state.wlFolder === folderId) state.wlFolder = "root";
-          showHudToast("🗑️ Playlist gelöscht");
-          if (Array.isArray(state.cachedWishlistItems) && Array.isArray(state.cachedWishlistFolders)) {
-            const targetFolder = state.cachedWishlistFolders.find(f => f && String(f.id) === String(folderId));
-            const deletedSeriesIds = new Set(
-              state.cachedWishlistItems
-                .filter(i => i && String(i.folderId) === String(folderId) && i.contentType === "series" && i.tmdbId)
-                .map(i => String(i.tmdbId))
-            );
-            if (targetFolder && targetFolder.type === "series_show" && targetFolder.tmdbRefId) {
-              deletedSeriesIds.add(String(targetFolder.tmdbRefId));
+        const store = loadLocalPlaylistsStoreClient();
+        store.playlists = store.playlists.filter(p => String(p.id) !== String(folderId));
+        saveLocalPlaylistsStoreClient(store);
+        if (state.wlFolder === folderId) state.wlFolder = "root";
+        if (Array.isArray(state.cachedWishlistItems)) {
+          state.cachedWishlistItems.forEach(i => {
+            if (i && String(i.folderId || "") === String(folderId)) {
+              i.folderId = (i.contentType === "series" || i.contentType === "episode") ? "cat_series" : "cat_movies";
             }
-            const nextItems = state.cachedWishlistItems.filter(i => {
-              if (!i) return false;
-              if (String(i.folderId) === String(folderId)) return false;
-              if (targetFolder && targetFolder.type === "series_show") {
-                if (i.contentType === "episode" && deletedSeriesIds.has(String(i.seriesId))) return false;
-                if (i.contentType === "series" && deletedSeriesIds.has(String(i.tmdbId))) return false;
-              }
-              return true;
-            });
-            const nextFolders = state.cachedWishlistFolders.filter(f => f && String(f.id) !== String(folderId));
-            commitLocalWishlistCacheMutationClient(nextItems, nextFolders);
-            return;
+          });
+        }
+        if (Array.isArray(state.cachedWishlistFolders)) {
+          state.cachedWishlistFolders = state.cachedWishlistFolders.filter(f => f && String(f.id) !== String(folderId));
+        }
+        showHudToast("🗑️ Playlist entfernt");
+        refreshUnifiedWishlistViewsClient();
+        if (state.isAuthenticated && !isWishlistFolderWorkerOfflineClient()) {
+          wishlistFolderMutationInFlight = true;
+          try {
+            await apiFetchJson(API_BASE + "/wishlist", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ chatId, action: "delete_playlist", folderId })
+            }).catch(() => null);
+          } finally {
+            wishlistFolderMutationInFlight = false;
           }
-          invalidateClientWishlistCache();
-          loadWishlist(state.wlFolder, true);
-        } catch (err) {
-          showHudToast("⚠️ " + (err?.message || "Playlist konnte nicht gelöscht werden."));
-        } finally {
-          wishlistFolderMutationInFlight = false;
         }
       }
 

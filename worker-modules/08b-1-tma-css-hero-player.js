@@ -1137,16 +1137,16 @@
       .section { position: relative; z-index: 5; padding: 10px 14px; overflow: visible; }
       .section-title { font-size: calc(14.5px * var(--scale-text)); font-weight: 800; letter-spacing: -0.012em; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; color: #f3f4f6; }
 
-      /* Flache, edle Glas-Filterleiste im Apple TV+ / Kino-Look */
+      /* Schlanke, offene Filter-Steuerleiste für die Cover-Übersicht (kein schwerer leerer Rahmen) */
       .floating-filter-bar {
-        background: rgba(19, 21, 26, 0.86);
-        backdrop-filter: blur(18px) saturate(1.2);
-        -webkit-backdrop-filter: blur(18px) saturate(1.2);
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        border-radius: 12px;
-        padding: 8px 12px;
-        margin: 6px 0 14px;
-        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.30);
+        background: transparent;
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+        border: 0;
+        border-radius: 0;
+        padding: 2px 0;
+        margin: 4px 0 12px;
+        box-shadow: none;
       }
       .ff-controls-grid {
         display: flex;
@@ -1158,13 +1158,13 @@
         height: calc(34px * var(--scale-menu));
         box-sizing: border-box;
         border-radius: 9px;
-        background: rgba(255, 255, 255, 0.05);
-        border: 1px solid rgba(255, 255, 255, 0.10);
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.12);
         color: #e5e7eb;
-        font-size: calc(11.5px * var(--scale-menu));
+        font-size: calc(12px * var(--scale-menu));
         font-weight: 700;
         letter-spacing: -0.005em;
-        padding: 0 12px;
+        padding: 0 13px;
         display: inline-flex;
         align-items: center;
         justify-content: center;
@@ -1196,35 +1196,19 @@
         box-shadow: 0 0 0 2px #38bdf8;
         color: #ffffff;
       }
-      body[data-theme="light"] .ff-controls-grid > .btn:not(.red):not(.danger):not(.blue):not(.green):not(.purple):not(.amber):not(.active):not(.ff-quick-reset-btn) {
-        background: #f1f5f9;
-        border-color: #cbd5e1;
-        color: #0f172a;
-      }
-      @media (hover: hover) {
-        body[data-theme="light"] .ff-controls-grid > .btn:not(.red):not(.danger):not(.blue):not(.green):not(.purple):not(.amber):not(.active):not(.ff-quick-reset-btn):hover {
-          background: #e0f2fe;
-          border-color: #0284c7;
-          color: #075985;
-        }
-      }
-      body[data-theme="light"] .ff-controls-grid > .btn:not(.red):not(.danger):not(.blue):not(.green):not(.purple):not(.amber):not(.active):not(.ff-quick-reset-btn).spatial-focus {
-        background: #bae6fd;
-        border-color: #0284c7;
-        color: #0c4a6e;
-        box-shadow: 0 0 0 2.5px #0284c7, 0 0 12px rgba(2, 132, 199, 0.32);
-      }
       .ff-tab-btn {
         background: rgba(255,255,255,0.06);
         color: #e2e8f0;
-        border: 1px solid rgba(255,255,255,0.1);
-        border-radius: 8px;
-        padding: calc(5px * var(--scale-menu)) calc(9px * var(--scale-menu));
-        font-size: calc(11.5px * var(--scale-menu));
-        font-weight: 600;
+        border: 1px solid rgba(255,255,255,0.12);
+        border-radius: 9px;
+        height: calc(34px * var(--scale-menu));
+        padding: 0 calc(12px * var(--scale-menu));
+        font-size: calc(12px * var(--scale-menu));
+        font-weight: 700;
         cursor: pointer;
         display: inline-flex;
         align-items: center;
+        justify-content: center;
         gap: 5px;
         transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
       }
@@ -1234,7 +1218,7 @@
       .ff-tab-btn.open { background: rgba(2, 132, 199, 0.28); border-color: #38bdf8; color: #fff; box-shadow: 0 3px 12px rgba(2, 132, 199, 0.25); }
       .ff-tab-btn.has-inc { border-color: var(--inc-border); background: var(--inc-bg); color: var(--inc-text); }
 
-      /* Kompakte einheitliche 34px Glas-Dropdowns für Modus, Anbieter & Sortierung (exakt bündig mit .ff-controls-grid > .btn) */
+      /* Kompakte einheitliche 34px Dropdowns (Trending, Anbieter, Sortierung) — 100% mittig & identischer Stroke-Chevron wie Buttons */
       .sort-select,
       .mode-filter-select,
       .new-filter-select {
@@ -1244,25 +1228,24 @@
         vertical-align: middle;
         align-self: center;
         font-family: inherit;
-        line-height: calc(34px * var(--scale-menu) - 2px);
+        line-height: 1;
+        text-align: center;
+        text-align-last: center;
         appearance: none !important;
         -webkit-appearance: none !important;
         -moz-appearance: none !important;
-        background-color: rgba(255, 255, 255, 0.05);
-        background-image:
-          linear-gradient(45deg, transparent 50%, rgba(226, 232, 240, 0.85) 50%),
-          linear-gradient(135deg, rgba(226, 232, 240, 0.85) 50%, transparent 50%);
-        background-position:
-          calc(100% - 14px) 50%,
-          calc(100% - 9px) 50%;
-        background-size: 5px 5px, 5px 5px;
+        background-color: rgba(255, 255, 255, 0.06);
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23cbd5e1' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+        background-position: right 9px center;
+        background-size: 12px 12px;
         background-repeat: no-repeat;
         color: #e2e8f0;
-        border: 1px solid rgba(255, 255, 255, 0.11);
+        border: 1px solid rgba(255, 255, 255, 0.12);
         border-radius: 9px;
-        padding: 0 calc(28px * var(--scale-menu)) 0 calc(11px * var(--scale-menu));
-        font-size: calc(11.5px * var(--scale-menu));
+        padding: 0 calc(24px * var(--scale-menu));
+        font-size: calc(12px * var(--scale-menu));
         font-weight: 700;
+        letter-spacing: -0.005em;
         cursor: pointer;
         outline: none;
         color-scheme: dark;
@@ -1276,11 +1259,13 @@
       .new-filter-select option {
         background-color: #16181f;
         color: #f3f4f6;
+        text-align: left;
       }
       .mode-filter-select.active-mode,
       .new-filter-select.active-new {
-        border-color: rgba(255, 255, 255, 0.28);
-        background-color: rgba(255, 255, 255, 0.11);
+        border-color: rgba(56, 189, 248, 0.44);
+        background-color: rgba(56, 189, 248, 0.12);
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%237dd3fc' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
         color: #ffffff;
       }
       @media (hover: hover) {
