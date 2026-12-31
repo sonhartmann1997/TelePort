@@ -273,59 +273,106 @@
         return pl ? pl.label : String(pid || "");
       }
 
+      function isLocalCatalogOnlyDiscoverClient(settingsOverride = null) {
+        const s = settingsOverride || state.settings || {};
+        if (state.isSearchMode || state.currentView !== "discover" || state.currentCompanyId) return false;
+        const vipCapable = typeof isCurrentUserVip === "function" ? isCurrentUserVip() : false;
+        if (!vipCapable) return false;
+        const isVipActive = Boolean(s.onlyVipStreams);
+        const activeQ = typeof getActiveQuickQualityClient === "function"
+          ? getActiveQuickQualityClient(s)
+          : (s.quickFilter4k ? "4k" : "");
+        if (!isVipActive && !activeQ && !s.quickFilterDe) return false;
+        const incPlats = Array.isArray(s.includedPlatforms) ? s.includedPlatforms.filter(Boolean) : [];
+        const excPlats = Array.isArray(s.excludedPlatforms) ? s.excludedPlatforms.filter(Boolean) : [];
+        const incStudios = Array.isArray(s.includedStudios) ? s.includedStudios.filter(Boolean) : [];
+        const excStudios = Array.isArray(s.excludedStudios) ? s.excludedStudios.filter(Boolean) : [];
+        if (incPlats.length > 0 || excPlats.length > 0 || incStudios.length > 0 || excStudios.length > 0) return false;
+        return true;
+      }
+
       // Zentrale Standard-Sortierlogik pro Ansicht & Modus (Single Source of Truth für Dropdown, lokale Sortierung & Backend-Sync)
       function resolveCatalogDefaultSortSpecClient(overrideMode = null) {
         const s = state.settings || {};
-        const isVipActive = Boolean(s.onlyVipStreams && isCurrentUserVip());
         const isColView = state.currentView === "collection" && Boolean(state.currentCollectionId);
         const isUniView = state.currentView === "universe" && Boolean(state.currentUniverseId);
         const isPerView = state.currentView === "person" && Boolean(state.currentPersonId);
         const curMode = String(overrideMode || state.mode || "trend");
+        const isLocalOnly = isLocalCatalogOnlyDiscoverClient(s);
 
         if (isColView || isUniView) {
-          return { sortKey: "year_asc", label: "Sortierung: Chronologisch" };
+          return { sortKey: "year_asc", label: "Chronologisch ▲", distinctLabel: true };
         }
         if (isPerView) {
-          return { sortKey: "pop_desc", label: "Sortierung: Beliebt ▼" };
+          return { sortKey: "pop_desc", label: "Beliebt ▼", distinctLabel: false };
         }
         if (state.isSearchMode) {
-          return { sortKey: "pop_desc", label: "Sortierung: Relevanz" };
-        }
-        if (isVipActive) {
-          return { sortKey: "added_desc", label: "Zuletzt hinzugefügt ▼" };
+          return { sortKey: "pop_desc", label: "Relevanz", distinctLabel: true };
         }
         if (curMode === "new") {
-          return { sortKey: "year_desc", label: "Sortierung: Neueste ▼" };
+          return { sortKey: "year_desc", label: "Neueste ▼", distinctLabel: false };
         }
         if (curMode === "top") {
-          return { sortKey: "rating_desc", label: "Sortierung: Bewertung ▼" };
+          return { sortKey: "rating_desc", label: "Bewertung ▼", distinctLabel: false };
         }
         if (curMode === "gems") {
-          return { sortKey: "rating_desc", label: "Sortierung: Geheimtipps" };
+          return { sortKey: "rating_desc", label: "Geheimtipps ▼", distinctLabel: true };
         }
-        if (curMode === "pop") {
-          return { sortKey: "pop_desc", label: "Sortierung: Beliebt ▼" };
+        if (curMode === "pop" || state.currentCompanyId) {
+          return { sortKey: "pop_desc", label: "Beliebt ▼", distinctLabel: false };
         }
-        return { sortKey: "pop_desc", label: "Sortierung: Trending" };
+        if (isLocalOnly) {
+          return { sortKey: "added_desc", label: "Zuletzt hinzugefügt ▼", distinctLabel: false };
+        }
+        return { sortKey: "pop_desc", label: "Trending", distinctLabel: true };
       }
 
       function sanitizeSortForCurrentContextClient(sortVal, overrideMode = null) {
         const raw = String(sortVal || "default").trim() || "default";
         if (raw === "default") return "default";
         const s = state.settings || {};
-        const isVipActive = Boolean(s.onlyVipStreams && isCurrentUserVip());
-        if (!isVipActive && (raw === "added_desc" || raw === "added_asc")) {
+        const vipCapable = typeof isCurrentUserVip === "function" ? isCurrentUserVip() : false;
+        const activeQ = typeof getActiveQuickQualityClient === "function"
+          ? getActiveQuickQualityClient(s)
+          : (s.quickFilter4k ? "4k" : "");
+        const allowAddedSort = Boolean(vipCapable && (s.onlyVipStreams || activeQ || s.quickFilterDe));
+        if (!allowAddedSort && (raw === "added_desc" || raw === "added_asc")) {
           return "default";
         }
         const curMode = String(overrideMode || state.mode || "trend");
         const isDiscoverView = !state.isSearchMode && state.currentView === "discover";
-        if (isVipActive && isDiscoverView && raw === "dir_asc") {
-          return "added_asc";
+        const isLocalOnly = isLocalCatalogOnlyDiscoverClient(s);
+        const hasContextFilter = Boolean(
+          (state.genreId && state.genreId !== "all") ||
+          state.currentCompanyId ||
+          (Array.isArray(s.includedPlatforms) && s.includedPlatforms.length > 0) ||
+          Boolean(activeQ) ||
+          s.quickFilterDe ||
+          (Array.isArray(s.includedGenres) && s.includedGenres.length > 0) ||
+          (Array.isArray(s.includedStudios) && s.includedStudios.length > 0) ||
+          (Array.isArray(s.includedEras) && s.includedEras.length > 0)
+        );
+        if (isDiscoverView && curMode === "trend" && !isLocalOnly && !hasContextFilter) {
+          return "default";
         }
-        if (raw === "dir_asc" && (!isDiscoverView || curMode === "trend")) {
+        if (isLocalOnly && isDiscoverView && raw === "dir_asc") {
+          return flipSortDirectionClient(resolveCatalogDefaultSortSpecClient(curMode).sortKey);
+        }
+        if (raw === "dir_asc" && (!isDiscoverView || (curMode === "trend" && !isLocalOnly))) {
           return "default";
         }
         return raw;
+      }
+
+      function shouldShowTop10RankBadgesClient() {
+        if (state.isSearchMode || state.currentView !== "discover" || state.mode !== "trend" || state.currentCompanyId) {
+          return false;
+        }
+        if (isLocalCatalogOnlyDiscoverClient()) {
+          return false;
+        }
+        const curSort = sanitizeSortForCurrentContextClient(state.sort || "default", state.mode);
+        return curSort === "default";
       }
 
       function flipSortDirectionClient(sortKey) {
@@ -531,6 +578,7 @@
         const val = (rawVal === "all" || rawVal === "vip" || rawVal === "__owned__") ? rawVal : normalizePlatformIdClient(rawVal);
 
         const s = state.settings || (state.settings = {});
+        const prevLocalOnly = isLocalCatalogOnlyDiscoverClient(s);
         s.filtersActive = true;
         if (val === "all") {
           window._tpProviderExplicitOverride = true;
@@ -561,6 +609,9 @@
           s.excludedPlatforms = (Array.isArray(s.excludedPlatforms) ? s.excludedPlatforms : [])
             .map(normalizePlatformIdClient)
             .filter(x => x !== val);
+        }
+        if (prevLocalOnly !== isLocalCatalogOnlyDiscoverClient(s)) {
+          state.sort = "default";
         }
         state.sort = sanitizeSortForCurrentContextClient(state.sort);
         try {

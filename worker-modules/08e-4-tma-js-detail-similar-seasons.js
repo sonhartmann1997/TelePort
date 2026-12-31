@@ -505,6 +505,12 @@
 
       window.addEventListener("wheel", (ev) => {
         if (window.__tpRandomPullActive) return;
+        if (document.getElementById("subModalOverlayRoot")?.firstElementChild) return;
+        if (document.getElementById("customDialogRoot")?.firstElementChild) return;
+        if (document.getElementById("personSpotlightOverlayRoot")?.firstElementChild) return;
+        if (document.getElementById("lightboxRoot")?.firstElementChild) return;
+        if (typeof getTopTpVaultOverlayClient === "function" && getTopTpVaultOverlayClient()) return;
+        if (ev.target && typeof ev.target.closest === "function" && ev.target.closest("#subModalOverlayRoot, .submodal-backdrop, .tp-overlay-backdrop, #customDialogRoot, #personSpotlightOverlayRoot, #lightboxRoot")) return;
         if (!document.querySelector("#modalRoot .modal-backdrop")) return;
         if (typeof handleSideMenuWheelLockClient === "function" && handleSideMenuWheelLockClient(ev)) return;
         onModalWheelHorizontalClient(ev);
@@ -967,17 +973,16 @@
       function sortTelePortV1RawEntriesClient(entries, sortMode, viewMode) {
         const rawMode = String(sortMode || "default").toLowerCase();
         const vm = String(viewMode || (state && state.mode) || "trend").toLowerCase();
-        const isOnlyVipSort = Boolean(state && state.settings && state.settings.onlyVipStreams);
         const mode = rawMode === "dir_asc"
           ? ((vm === "top" || vm === "gems" || vm === "secret")
               ? "rating_asc"
-              : ((vm === "new" || vm === "now_playing") ? "year_asc" : (vm === "pop" ? "pop_asc" : (isOnlyVipSort ? "added_asc" : "added_asc"))))
+              : ((vm === "new" || vm === "now_playing") ? "year_asc" : (vm === "pop" ? "pop_asc" : "added_asc")))
           : (rawMode === "default"
               ? ((vm === "top" || vm === "gems" || vm === "secret")
                   ? "rating_desc"
                   : ((vm === "new" || vm === "now_playing")
                       ? "year_desc"
-                      : (vm === "pop" ? "pop_desc" : (isOnlyVipSort ? "added_desc" : "added_desc"))))
+                      : (vm === "pop" ? "pop_desc" : "added_desc")))
               : rawMode);
         const getEntryYear = (m) => Number(m.year || String(m.release_date || m.first_air_date || "").slice(0, 4) || 0);
         const getEntryDateStr = (m) => String(m.release_date || m.first_air_date || (m.year ? (String(m.year) + "-01-01") : "") || "");

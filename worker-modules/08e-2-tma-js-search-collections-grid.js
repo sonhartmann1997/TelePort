@@ -846,7 +846,9 @@
           const liveGridEl = document.getElementById("resultsGridContainer");
           if (liveGridEl) {
             liveGridEl.querySelectorAll('[data-skeleton="1"]').forEach(el => el.remove());
-            const showTop10Ranks = !state.isSearchMode && state.currentView === "discover" && state.mode === "trend" && !state.currentCompanyId;
+            const showTop10Ranks = typeof shouldShowTop10RankBadgesClient === "function"
+              ? shouldShowTop10RankBadgesClient()
+              : (!state.isSearchMode && state.currentView === "discover" && state.mode === "trend" && !state.currentCompanyId);
             const isMixedMediaView = Boolean(state.isSearchMode || state.currentView === "collection" || state.currentView === "universe" || state.currentView === "person");
             const vipAllowedMore = isCurrentUserVip();
             const vipDotAllowedMore = typeof canDisplayVipGreenDotClient === "function" ? canDisplayVipGreenDotClient() : vipAllowedMore;
@@ -1086,7 +1088,15 @@
         const curSort = sanitizeSortForCurrentContextClient(state.sort || "default");
         const defaultSortSpec = resolveCatalogDefaultSortSpecClient(curMode);
 
-        const isVipActive = Boolean(s.onlyVipStreams && isCurrentUserVip());
+        const vipCapable = isCurrentUserVip();
+        const isVipActive = Boolean(s.onlyVipStreams && vipCapable);
+        const hasLocalQuickFilter = Boolean(vipCapable && (activeQuickQuality || s.quickFilterDe));
+        const isLocalCatalogOnlyDiscover = typeof isLocalCatalogOnlyDiscoverClient === "function"
+          ? isLocalCatalogOnlyDiscoverClient(s)
+          : Boolean(isDiscoverView && !state.currentCompanyId && (isVipActive || hasLocalQuickFilter) && incPlatforms.length === 0 && excPlatforms.length === 0);
+        const allowAddedSort = Boolean(isVipActive || hasLocalQuickFilter);
+        const curScope = state.searchScope || 'all';
+        const isNonStreamSearchScope = Boolean(state.isSearchMode && (curScope === 'person' || curScope === 'collection'));
         const hasContextualFilterActive = Boolean(
           (state.genreId && state.genreId !== "all") ||
           state.currentCompanyId ||
@@ -1106,43 +1116,78 @@
           isPerView
         );
 
-        const isVipDiscoverOnly = Boolean(isVipActive && isDiscoverView && incPlatforms.length === 0 && excPlatforms.length === 0);
         let sortGroupHtml = "";
-        if (isVipDiscoverOnly) {
-          const effVipSort = (curSort === "default" || curSort === "dir_asc") ? (curSort === "dir_asc" ? "added_asc" : "added_desc") : curSort;
-          sortGroupHtml = '<select class="sort-select" onchange="onSortSelectChange(this.value)" title="VIP-Sortierung wählen">' +
-            '<option value="added_desc"' + (effVipSort === 'added_desc' ? ' selected' : '') + '>Zuletzt hinzugefügt ▼</option>' +
-            '<option value="added_asc"' + (effVipSort === 'added_asc' ? ' selected' : '') + '>Zuletzt hinzugefügt ▲</option>' +
-            '<option value="pop_desc"' + (effVipSort === 'pop_desc' ? ' selected' : '') + '>Beliebt ▼</option>' +
-            '<option value="pop_asc"' + (effVipSort === 'pop_asc' ? ' selected' : '') + '>Beliebt ▲</option>' +
-            '<option value="rating_desc"' + (effVipSort === 'rating_desc' ? ' selected' : '') + '>Bewertung ▼</option>' +
-            '<option value="rating_asc"' + (effVipSort === 'rating_asc' ? ' selected' : '') + '>Bewertung ▲</option>' +
-            '<option value="year_desc"' + (effVipSort === 'year_desc' ? ' selected' : '') + '>Jahr ▼</option>' +
-            '<option value="year_asc"' + (effVipSort === 'year_asc' ? ' selected' : '') + '>Jahr ▲</option>' +
+        if (isNonStreamSearchScope) {
+          sortGroupHtml = "";
+        } else if (isLocalCatalogOnlyDiscover) {
+          const effLocalSort = curSort === "default"
+            ? defaultSortSpec.sortKey
+            : (curSort === "dir_asc" ? flipSortDirectionClient(defaultSortSpec.sortKey) : curSort);
+          const localSortOptions = [
+            { value: "added_desc", label: "Zuletzt hinzugefügt ▼" },
+            { value: "added_asc", label: "Zuletzt hinzugefügt ▲" },
+            { value: "pop_desc", label: "Beliebt ▼" },
+            { value: "pop_asc", label: "Beliebt ▲" },
+            { value: "rating_desc", label: "Bewertung ▼" },
+            { value: "rating_asc", label: "Bewertung ▲" },
+            { value: "year_desc", label: "Jahr ▼" },
+            { value: "year_asc", label: "Jahr ▲" }
+          ];
+          sortGroupHtml = '<select class="sort-select" onchange="onSortSelectChange(this.value)" title="Archiv-Sortierung wählen">' +
+            localSortOptions.map(opt =>
+              '<option value="' + opt.value + '"' + (effLocalSort === opt.value ? ' selected' : '') + '>' + esc(opt.label) + '</option>'
+            ).join('') +
           '</select>';
         } else if (showFullSortCriteria) {
+          const useExplicitDefault = !defaultSortSpec.distinctLabel;
+          const effSortVal = useExplicitDefault
+            ? (curSort === "default"
+                ? defaultSortSpec.sortKey
+                : (curSort === "dir_asc" ? flipSortDirectionClient(defaultSortSpec.sortKey) : curSort))
+            : curSort;
+          const fullSortOptions = [];
+          if (!useExplicitDefault) {
+            fullSortOptions.push({ value: "default", label: defaultSortSpec.label });
+          }
+          if (allowAddedSort) {
+            fullSortOptions.push({ value: "added_desc", label: "Zuletzt hinzugefügt ▼" });
+            fullSortOptions.push({ value: "added_asc", label: "Zuletzt hinzugefügt ▲" });
+          }
+          const baseSortCandidates = [
+            { value: "pop_desc", label: "Beliebt ▼" },
+            { value: "pop_asc", label: "Beliebt ▲" },
+            { value: "rating_desc", label: "Bewertung ▼" },
+            { value: "rating_asc", label: "Bewertung ▲" },
+            { value: "year_desc", label: "Jahr ▼" },
+            { value: "year_asc", label: "Jahr ▲" }
+          ];
+          baseSortCandidates.forEach(opt => {
+            if (!useExplicitDefault && defaultSortSpec.distinctLabel && opt.value === defaultSortSpec.sortKey && (curMode === "gems" || isColView || isUniView)) {
+              return;
+            }
+            fullSortOptions.push(opt);
+          });
           sortGroupHtml = '<select class="sort-select" onchange="onSortSelectChange(this.value)" title="Sortierreihenfolge wählen">' +
-            '<option value="default"' + (curSort === 'default' ? ' selected' : '') + '>' + esc(defaultSortSpec.label) + '</option>' +
-            (isVipActive ? (
-              '<option value="added_desc"' + (curSort === 'added_desc' ? ' selected' : '') + '>Hinzugefügt am ▼</option>' +
-              '<option value="added_asc"' + (curSort === 'added_asc' ? ' selected' : '') + '>Hinzugefügt am ▲</option>'
-            ) : '') +
-            '<option value="pop_desc"' + (curSort === 'pop_desc' ? ' selected' : '') + '>Beliebt ▼</option>' +
-            '<option value="pop_asc"' + (curSort === 'pop_asc' ? ' selected' : '') + '>Beliebt ▲</option>' +
-            '<option value="rating_desc"' + (curSort === 'rating_desc' ? ' selected' : '') + '>Bewertung ▼</option>' +
-            '<option value="rating_asc"' + (curSort === 'rating_asc' ? ' selected' : '') + '>Bewertung ▲</option>' +
-            '<option value="year_desc"' + (curSort === 'year_desc' ? ' selected' : '') + '>Jahr ▼</option>' +
-            '<option value="year_asc"' + (curSort === 'year_asc' ? ' selected' : '') + '>Jahr ▲</option>' +
+            fullSortOptions.map(opt =>
+              '<option value="' + opt.value + '"' + (effSortVal === opt.value ? ' selected' : '') + '>' + esc(opt.label) + '</option>'
+            ).join('') +
           '</select>';
         } else if (curMode !== 'trend') {
           const isAsc = curSort === 'dir_asc' || curSort.endsWith('_asc');
+          const ascLabel = curMode === 'new'
+            ? 'Älteste ▲'
+            : (curMode === 'top'
+                ? 'Bewertung ▲'
+                : (curMode === 'gems' ? 'Geheimtipps ▲' : 'Beliebt ▲'));
           sortGroupHtml = '<select class="sort-select" onchange="onSortSelectChange(this.value)" title="Reihenfolge umkehren (Absteigend / Aufsteigend)">' +
             '<option value="default"' + (!isAsc ? ' selected' : '') + '>' + esc(defaultSortSpec.label) + '</option>' +
-            '<option value="dir_asc"' + (isAsc ? ' selected' : '') + '>Sortierung: Aufsteigend ▲</option>' +
+            '<option value="dir_asc"' + (isAsc ? ' selected' : '') + '>' + esc(ascLabel) + '</option>' +
           '</select>';
         }
 
-        const curScope = state.searchScope || 'all';
+        const trendModeOptionLabel = isLocalCatalogOnlyDiscover
+          ? (isVipActive ? 'Alle VIP' : 'Archiv')
+          : (state.currentCompanyId ? 'Studio-Hits' : 'Trending');
         const modeOrScopeHtml = state.isSearchMode
           ? (
             '<select id="searchScopeSelect" class="mode-filter-select active-mode" onchange="onSearchScopeChange(this.value)" title="Suchbereich einschränken">' +
@@ -1154,9 +1199,9 @@
             '</select>'
           )
           : (
-            '<select class="mode-filter-select ' + (isDiscoverView ? 'active-mode' : '') + '" onchange="onModeSelectChange(this.value)" title="Kategorie-Modus wählen (Trending, Beliebt, Top, Geheimtipps, Neuheiten)">' +
+            '<select class="mode-filter-select ' + (isDiscoverView ? 'active-mode' : '') + '" onchange="onModeSelectChange(this.value)" title="Kategorie-Modus wählen">' +
               (!isDiscoverView ? '<option value="" selected disabled hidden>Modus wählen...</option>' : '') +
-              '<option value="trend"' + (isDiscoverView && curMode === 'trend' ? ' selected' : '') + '>Trending</option>' +
+              '<option value="trend"' + (isDiscoverView && curMode === 'trend' ? ' selected' : '') + '>' + esc(trendModeOptionLabel) + '</option>' +
               '<option value="pop"' + (isDiscoverView && curMode === 'pop' ? ' selected' : '') + '>Beliebt</option>' +
               '<option value="top"' + (isDiscoverView && curMode === 'top' ? ' selected' : '') + '>Top Bewertet</option>' +
               '<option value="gems"' + (isDiscoverView && curMode === 'gems' ? ' selected' : '') + '>Geheimtipps</option>' +
@@ -1164,7 +1209,6 @@
             '</select>'
           );
 
-        const vipCapable = isCurrentUserVip();
         const ownedPlats = typeof getOwnedPlatformsClient === "function" ? getOwnedPlatformsClient() : [];
         const ownedHasVip = ownedPlats.includes("vip");
         const ownedStreamPlats = ownedPlats.filter(id => id !== "vip");
@@ -1192,24 +1236,26 @@
           : ('● VIP + ' + incPlatforms.length + ' Anbieter');
         const showDedicatedVipOption = Boolean(vipCapable && !(ownedPlats.length === 1 && ownedPlats[0] === "vip"));
 
-        const providerSelectHtml = '<select class="new-filter-select ' + (isProviderFiltered ? 'active-new' : '') + '" onchange="onProviderFilterSelectChange(this.value)" title="Standard-Abo (VIP / Meine Abos) oder Streaming-Anbieter wählen">' +
-          (ownedPlats.length > 0
-            ? '<option value="__owned__"' + (activeProviderVal === '__owned__' ? ' selected' : '') + '>' + esc(ownedOptionLabel) + '</option>'
-            : '') +
-          (showDedicatedVipOption
-            ? '<option value="vip"' + (activeProviderVal === 'vip' ? ' selected' : '') + '>● Nur VIP-Streams</option>'
-            : '') +
-          '<option value="all"' + (activeProviderVal === 'all' ? ' selected' : '') + '>Alle Anbieter</option>' +
-          (activeProviderVal === '__vip_combo__'
-            ? '<option value="__vip_combo__" selected disabled hidden>' + esc(vipComboLabel) + '</option>'
-            : '') +
-          (activeProviderVal === '__multi__'
-            ? '<option value="__multi__" selected disabled hidden>' + esc(multiComboLabel) + '</option>'
-            : '') +
-          PLATFORM_OPTIONS_CLIENT.map(pl =>
-            '<option value="' + esc(pl.id) + '"' + (activeProviderVal === pl.id ? ' selected' : '') + '>' + esc(pl.label) + '</option>'
-          ).join('') +
-        '</select>';
+        const providerSelectHtml = isNonStreamSearchScope
+          ? ''
+          : ('<select class="new-filter-select ' + (isProviderFiltered ? 'active-new' : '') + '" onchange="onProviderFilterSelectChange(this.value)" title="Standard-Abo (VIP / Meine Abos) oder Streaming-Anbieter wählen">' +
+              (ownedPlats.length > 0
+                ? '<option value="__owned__"' + (activeProviderVal === '__owned__' ? ' selected' : '') + '>' + esc(ownedOptionLabel) + '</option>'
+                : '') +
+              (showDedicatedVipOption
+                ? '<option value="vip"' + (activeProviderVal === 'vip' ? ' selected' : '') + '>● Nur VIP-Streams</option>'
+                : '') +
+              '<option value="all"' + (activeProviderVal === 'all' ? ' selected' : '') + '>Alle Anbieter</option>' +
+              (activeProviderVal === '__vip_combo__'
+                ? '<option value="__vip_combo__" selected disabled hidden>' + esc(vipComboLabel) + '</option>'
+                : '') +
+              (activeProviderVal === '__multi__'
+                ? '<option value="__multi__" selected disabled hidden>' + esc(multiComboLabel) + '</option>'
+                : '') +
+              PLATFORM_OPTIONS_CLIENT.map(pl =>
+                '<option value="' + esc(pl.id) + '"' + (activeProviderVal === pl.id ? ' selected' : '') + '>' + esc(pl.label) + '</option>'
+              ).join('') +
+            '</select>');
 
         const qualityOpts = (typeof QUALITY_FILTER_OPTIONS_CLIENT !== "undefined" && Array.isArray(QUALITY_FILTER_OPTIONS_CLIENT))
           ? QUALITY_FILTER_OPTIONS_CLIENT
@@ -1220,14 +1266,14 @@
               { id: "720p", label: "720p HD", shortLabel: "720p" },
               { id: "sd", label: "SD / Sonstige", shortLabel: "SD" }
             ];
-        const quickQualitySelectHtml = vipCapable
+        const quickQualitySelectHtml = (vipCapable && !isNonStreamSearchScope)
           ? ('<select id="ffQuickQualitySelect" class="sort-select quality-filter-select ' + (activeQuickQuality ? 'is-active' : '') + '" onchange="setQuickQualityFilterClient(this.value)" title="Stream-Qualität wählen (Alle, 4K/UHD, 1080p, 720p, SD)">' +
               qualityOpts.map(qOpt =>
                 '<option value="' + esc(qOpt.id) + '"' + (activeQuickQuality === qOpt.id ? ' selected' : '') + '>' + esc(qOpt.shortLabel || qOpt.label) + '</option>'
               ).join("") +
             '</select>')
           : '';
-        const quickDePillHtml = vipCapable
+        const quickDePillHtml = (vipCapable && !isNonStreamSearchScope)
           ? ('<button type="button" id="ffQuickDeBtn" class="btn ff-quick-pill-btn ' + (s.quickFilterDe ? 'is-active' : '') + '" aria-pressed="' + (s.quickFilterDe ? 'true' : 'false') + '" onclick="toggleQuickFilterPillClient(\\'de\\')" title="Nur Streams mit deutscher Tonspur"><span class="ff-btn-label">DE</span></button>')
           : '';
 
@@ -1240,12 +1286,15 @@
           totalActiveFilters > expectedOwnedFilterCount ||
           (ownedPlats.length > 0 && !isMatchingOwnedStandard)
         );
-        const hasCustomSortOrMode = isVipDiscoverOnly
-          ? Boolean(curSort && curSort !== "default" && curSort !== "added_desc")
-          : Boolean(
-              (curSort && curSort !== "default") ||
-              (isDiscoverView && curMode && curMode !== "trend")
-            );
+        const isExplicitSortDifferent = Boolean(
+          curSort &&
+          curSort !== "default" &&
+          (defaultSortSpec.distinctLabel || curSort !== defaultSortSpec.sortKey)
+        );
+        const hasCustomSortOrMode = Boolean(
+          isExplicitSortDifferent ||
+          (isDiscoverView && curMode && curMode !== "trend")
+        );
         const showQuickResetBtn = hasNonDefaultFilters || hasCustomSortOrMode;
 
         if (typeof syncTopBarFilterIndicatorsClient === "function") {
@@ -2190,10 +2239,15 @@
         // Verlauf „Zuletzt gesehen“ ist zentral im rechten Schnellmenü integriert (keine doppelte Leiste auf der Hauptseite)
         const recentStripMountHtml = "";
 
+        const isLocalOnlyHeader = typeof isLocalCatalogOnlyDiscoverClient === "function"
+          ? isLocalCatalogOnlyDiscoverClient(state.settings)
+          : false;
         const baseModeTitle = state.currentCompanyId
           ? (getStudioIconSvgClient(state.currentCompanyName || "", "ui-ico") + "Studio: " + esc(state.currentCompanyName || "Filmstudio"))
           : state.mode === "trend"
-            ? (uiIcoClient("flame", "ui-ico") + "Trending")
+            ? (isLocalOnlyHeader
+                ? (uiIcoClient("sparkles", "ui-ico") + (state.settings?.onlyVipStreams ? "VIP-Archiv" : "Stream-Archiv"))
+                : (uiIcoClient("flame", "ui-ico") + "Trending"))
             : state.mode === "pop"
               ? (uiIcoClient("star", "ui-ico") + "Beliebt")
               : state.mode === "top"
@@ -2206,7 +2260,9 @@
           : [];
         const providerTitleParts = [];
         if ((state.settings?.onlyVipStreams || state.settings?.ownedVipUnion) && isCurrentUserVip()) {
-          providerTitleParts.push(uiIcoClient("star", "ui-ico-sm") + (state.settings?.ownedVipUnion ? 'VIP' : 'VIP-Streams'));
+          if (!(isLocalOnlyHeader && state.mode === "trend" && state.settings?.onlyVipStreams)) {
+            providerTitleParts.push(uiIcoClient("star", "ui-ico-sm") + (state.settings?.ownedVipUnion ? 'VIP' : 'VIP-Streams'));
+          }
         }
         if (activeIncPlats.length === 1) {
           providerTitleParts.push(getPlatformIconSvgClient(activeIncPlats[0], "ui-ico-sm") + esc(getPlatformDisplayLabelClient(activeIncPlats[0])));
@@ -2219,7 +2275,9 @@
           ? ((state.isSearchMode ? uiIcoClient("search", "ui-ico") : (isColView ? getWorldIconSvgClient("collection", cleanCustomTitle, "ui-ico") : (isUniView ? getWorldIconSvgClient("universe", state.currentUniverseId || cleanCustomTitle, "ui-ico") : (isPerView ? uiIcoClient("user", "ui-ico") : "")))) + esc(cleanCustomTitle || customTitle))
           : (baseModeTitle + providerTitleSuffix);
 
-        const showTop10Ranks = !state.isSearchMode && state.currentView === "discover" && state.mode === "trend" && !state.currentCompanyId;
+        const showTop10Ranks = typeof shouldShowTop10RankBadgesClient === "function"
+          ? shouldShowTop10RankBadgesClient()
+          : (!state.isSearchMode && state.currentView === "discover" && state.mode === "trend" && !state.currentCompanyId);
         const isMixedMediaView = Boolean(state.isSearchMode || isColView || isUniView || isPerView);
         const curPage = Math.max(1, Number(state.page) || 1);
         const startPage = Math.max(1, Math.min(curPage, Number(state.startPage) || 1));

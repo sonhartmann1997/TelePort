@@ -87,8 +87,11 @@
         background: rgba(24, 27, 34, 0.92);
       }
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] header,
-      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] :is(.sidebar-drawer, .sidebar-right-subpanel, .tv-quick-jump-elevator, .tv-elevator-subpanel, .floating-filter-bar, .detail-sticky-mini-header, .detail-delivery-popover, .search-autocomplete-box, .search-genre-dropdown-overlay) {
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] :is(.sidebar-drawer, .sidebar-right-subpanel, .tv-quick-jump-elevator, .tv-elevator-subpanel, .floating-filter-bar, .detail-sticky-mini-header, .detail-delivery-popover, .search-autocomplete-box) {
         background: rgba(248, 250, 252, 0.96);
+      }
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .search-genre-dropdown-overlay {
+        background: #ffffff;
       }
       /* Ultraleichte Open-Animation auf schwachen Geräten: reines 110ms Opacity-Fade ohne Vertikal-Slide oder Glow-Layer */
       body[data-perf="lite"]:not([data-device="tv"]) .modal-backdrop {
@@ -3223,7 +3226,7 @@
           right: 8px;
         }
         .genre-overlay-grid {
-          grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
+          grid-template-columns: repeat(auto-fill, minmax(min(calc(138px * var(--scale-text, 1)), 100%), 1fr));
         }
         .hero-curtain-shell:not(.is-collapsed) { margin-top: calc(-1 * var(--sticky-header-height, 54px)); margin-bottom: 0px; }
         .hero-stage-wrap { margin: 0; }
@@ -5607,6 +5610,9 @@
         flex-direction: column;
         gap: 12px;
       }
+      .tp-pl-creator-box > * {
+        flex-shrink: 0;
+      }
       .tp-pl-section-label {
         font-size: 11px;
         font-weight: 800;
@@ -5677,8 +5683,10 @@
         display: flex;
         flex-direction: column;
         gap: 5px;
-        max-height: 230px;
+        max-height: clamp(160px, 34dvh, 260px);
         overflow-y: auto;
+        overscroll-behavior: contain;
+        -webkit-overflow-scrolling: touch;
         padding: 2px;
       }
       .tp-pl-pick-row {

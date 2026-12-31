@@ -2449,6 +2449,7 @@
               type: "button",
               "class": "genre-overlay-chip" + (curGenreId === idStr ? " active" : ""),
               "data-genre-val": idStr,
+              title: String(gName),
               onClick: () => selectGenreFromSearchOverlay(idStr)
             }, [
               tpGenreIcoNodeClient(gName),

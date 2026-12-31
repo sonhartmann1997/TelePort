@@ -2144,21 +2144,20 @@
       /* Schwebendes Dropdown-Overlay mit Genre-Chips */
       .search-genre-dropdown-overlay {
         position: absolute;
-        left: 14px;
-        right: 14px;
+        left: 12px;
+        right: 12px;
         top: calc(100% + 6px);
-        max-width: 680px;
+        max-width: min(calc(760px * var(--scale-text, 1)), calc(100vw - 24px));
         margin: 0 auto;
-        background: rgba(19, 21, 26, 0.98);
-        backdrop-filter: blur(20px);
-        -webkit-backdrop-filter: blur(20px);
-        border: 1px solid rgba(255, 255, 255, 0.13);
-        border-radius: 13px;
-        box-shadow: 0 20px 48px rgba(0, 0, 0, 0.78);
-        padding: 10px 12px 12px;
+        background: #0c0e13;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 14px;
+        box-shadow: 0 22px 52px rgba(0, 0, 0, 0.82);
+        padding: 12px 14px 14px;
         z-index: 85;
         display: none;
         animation: fadeIn 0.16s ease;
+        box-sizing: border-box;
       }
       .search-genre-dropdown-overlay.open {
         display: block;
@@ -2174,21 +2173,22 @@
         border-bottom: 1px solid rgba(255, 255, 255, 0.08);
       }
       .genre-overlay-title {
-        font-size: calc(12px * var(--scale-text));
-        font-weight: 800;
+        font-size: clamp(13px, calc(13.5px * var(--scale-text, 1)), 18px);
+        font-weight: 700;
         color: #e5e7eb;
-        letter-spacing: 0.2px;
+        letter-spacing: -0.01em;
+        line-height: 1.25;
         display: inline-flex;
         align-items: center;
-        gap: 8px;
+        gap: 10px;
         flex-wrap: wrap;
       }
       .genre-overlay-type-pills {
         display: inline-flex;
         align-items: center;
         gap: 3px;
-        padding: 2px;
-        border-radius: 8px;
+        padding: 3px;
+        border-radius: 9px;
         background: rgba(255, 255, 255, 0.05);
         border: 1px solid rgba(255, 255, 255, 0.10);
       }
@@ -2200,11 +2200,13 @@
         background: transparent;
         border: 0;
         color: #9ca3af;
-        font-size: 11px;
-        font-weight: 800;
-        padding: 3px 8px;
+        font-size: clamp(11px, calc(11.5px * var(--scale-text, 1)), 15px);
+        font-weight: 600;
+        line-height: 1.2;
+        padding: 4px 10px;
         border-radius: 6px;
         cursor: pointer;
+        white-space: nowrap;
         transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease, opacity 0.14s ease;
       }
       .genre-overlay-type-btn.spatial-focus {
@@ -2268,32 +2270,47 @@
       }
       .genre-overlay-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(126px, 1fr));
-        gap: 6px;
-        max-height: 290px;
+        grid-template-columns: repeat(auto-fill, minmax(min(calc(154px * var(--scale-text, 1)), 100%), 1fr));
+        gap: 8px;
+        max-height: min(360px, calc(100dvh - 130px));
         overflow-y: auto;
         overflow-x: hidden;
-        padding: 6px;
+        overscroll-behavior: contain;
+        -webkit-overflow-scrolling: touch;
+        padding: 4px 2px 2px;
         box-sizing: border-box;
       }
       .genre-overlay-chip {
         background: rgba(255, 255, 255, 0.05);
-        border: 1px solid rgba(255, 255, 255, 0.10);
+        border: 1px solid rgba(255, 255, 255, 0.11);
         color: #f3f4f6;
-        border-radius: 8px;
-        padding: 7px 10px;
-        font-size: calc(12px * var(--scale-text));
-        font-weight: 700;
+        border-radius: 10px;
+        padding: 9px 12px;
+        min-height: 40px;
+        min-width: 0;
+        font-size: clamp(12px, calc(12.5px * var(--scale-text, 1)), 16.5px);
+        font-weight: 600;
+        line-height: 1.25;
+        letter-spacing: -0.005em;
         cursor: pointer;
         display: flex;
         align-items: center;
-        gap: 6px;
+        gap: 8px;
         text-align: left;
-        white-space: nowrap;
+        overflow: hidden;
+        box-sizing: border-box;
+        transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+      }
+      .genre-overlay-chip > svg {
+        flex-shrink: 0;
+      }
+      .genre-overlay-chip > span {
+        min-width: 0;
+        flex: 1 1 auto;
+        display: block;
         overflow: hidden;
         text-overflow: ellipsis;
-        box-sizing: border-box;
-        transition: background 0.15s ease, border-color 0.15s ease;
+        white-space: nowrap;
       }
       .genre-overlay-chip.spatial-focus {
         background: rgba(255, 255, 255, 0.12);

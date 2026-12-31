@@ -2469,7 +2469,21 @@
         return false;
       }
 
+      function isOverlayAboveSideMenuOpenClient(ev) {
+        if (document.getElementById("subModalOverlayRoot")?.firstElementChild) return true;
+        if (document.getElementById("customDialogRoot")?.firstElementChild) return true;
+        if (document.getElementById("personSpotlightOverlayRoot")?.firstElementChild) return true;
+        if (document.getElementById("lightboxRoot")?.firstElementChild) return true;
+        if (document.getElementById("pageJumpModalRoot")?.firstElementChild) return true;
+        if (typeof getTopTpVaultOverlayClient === "function" && getTopTpVaultOverlayClient()) return true;
+        if (ev && ev.target && typeof ev.target.closest === "function" && ev.target.closest("#subModalOverlayRoot, #customDialogRoot, #personSpotlightOverlayRoot, #lightboxRoot, .submodal-backdrop, .tp-overlay-backdrop, .page-jump-modal-backdrop, .search-genre-dropdown-overlay, .search-autocomplete-box")) {
+          return true;
+        }
+        return false;
+      }
+
       function handleSideMenuWheelLockClient(ev) {
+        if (isOverlayAboveSideMenuOpenClient(ev)) return false;
         if (!isAnySideMenuOpenClient()) return false;
         const scrollHost = ev.target && typeof ev.target.closest === "function"
           ? ev.target.closest(".sidebar-body, .sidebar-right-subpanel, .rm-entries-scroll")
@@ -2488,6 +2502,7 @@
       }
 
       function handleSideMenuTouchMoveLockClient(ev) {
+        if (isOverlayAboveSideMenuOpenClient(ev)) return false;
         if (!isAnySideMenuOpenClient()) return false;
         const scrollHost = ev.target && typeof ev.target.closest === "function"
           ? ev.target.closest(".sidebar-body, .sidebar-right-subpanel, .rm-entries-scroll")

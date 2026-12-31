@@ -2840,6 +2840,8 @@
         max-width: 520px;
         max-height: calc(100dvh - 28px - var(--tg-safe-top, env(safe-area-inset-top, 0px)) - var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)));
         overflow-y: auto;
+        overscroll-behavior: contain;
+        -webkit-overflow-scrolling: touch;
         padding: 20px 22px;
         box-shadow: 0 24px 60px rgba(0,0,0,0.92);
         box-sizing: border-box;

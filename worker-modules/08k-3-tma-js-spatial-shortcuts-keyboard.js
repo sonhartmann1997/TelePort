@@ -1464,6 +1464,17 @@
             return;
           }
           if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key && ev.key.length === 1 && /[a-zA-Z0-9äöüÄÖÜß]/.test(ev.key)) {
+            const rmSubOpenForType = Boolean(elevForKeys.classList.contains("has-subpanel") && rmSub && rmSub.offsetParent !== null);
+            const rmQ = rmSubOpenForType ? document.getElementById("rmQueryInput") : null;
+            if (rmQ && rmQ.offsetParent !== null && !rmQ.disabled) {
+              setSpatialFocus(rmQ, false);
+              rmQ.focus();
+              try {
+                const len = String(rmQ.value || "").length;
+                rmQ.setSelectionRange(len, len);
+              } catch (_selErr) {}
+              return;
+            }
             ev.preventDefault();
             ev.stopPropagation();
             if (inRmSubKey && rmEntriesMount) {

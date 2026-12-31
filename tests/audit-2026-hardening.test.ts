@@ -4070,7 +4070,115 @@ print("COCKPIT_PY_OK")
   }
   console.log('[PASS] 36. Flatpak Cockpit 6-mode sort, account/device filters, German keyword search, session pills & 30d admin-logout exclusion');
 
-  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (36/36)');
+  // 37. TMA UX/UI hardening: Playlist Creator wheel/touch unlock, Genre overlay flex-ellipsis & opaque light theme,
+  //     Right-Sidebar Merkliste type-to-search, and Cover Overview filter/sort contradiction guards.
+  {
+    const wishlistGridSrc = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08c-5-tma-js-wishlist-grid-catalog.js'), 'utf8');
+    const detailSeasonsSrc = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08e-4-tma-js-detail-similar-seasons.js'), 'utf8');
+    const cinemaVarsSrc = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08a-2-tma-css-cinema-vars.js'), 'utf8');
+    const polishShellSrc = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08b-3-tma-css-polish-body-shell.js'), 'utf8');
+    const shortcutsSrc = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08k-3-tma-js-spatial-shortcuts-keyboard.js'), 'utf8');
+    const filtersSrc = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08e-1-tma-js-discover-provider-filters.js'), 'utf8');
+    const gridSrc = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08e-2-tma-js-search-collections-grid.js'), 'utf8');
+
+    assert.ok(
+      wishlistGridSrc.includes('function isOverlayAboveSideMenuOpenClient(ev)') &&
+        wishlistGridSrc.includes('if (isOverlayAboveSideMenuOpenClient(ev)) return false;'),
+      'Side-menu wheel/touch lock must yield when a submodal/overlay (Playlist Creator) is open'
+    );
+    assert.ok(
+      detailSeasonsSrc.includes('if (document.getElementById("subModalOverlayRoot")?.firstElementChild) return;'),
+      'Detail modal wheel handler must yield when subModalOverlayRoot is open'
+    );
+    assert.ok(
+      cinemaVarsSrc.includes('.genre-overlay-chip > span {') &&
+        cinemaVarsSrc.includes('text-overflow: ellipsis;') &&
+        cinemaVarsSrc.includes('minmax(min(calc(154px * var(--scale-text, 1)), 100%), 1fr)'),
+      'Genre overlay must scale grid columns with --scale-text and apply ellipsis on inner <span>'
+    );
+    assert.ok(
+      polishShellSrc.includes('body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .search-genre-dropdown-overlay {\n        background: #ffffff;'),
+      'Light theme lite-mode must keep Genre overlay fully opaque #ffffff'
+    );
+    assert.ok(
+      shortcutsSrc.includes('const rmSubOpenForType = Boolean(elevForKeys.classList.contains("has-subpanel") && rmSub && rmSub.offsetParent !== null);') &&
+        shortcutsSrc.includes('const rmQ = rmSubOpenForType ? document.getElementById("rmQueryInput") : null;'),
+      'Right-sidebar Merkliste open subpanel must route printable typing straight into #rmQueryInput'
+    );
+    assert.ok(
+      gridSrc.includes("const trendModeOptionLabel = isLocalCatalogOnlyDiscover") &&
+        gridSrc.includes("? (isVipActive ? 'Alle VIP' : 'Archiv')") &&
+        gridSrc.includes("const isNonStreamSearchScope = Boolean(state.isSearchMode && (curScope === 'person' || curScope === 'collection'));"),
+      'Cover Overview must avoid contradictory Trending+Archiv labels and hide stream controls on person/collection search'
+    );
+
+    // Pure logic evaluation of filter/sort helpers extracted from 08e-1
+    const fnStart = filtersSrc.indexOf('function isLocalCatalogOnlyDiscoverClient(');
+    const fnEnd = filtersSrc.indexOf('function selectMode(', fnStart);
+    assert.ok(fnStart > 0 && fnEnd > fnStart, 'Filter/sort helper block must be present in 08e-1');
+    const helperCode = filtersSrc.slice(fnStart, fnEnd);
+    const runFilterHarness = (stateObj: any, isVip: boolean) => {
+      const harness = new Function(
+        'state',
+        'isCurrentUserVip',
+        'getActiveQuickQualityClient',
+        `${helperCode}
+        return {
+          isLocalOnly: isLocalCatalogOnlyDiscoverClient(),
+          defaultSpec: resolveCatalogDefaultSortSpecClient(),
+          sanitize: (v, m) => sanitizeSortForCurrentContextClient(v, m),
+          top10: shouldShowTop10RankBadgesClient()
+        };`
+      );
+      return harness(
+        stateObj,
+        () => isVip,
+        (s: any) => String(s?.quickFilterQuality || (s?.quickFilter4k ? '4k' : ''))
+      );
+    };
+
+    const vipTrend = runFilterHarness(
+      { isSearchMode: false, currentView: 'discover', mode: 'trend', sort: 'default', genreId: 'all', settings: { onlyVipStreams: true } },
+      true
+    );
+    assert.equal(vipTrend.isLocalOnly, true);
+    assert.equal(vipTrend.defaultSpec.sortKey, 'added_desc');
+    assert.equal(vipTrend.top10, false, 'VIP archive must not display #1..#10 Trending badges');
+
+    const vipTop = runFilterHarness(
+      { isSearchMode: false, currentView: 'discover', mode: 'top', sort: 'default', genreId: 'all', settings: { onlyVipStreams: true } },
+      true
+    );
+    assert.equal(vipTop.defaultSpec.sortKey, 'rating_desc', 'VIP + Top Bewertet must default to rating_desc, not added_desc');
+
+    const plainTrend = runFilterHarness(
+      { isSearchMode: false, currentView: 'discover', mode: 'trend', sort: 'default', genreId: 'all', settings: { onlyVipStreams: false } },
+      true
+    );
+    assert.equal(plainTrend.isLocalOnly, false);
+    assert.equal(plainTrend.defaultSpec.label, 'Trending');
+    assert.equal(plainTrend.top10, true);
+    assert.equal(plainTrend.sanitize('year_asc', 'trend'), 'default', 'Unfiltered Trending must drop stale hidden sort');
+    assert.equal(plainTrend.sanitize('added_desc', 'trend'), 'default', 'Non-VIP Trending must drop added_desc');
+
+    const trendResorted = runFilterHarness(
+      { isSearchMode: false, currentView: 'discover', mode: 'trend', sort: 'rating_desc', genreId: '28', settings: { onlyVipStreams: false } },
+      true
+    );
+    assert.equal(trendResorted.top10, false, 'Re-sorted Trending must hide #1..#10 rank badges');
+
+    const qualityOnly = runFilterHarness(
+      { isSearchMode: false, currentView: 'discover', mode: 'trend', sort: 'default', genreId: 'all', settings: { onlyVipStreams: false, quickFilterQuality: '4k' } },
+      true
+    );
+    assert.equal(qualityOnly.isLocalOnly, true);
+    assert.equal(qualityOnly.defaultSpec.sortKey, 'added_desc');
+    assert.equal(qualityOnly.top10, false);
+    assert.equal(qualityOnly.sanitize('added_asc', 'trend'), 'added_asc');
+  }
+  console.log('[PASS] 37. Playlist Creator scroll unlock, Genre overlay typography, Merkliste type-to-search & Cover Overview filter/sort guards');
+
+  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (37/37)');
 }
 
 runTests().catch((err) => {
