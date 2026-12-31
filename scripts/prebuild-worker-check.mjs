@@ -225,6 +225,32 @@ async function verifyAndAssembleWorker() {
         .replace(/^\s*"configVersion":\s*\d+,\r?\n/m, '');
       fs.writeFileSync(bunLockPath, normalizedLock, 'utf8');
     }
+    const pkgPath = path.join(rootDir, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      const lockText = fs.readFileSync(bunLockPath, 'utf8');
+      const wsMatch = lockText.match(/"workspaces"\s*:\s*\{\s*""\s*:\s*\{([\s\S]*?)\n    \}/);
+      if (wsMatch) {
+        const wsBlock = wsMatch[1];
+        const mismatches = [];
+        for (const section of ['dependencies', 'devDependencies']) {
+          const deps = pkg[section];
+          if (!deps || typeof deps !== 'object') continue;
+          for (const [name, ver] of Object.entries(deps)) {
+            const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const m = wsBlock.match(new RegExp(`"${escaped}"\\s*:\\s*"([^"]+)"`));
+            if (!m || m[1] !== ver) {
+              mismatches.push(`${section}.${name}: package.json="${ver}" vs bun.lock="${m ? m[1] : 'MISSING'}"`);
+            }
+          }
+        }
+        if (mismatches.length > 0) {
+          console.error('[Pre-Build Check] bun.lock driftet von package.json ab (bricht Cloudflare Workers Builds):');
+          for (const line of mismatches) console.error(`  ❌ ${line}`);
+          process.exit(1);
+        }
+      }
+    }
   }
 
   // 1. Pre-assembly static analysis on individual files in worker-modules/
