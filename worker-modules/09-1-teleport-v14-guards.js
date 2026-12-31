@@ -462,6 +462,21 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         "vip_watch_alerts",
         `CREATE INDEX IF NOT EXISTS idx_vip_watch_alerts_due ON vip_watch_alerts (status, notify_bot, bot_notified_at, next_attempt_at, available_at)`,
       ],
+      [
+        "idx_ingest_inbox_status_created",
+        "channel_ingest_inbox",
+        `CREATE INDEX IF NOT EXISTS idx_ingest_inbox_status_created ON channel_ingest_inbox (status, chat_id, created_at)`,
+      ],
+      [
+        "idx_ingest_inbox_status_locked",
+        "channel_ingest_inbox",
+        `CREATE INDEX IF NOT EXISTS idx_ingest_inbox_status_locked ON channel_ingest_inbox (status, locked_until)`,
+      ],
+      [
+        "idx_archive_mirror_status_updated",
+        "archive_mirror_queue",
+        `CREATE INDEX IF NOT EXISTS idx_archive_mirror_status_updated ON archive_mirror_queue (status, updated_at)`,
+      ],
     ];
 
     const missingCreateStmts = [];
@@ -3413,7 +3428,7 @@ async function tpV14HandleTmaAuth(request, url, env) {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     return await rawDb
       .prepare(
-        "SELECT u.user_hash, u.role, u.status, m.db_epoch_id, m.current_key_version, m.min_write_key_version, m.catalog_revision_id, (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AS active_device_count, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL) ELSE 0 END AS this_device_registered, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NOT NULL) ELSE 0 END AS this_device_revoked, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL AND d.reg_mac_b64u != '') ELSE 0 END AS this_device_has_reg_mac, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.key_version = COALESCE(m.current_key_version, 1) AND k.status = 'active') AS active_key_count, (SELECT COUNT(1) FROM key_envelopes) AS total_key_envelopes FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
+        "SELECT u.user_hash, u.role, u.status, m.db_epoch_id, m.current_key_version, m.min_write_key_version, m.catalog_revision_id, (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AS active_device_count, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL) ELSE 0 END AS this_device_registered, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NOT NULL) ELSE 0 END AS this_device_revoked, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL AND d.reg_mac_b64u != '') ELSE 0 END AS this_device_has_reg_mac, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.key_version = COALESCE(m.current_key_version, 1) AND k.status = 'active') AS active_key_count, (CASE WHEN EXISTS(SELECT 1 FROM key_envelopes) THEN 1 ELSE 0 END) AS total_key_envelopes FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
       )
       .bind(userHash, reqDeviceId)
       .first();

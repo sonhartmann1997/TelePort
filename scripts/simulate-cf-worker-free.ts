@@ -735,6 +735,20 @@ async function runSimulation(mode: SimMode, assembledSource: string) {
   results.push(r1.metrics);
   const catalogEtag = r1.res.headers.get('ETag') || '';
 
+  // 1b. Regression Guard: Catalog Page-2 (cursor_rev > 0) must NEVER re-run COUNT(1) full scan!
+  const r1b = await invoke(
+    '1b. Catalog Page-2 (no COUNT scan)',
+    'GET',
+    '/api/v1/catalog/sync?since_revision=0&cursor_rev=1&limit=250',
+    { token: users[0].sessionToken }
+  );
+  results.push(r1b.metrics);
+  if (r1b.metrics.d1RowsRead > 260) {
+    throw new Error(
+      `D1 Read-Storm regression: Catalog Page-2 read ${r1b.metrics.d1RowsRead} rows (expected <= 260; COUNT(1) full-table scan?)`
+    );
+  }
+
   // 2. Warm Isolate-RAM Hit (User 2 loads same 250 items -> 0 catalog D1 reads!)
   const r2 = await invoke(
     '2. Warm User-2 Catalog Sync (RAM Hit)',
