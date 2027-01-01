@@ -989,6 +989,31 @@ async function runSimulation(mode: SimMode, assembledSource: string) {
   );
   results.push(r20h.metrics);
 
+  const r20i = await invoke(
+    '20i. 0-D1 Catalog Head (200 Cold)',
+    'GET',
+    '/api/v1/catalog/head',
+    { token: users[0].sessionToken }
+  );
+  results.push(r20i.metrics);
+  const headBody = (await r20i.res.clone().json().catch(() => ({}))) as {
+    catalog_head_rev?: number;
+    db_epoch_id?: string;
+  };
+  const headEtag = r20i.res.headers.get('ETag') || '';
+  const headFreshQuery =
+    headBody.catalog_head_rev && headBody.db_epoch_id
+      ? `?since_revision=${encodeURIComponent(String(headBody.catalog_head_rev))}&db_epoch_id=${encodeURIComponent(String(headBody.db_epoch_id))}`
+      : '';
+
+  const r20j = await invoke(
+    '20j. 0-D1 Catalog Head (304 Fresh)',
+    'GET',
+    `/api/v1/catalog/head${headFreshQuery}`,
+    { token: users[0].sessionToken, headers: headEtag ? { 'If-None-Match': headEtag } : {} }
+  );
+  results.push(r20j.metrics);
+
   // 11. Cron Tick (`*/2 * * * *` -> 720 ticks/day): measure Cold tick + Warm steady-state tick
   const runCronTick = async (label: string) => {
     d1.resetCounters();

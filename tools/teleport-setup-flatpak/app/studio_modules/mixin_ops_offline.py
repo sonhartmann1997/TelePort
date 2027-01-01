@@ -197,6 +197,119 @@ class OpsOfflineMixin(OpsBotsMeshMixin, OpsLanOfflineMixin):
             success_toast_action=("Ordner öffnen", lambda d=bkp_dir: self._open_path_in_file_manager(d)),
         )
 
+    def _on_save_tg_d1_backup_config(self, _btn: Gtk.Button) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip().rstrip("/")
+        vault_dir = self.vault_dir_row.get_text().strip()
+        chat_id = self.tg_d1_backup_chat_row.get_text().strip() if hasattr(self, "tg_d1_backup_chat_row") else ""
+        cron_on = bool(self.tg_d1_backup_cron_switch.get_active()) if hasattr(self, "tg_d1_backup_cron_switch") else False
+        if not worker_url.startswith("https://"):
+            self.show_toast("Bitte zuerst eine gültige HTTPS Server-Adresse eintragen.")
+            return
+        if not chat_id or not chat_id.startswith("-"):
+            self.show_toast("Bitte eine private Kanal-/Gruppen-ID (-100...) angeben.")
+            return
+        self.cfg["tg_d1_backup_chat_id"] = chat_id
+        self.cfg["tg_d1_backup_cron"] = cron_on
+        save_config(self.cfg)
+
+        def _task() -> Tuple[bool, str]:
+            argv = [
+                "npx",
+                "tsx",
+                "scripts/admin-ops.ts",
+                "tg-backup-config",
+                "--worker-url",
+                worker_url,
+                "--vault-dir",
+                vault_dir,
+                "--chat-id",
+                chat_id,
+                "--enabled",
+                "true",
+                "--cron",
+                "true" if cron_on else "false",
+            ]
+            rc, out = self._exec_sync_host(argv, repo_dir, log_output=False)
+            if rc != 0:
+                return False, translate_teleport_cli_error(out, "Telegram-Backup-Konfiguration fehlgeschlagen.")
+            return True, "Zero-Knowledge Telegram-Backup gespeichert (Cron: " + ("aktiv" if cron_on else "manuell") + ")."
+
+        self._run_background("Telegram-Backup konfigurieren", _task)
+
+    def _on_run_tg_d1_backup_now(self, _btn: Gtk.Button) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip().rstrip("/")
+        vault_dir = self.vault_dir_row.get_text().strip()
+        chat_id = self.tg_d1_backup_chat_row.get_text().strip() if hasattr(self, "tg_d1_backup_chat_row") else ""
+        if not worker_url.startswith("https://"):
+            self.show_toast("Bitte zuerst eine gültige HTTPS Server-Adresse eintragen.")
+            return
+
+        def _task() -> Tuple[bool, str]:
+            argv = [
+                "npx",
+                "tsx",
+                "scripts/admin-ops.ts",
+                "tg-backup-now",
+                "--worker-url",
+                worker_url,
+                "--vault-dir",
+                vault_dir,
+            ]
+            if chat_id:
+                argv.extend(["--chat-id", chat_id])
+            rc, out = self._exec_sync_host(argv, repo_dir, log_output=False)
+            if rc != 0:
+                return False, translate_teleport_cli_error(out, "Verschlüsseltes Telegram-Backup fehlgeschlagen.")
+            return True, "Zero-Knowledge D1-Backup (tp_bk_*.bin) erfolgreich an Telegram gesendet."
+
+        self._run_background("Zero-Knowledge D1-Backup auf Telegram", _task)
+
+    def _on_decrypt_tg_d1_backup(self, _btn: Gtk.Button) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        dialog = Gtk.FileDialog(title="Verschlüsselte Telegram-Backup-Datei (tp_bk_*.bin) wählen")
+
+        def _on_done(dlg, res):
+            try:
+                f = dlg.open_finish(res)
+                in_path = f.get_path() if f else ""
+            except Exception:
+                return
+            if not in_path:
+                return
+            state_dir = os.path.join(os.path.expanduser("~"), ".local", "state", "teleport-import")
+            os.makedirs(state_dir, mode=0o700, exist_ok=True)
+            try:
+                os.chmod(state_dir, 0o700)
+            except OSError:
+                pass
+            base_stem = os.path.splitext(os.path.basename(in_path))[0]
+            out_path = os.path.join(state_dir, f"{base_stem}.decrypted.json")
+
+            def _task() -> Tuple[bool, str]:
+                argv = [
+                    "npx",
+                    "tsx",
+                    "scripts/admin-ops.ts",
+                    "tg-backup-decrypt",
+                    "--vault-dir",
+                    vault_dir,
+                    "--in",
+                    in_path,
+                    "--out",
+                    out_path,
+                ]
+                rc, out = self._exec_sync_host(argv, repo_dir, log_output=False)
+                if rc != 0:
+                    return False, translate_teleport_cli_error(out, "Entschlüsselung der Backup-Datei fehlgeschlagen.")
+                return True, f"Backup offline entschlüsselt gespeichert unter: {out_path}"
+
+            self._run_background("Telegram-Backup offline entschlüsseln", _task)
+
+        dialog.open(self, None, _on_done)
+
     def _on_query_d1_status(self, _btn: Gtk.Button) -> None:
         self.log_toggle_btn.set_active(True)
         repo_dir = self.repo_dir_row.get_text().strip()

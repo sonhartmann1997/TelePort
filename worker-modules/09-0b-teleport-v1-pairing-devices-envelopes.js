@@ -112,7 +112,7 @@
 
     const row = await tpV1QueryAuthRowWithBotsMaskFallback(
       rawDb,
-      "SELECT u.user_hash, u.role, u.status, u.is_vip, d.device_id, d.platform, d.device_pubkey_b64u, d.wrapped_user_key_b64u, d.revoked_at, d.last_seen_at, EXISTS(SELECT 1 FROM pairing_sessions p WHERE p.user_hash = u.user_hash AND p.device_id = d.device_id AND p.status = 'approved') AS has_approved_pairing, EXISTS(SELECT 1 FROM device_revocations dr WHERE dr.device_id = ?2) AS device_global_revoked, k.wrapped_app_key_b64u, m.db_epoch_id, m.current_key_version, m.min_write_key_version FROM allowed_users u JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 LEFT JOIN key_envelopes k ON k.user_hash = u.user_hash AND k.device_id = d.device_id AND k.key_version = m.current_key_version AND k.status = 'active' WHERE u.user_hash = ?1",
+      "SELECT u.user_hash, u.role, u.status, u.is_vip, d.device_id, d.platform, d.device_pubkey_b64u, d.wrapped_user_key_b64u, d.delivery_tg_hash, d.revoked_at, d.last_seen_at, EXISTS(SELECT 1 FROM pairing_sessions p WHERE p.user_hash = u.user_hash AND p.device_id = d.device_id AND p.status = 'approved') AS has_approved_pairing, EXISTS(SELECT 1 FROM device_revocations dr WHERE dr.device_id = ?2) AS device_global_revoked, k.wrapped_app_key_b64u, m.db_epoch_id, m.current_key_version, m.min_write_key_version FROM allowed_users u JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 LEFT JOIN key_envelopes k ON k.user_hash = u.user_hash AND k.device_id = d.device_id AND k.key_version = m.current_key_version AND k.status = 'active' WHERE u.user_hash = ?1",
       "SELECT u.user_hash, u.role, u.status, d.device_id, d.platform, d.device_pubkey_b64u, d.wrapped_user_key_b64u, d.revoked_at, d.last_seen_at, EXISTS(SELECT 1 FROM pairing_sessions p WHERE p.user_hash = u.user_hash AND p.device_id = d.device_id AND p.status = 'approved') AS has_approved_pairing, k.wrapped_app_key_b64u, m.db_epoch_id, m.current_key_version, m.min_write_key_version FROM allowed_users u JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 LEFT JOIN key_envelopes k ON k.user_hash = u.user_hash AND k.device_id = d.device_id AND k.key_version = m.current_key_version AND k.status = 'active' WHERE u.user_hash = ?1",
       [String(ticket.uh), String(ticket.did)]
     );
@@ -208,9 +208,18 @@
           "UPDATE user_devices SET last_seen_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND COALESCE(last_seen_at, 0) < ?4"
         )
         .bind(now, String(ticket.uh), String(ticket.did), now - TP_V1_LAST_SEEN_THROTTLE_MS);
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      const [, envBatchRes] = await rawDb.batch([updateLastSeenStmt, activeEnvsStmt]);
-      activeEnvsRes = envBatchRes;
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const [, envBatchRes] = await rawDb.batch([updateLastSeenStmt, activeEnvsStmt]);
+        activeEnvsRes = envBatchRes;
+      } catch (lastSeenErr) {
+        if (typeof tpV1IsD1WriteQuotaOrTransientError === "function" && tpV1IsD1WriteQuotaOrTransientError(lastSeenErr)) {
+          if (typeof countD1Subrequest === "function") countD1Subrequest();
+          activeEnvsRes = await activeEnvsStmt.all();
+        } else {
+          throw lastSeenErr;
+        }
+      }
     } else {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       activeEnvsRes = await activeEnvsStmt.all();
@@ -262,6 +271,9 @@
       role: row.role,
       vip: isVipApk ? 1 : 0,
       did: row.device_id,
+      dth: String(row.delivery_tg_hash || ""),
+      kv: currentKeyVer,
+      ep: String(row.db_epoch_id || ""),
       exp: expiresAt,
     });
 
@@ -527,6 +539,9 @@
 
     if (typeof tpV14InvalidateDeviceRevocationCache === "function") {
       tpV14InvalidateDeviceRevocationCache(targetDeviceId);
+    }
+    if (typeof tpV1MarkDeviceRevokedInRam === "function") {
+      tpV1MarkDeviceRevokedInRam(targetDeviceId);
     }
     if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
       tpV1InvalidateCatalogKeyVipCache(rawDb, caller.user_hash);
@@ -1148,6 +1163,9 @@
       if (typeof tpV14InvalidateDeviceRevocationCache === "function") {
         tpV14InvalidateDeviceRevocationCache(deviceId);
       }
+      if (typeof tpV1MarkDeviceRevokedInRam === "function") {
+        tpV1MarkDeviceRevokedInRam(deviceId);
+      }
       if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
         tpV1InvalidateCatalogKeyVipCache(rawDb, userHash);
       }
@@ -1230,6 +1248,9 @@
           { ok: false, error: "DEVICE_NOT_FOUND_OR_ALREADY_REVOKED" },
           404
         );
+      }
+      if (typeof tpV1MarkDeviceRevokedInRam === "function") {
+        tpV1MarkDeviceRevokedInRam(deviceId);
       }
       if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
         tpV1InvalidateCatalogKeyVipCache(rawDb, userHash);
@@ -2835,6 +2856,15 @@
         if (typeof tpV1InvalidateCatalogHeadCache === "function") {
           tpV1InvalidateCatalogHeadCache();
         }
+        if (typeof tpV1PublishCatalogHeadToKv === "function") {
+          await tpV1PublishCatalogHeadToKv(env, {
+            db_epoch_id: dbEpochId,
+            snapshot_rev: snapshotRevisionId,
+            catalog_head_rev: snapshotRevisionId,
+            current_key_version: keyVersion,
+            ...(hasTotalItems ? { catalog_total: Math.max(0, Math.floor(totalItems)) } : {}),
+          });
+        }
         return tpV1JsonResponse(request, url, env, {
           ok: true,
           kind: "manifest",
@@ -2899,5 +2929,146 @@
         { ok: false, error: "INVALID_SNAPSHOT_ACTION" },
         400
       );
+    }
+
+    // Zero-Knowledge Asymmetric X25519 Telegram D1 Backup Config (0 D1 writes; stored in KV)
+    if (
+      (method === "GET" || method === "POST") &&
+      pathname === "/api/v1/admin/backup/telegram-config"
+    ) {
+      const kvBinding =
+        env?.MOVIE_SAVED && typeof env.MOVIE_SAVED.get === "function" ? env.MOVIE_SAVED : null;
+      if (!kvBinding) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "KV_NAMESPACE_REQUIRED" },
+          503
+        );
+      }
+      const KV_BACKUP_CFG_KEY = "tp_tg_backup_cfg_v1";
+      let existingCfg = {};
+      try {
+        const raw = await kvBinding.get(KV_BACKUP_CFG_KEY);
+        if (raw) existingCfg = JSON.parse(raw) || {};
+      } catch {
+        existingCfg = {};
+      }
+      if (method === "GET") {
+        return tpV1JsonResponse(request, url, env, {
+          ok: true,
+          config: {
+            enabled: Boolean(existingCfg.enabled),
+            cron_enabled: Boolean(existingCfg.cron_enabled),
+            backup_chat_id: String(existingCfg.backup_chat_id || ""),
+            backup_x25519_pub_b64u: String(
+              existingCfg.backup_x25519_pub_b64u ||
+                env?.BACKUP_X25519_PUBLIC_KEY ||
+                env?.INGEST_X25519_PUBLIC_KEY ||
+                ""
+            ),
+            last_backup_rev: Number(existingCfg.last_backup_rev || 0),
+            last_backup_at: Number(existingCfg.last_backup_at || 0),
+            last_backup_parts: Number(existingCfg.last_backup_parts || 0),
+            last_backup_sha16: String(existingCfg.last_backup_sha16 || ""),
+          },
+        });
+      }
+      const enabled = body?.enabled === undefined ? Boolean(existingCfg.enabled) : Boolean(body.enabled);
+      const cronEnabled =
+        body?.cron_enabled === undefined ? Boolean(existingCfg.cron_enabled) : Boolean(body.cron_enabled);
+      const rawChat =
+        body?.backup_chat_id === undefined
+          ? String(existingCfg.backup_chat_id || "")
+          : String(body.backup_chat_id || "").trim();
+      const backupChatId = rawChat ? tpV1NormalizeStorageChannelId(rawChat) || rawChat : "";
+      if (backupChatId && !/^-100\d{6,16}$|^-\d{6,16}$/.test(backupChatId)) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "INVALID_BACKUP_CHAT_ID", detail: "Private Channel/Group ID (-100...) required." },
+          400
+        );
+      }
+      const rawPub =
+        body?.backup_x25519_pub_b64u === undefined
+          ? String(existingCfg.backup_x25519_pub_b64u || "")
+          : String(body.backup_x25519_pub_b64u || "").trim();
+      const effectivePub =
+        rawPub || String(env?.BACKUP_X25519_PUBLIC_KEY || env?.INGEST_X25519_PUBLIC_KEY || "").trim();
+      const isPubValid =
+        !effectivePub ||
+        (typeof tpV14IsValidRawX25519PubKeyB64u === "function"
+          ? tpV14IsValidRawX25519PubKeyB64u(effectivePub)
+          : tpV1IsValidX25519PubKeyB64u(effectivePub));
+      if (!isPubValid) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "INVALID_BACKUP_X25519_PUBLIC_KEY" },
+          400
+        );
+      }
+      if ((enabled || cronEnabled) && (!backupChatId || !effectivePub)) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          {
+            ok: false,
+            error: "BACKUP_CHAT_AND_X25519_PUBKEY_REQUIRED",
+            detail: "Zero-Knowledge Telegram D1 Backup requires both a private backup channel ID and an X25519 public key.",
+          },
+          400
+        );
+      }
+      const nextCfg = {
+        enabled,
+        cron_enabled: enabled && cronEnabled,
+        backup_chat_id: backupChatId,
+        backup_x25519_pub_b64u: rawPub,
+        last_backup_rev: Number(existingCfg.last_backup_rev || 0),
+        last_backup_at: Number(existingCfg.last_backup_at || 0),
+        last_backup_parts: Number(existingCfg.last_backup_parts || 0),
+        last_backup_sha16: String(existingCfg.last_backup_sha16 || ""),
+        updated_at: Date.now(),
+      };
+      if (typeof kvBinding.put === "function") {
+        await kvBinding.put(KV_BACKUP_CFG_KEY, JSON.stringify(nextCfg));
+      }
+      return tpV1JsonResponse(request, url, env, { ok: true, config: nextCfg });
+    }
+
+    // Manual Zero-Knowledge Encrypted D1 Backup to Telegram (opaque tp_bk_<hex>.bin, zero plaintext)
+    if (method === "POST" && pathname === "/api/v1/admin/backup/telegram-now") {
+      if (typeof tpV15RunTelegramZeroKnowledgeBackup !== "function") {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "TELEGRAM_BACKUP_ENGINE_UNAVAILABLE" },
+          503
+        );
+      }
+      const overrideCfg = {
+        ...(body?.backup_chat_id ? { backup_chat_id: String(body.backup_chat_id).trim() } : {}),
+        ...(body?.backup_x25519_pub_b64u
+          ? { backup_x25519_pub_b64u: String(body.backup_x25519_pub_b64u).trim() }
+          : {}),
+        force: true,
+      };
+      const bkRes = await tpV15RunTelegramZeroKnowledgeBackup(
+        rawDb,
+        env,
+        TP_V15_VAULT_EXPORT_TABLES,
+        overrideCfg
+      );
+      if (!bkRes.ok) {
+        return tpV1JsonResponse(request, url, env, bkRes, bkRes.status || 400);
+      }
+      return tpV1JsonResponse(request, url, env, bkRes, 200);
     }
   }

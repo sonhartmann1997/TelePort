@@ -598,6 +598,17 @@
           ? esc(resolvedCardPoster)
           : (typeof buildPosterFallbackSvg === "function" ? buildPosterFallbackSvg(it.title || it.name || "", tc === "s", (it.release_date || it.first_air_date || "").slice(0, 4)) : LAZY_POSTER_FALLBACK_SVG);
         const mixedSuffixHtml = isMixedMediaView ? ('<span class="card-sub-dot">·</span><span>' + mediaLabel + '</span>') : "";
+        let cardCwBarHtml = "";
+        try {
+          const cwPct = typeof getLocalCardProgressPercentClient === "function"
+            ? getLocalCardProgressPercentClient(tc, it.id)
+            : 0;
+          if (cwPct >= 96) {
+            cardCwBarHtml = '<div class="card-cw-microbar is-done" aria-hidden="true"><div class="card-cw-microbar-fill" style="width:100%"></div></div>';
+          } else if (cwPct > 2) {
+            cardCwBarHtml = '<div class="card-cw-microbar" aria-hidden="true"><div class="card-cw-microbar-fill" style="width:' + Math.min(100, Math.round(cwPct)) + '%"></div></div>';
+          }
+        } catch (_cwpErr) {}
 
         return '<div class="card' + (isCardSaved ? " card-saved" : "") + '" tabindex="0" data-card-key="' + esc(cardKey) + '" data-card-type="' + tc + '" data-card-id="' + it.id + '" data-card-title="' + itemTitleSafe + '" data-card-year="' + yrStr + '" data-card-rating="' + esc(ratStr) + '" data-card-vip="' + esc(vipQualityText) + '" data-card-saved="' + (isCardSaved ? "1" : "0") + '" data-card-media-label="' + mediaLabel + '" data-page-num="' + itemPageNum + '" onclick="openDetails(\\'' + tc + '\\',' + it.id + ')">' +
           '<div class="card-poster-wrap">' +
@@ -610,6 +621,7 @@
               '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.2 2.6a.9.9 0 0 1 1.37-.77l8.2 5.4a.9.9 0 0 1 0 1.54l-8.2 5.4A.9.9 0 0 1 4.2 13.4V2.6z"/></svg>' +
             '</button>' +
             '<img class="lazy-cover-img is-loaded" src="' + effectivePosterSrc + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-cover-key="' + esc(cardKey) + '" data-cover-type="' + tc + '" data-cover-id="' + it.id + '" data-cover-title="' + itemTitleSafe + '" data-cover-year="' + yrStr + '"' + (fallbackCardCover && fallbackCardCover !== resolvedCardPoster ? (' data-fallback-src="' + esc(fallbackCardCover) + '"') : '') + (isCoverMissing ? ' data-cover-missing="1"' : '') + ' data-page-num="' + itemPageNum + '"' + (idx < 8 ? ' fetchpriority="high"' : '') + ' draggable="false" oncontextmenu="return false;" alt="' + itemTitleSafe + '" />' +
+            cardCwBarHtml +
           '</div>' +
           '<div class="card-body">' +
             '<div class="card-title"><span class="card-title-text">' + itemTitleSafe + '</span></div>' +
@@ -1983,6 +1995,7 @@
 
         const nowMs = Date.now();
         const delSetCw = window._tpDeletedMediaIdsSet instanceof Set ? window._tpDeletedMediaIdsSet : null;
+        const dismissedMapCw = typeof getCwDismissedMapClient === "function" ? getCwDismissedMapClient() : {};
         const out = [];
         for (const item of mergedMap.values()) {
           if (delSetCw && delSetCw.size > 0) {
@@ -1990,6 +2003,10 @@
             if (delSetCw.has(item.mediaId) || (legacyId && delSetCw.has(legacyId))) {
               continue;
             }
+          }
+          const dismissedAt = Number(dismissedMapCw[item.mediaId] || 0);
+          if (dismissedAt > 0 && Number(item.updatedAt || 0) <= dismissedAt) {
+            continue;
           }
           let entry = null;
           try {
@@ -2122,6 +2139,114 @@
       }
       window.resumeContinueWatchingItemClient = resumeContinueWatchingItemClient;
 
+      const TP_CW_COLLAPSED_STORAGE_KEY = "tp_cw_collapsed_v1";
+      const TP_CW_DISMISSED_STORAGE_KEY = "tp_cw_dismissed_v1";
+      let _tpCardProgressLookupCache = null;
+      let _tpCardProgressLookupAt = 0;
+
+      function getLocalCardProgressPercentClient(tc, tmdbId) {
+        const now = Date.now();
+        if (!_tpCardProgressLookupCache || (now - _tpCardProgressLookupAt) > 1500) {
+          const map = new Map();
+          try {
+            if (window.TelePortCatalog && typeof window.TelePortCatalog.getAllWatchProgress === "function") {
+              const all = window.TelePortCatalog.getAllWatchProgress();
+              if (Array.isArray(all)) {
+                for (let i = 0; i < all.length; i++) {
+                  const rec = all[i];
+                  if (!rec || !rec.media_id || !rec.state) continue;
+                  const pct = rec.state.completed ? 100 : Math.max(0, Math.min(100, Number(rec.state.percent || 0)));
+                  const prev = map.get(rec.media_id);
+                  if (!prev || Number(rec.updated_at || 0) >= prev.updatedAt) {
+                    map.set(rec.media_id, { pct, updatedAt: Number(rec.updated_at || 0) });
+                  }
+                }
+              }
+            }
+          } catch (_e) {}
+          _tpCardProgressLookupCache = map;
+          _tpCardProgressLookupAt = now;
+        }
+        const idStr = String(tmdbId || "").trim();
+        if (!idStr) return 0;
+        const primaryKey = tc === "s" ? ("tv_" + idStr) : ("m_" + idStr);
+        const hit = _tpCardProgressLookupCache.get(primaryKey) || (tc === "s" ? _tpCardProgressLookupCache.get("s_" + idStr) : null);
+        return hit ? hit.pct : 0;
+      }
+      window.getLocalCardProgressPercentClient = getLocalCardProgressPercentClient;
+
+      function getCwDismissedMapClient() {
+        try {
+          const raw = localStorage.getItem(TP_CW_DISMISSED_STORAGE_KEY);
+          if (!raw) return {};
+          const parsed = JSON.parse(raw);
+          return parsed && typeof parsed === "object" ? parsed : {};
+        } catch (_e) {
+          return {};
+        }
+      }
+
+      function dismissContinueWatchingItemClient(mediaId, cardEl) {
+        const key = String(mediaId || "").trim();
+        if (!key) return;
+        let nextFocusMediaId = "";
+        if (cardEl && cardEl.parentElement) {
+          const siblings = Array.from(cardEl.parentElement.querySelectorAll(".tp-cw-card"));
+          const idx = siblings.indexOf(cardEl);
+          const nextCand = siblings[idx + 1] || siblings[idx - 1] || null;
+          if (nextCand) {
+            nextFocusMediaId = String(nextCand.getAttribute("data-cw-media-id") || "");
+          }
+        }
+        try {
+          const map = getCwDismissedMapClient();
+          map[key] = Date.now();
+          const entries = Object.entries(map);
+          if (entries.length > 120) {
+            entries.sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0));
+            const trimmed = {};
+            for (let i = 0; i < 80; i++) trimmed[entries[i][0]] = entries[i][1];
+            localStorage.setItem(TP_CW_DISMISSED_STORAGE_KEY, JSON.stringify(trimmed));
+          } else {
+            localStorage.setItem(TP_CW_DISMISSED_STORAGE_KEY, JSON.stringify(map));
+          }
+        } catch (_e) {}
+        mountContinueWatchingRowClient();
+        if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof setSpatialFocus === "function") {
+          const nextCard = nextFocusMediaId
+            ? document.querySelector('#tpContinueWatchingMount .tp-cw-card[data-cw-media-id="' + nextFocusMediaId.replace(/"/g, "") + '"]')
+            : null;
+          const fallbackEl = nextCard
+            || document.querySelector("#tpContinueWatchingMount .tp-cw-card")
+            || document.querySelector(".floating-filter-bar .mode-filter-select, .floating-filter-bar .sort-select, #resultsGridContainer .card");
+          if (fallbackEl) {
+            setSpatialFocus(fallbackEl, false, "right");
+          }
+        }
+      }
+      window.dismissContinueWatchingItemClient = dismissContinueWatchingItemClient;
+
+      function isCwRowCollapsedClient() {
+        try {
+          return localStorage.getItem(TP_CW_COLLAPSED_STORAGE_KEY) === "1";
+        } catch (_e) {
+          return false;
+        }
+      }
+
+      function toggleCwRowCollapsedClient() {
+        const nextCollapsed = !isCwRowCollapsedClient();
+        try {
+          localStorage.setItem(TP_CW_COLLAPSED_STORAGE_KEY, nextCollapsed ? "1" : "0");
+        } catch (_e) {}
+        mountContinueWatchingRowClient();
+        if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof setSpatialFocus === "function") {
+          const btn = document.querySelector("#tpContinueWatchingMount .tp-cw-collapse-btn");
+          if (btn) setSpatialFocus(btn, false, "up");
+        }
+      }
+      window.toggleCwRowCollapsedClient = toggleCwRowCollapsedClient;
+
       function mountContinueWatchingRowClient() {
         const mount = document.getElementById("tpContinueWatchingMount");
         if (!mount) return;
@@ -2134,72 +2259,135 @@
           !state.currentPersonId
         );
         if (!isMainDiscover) {
+          mount.classList.remove("is-collapsed");
+          mount.dataset.cwSig = "";
           tpClearElClient(mount);
           return;
         }
         const items = getContinueWatchingRowItemsClient(14);
         if (!items || items.length === 0) {
+          mount.classList.remove("is-collapsed");
+          mount.dataset.cwSig = "";
           tpClearElClient(mount);
           return;
         }
+        const isCollapsed = isCwRowCollapsedClient();
+        const cwSig =
+          (isCollapsed ? "1" : "0") +
+          "|" +
+          items
+            .map((it) => it.mediaId + ":" + it.percent + ":" + it.subText + ":" + (it.isNextEpisodeJump ? "1" : "0"))
+            .join("|");
+        if (mount.dataset.cwSig === cwSig && mount.childNodes.length > 0) {
+          return;
+        }
+        const prevScrollEl = mount.querySelector(".tp-cw-scroll");
+        const prevScrollLeft = prevScrollEl ? prevScrollEl.scrollLeft : 0;
+        mount.dataset.cwSig = cwSig;
+        mount.classList.toggle("is-collapsed", isCollapsed);
+
+        const collapseBtn = tpElClient("button", {
+          type: "button",
+          "class": "tp-cw-collapse-btn",
+          "aria-expanded": isCollapsed ? "false" : "true",
+          title: isCollapsed ? "Weiter schauen einblenden" : "Weiter schauen minimieren"
+        }, [
+          tpElClient("span", { text: isCollapsed ? "Einblenden ▾" : "Minimieren ▴" })
+        ]);
+        collapseBtn.addEventListener("click", () => {
+          toggleCwRowCollapsedClient();
+        });
+
         const headerEl = tpElClient("div", { "class": "tp-cw-header" }, [
           tpElClient("div", { "class": "tp-cw-heading" }, [
             tpUiIcoNodeClient("play", "ui-ico-xs"),
-            tpElClient("span", { text: "Weiter schauen / Zuletzt gesendet" })
+            tpElClient("span", { text: "Weiter schauen" }),
+            tpElClient("span", { "class": "tp-cw-count", text: String(items.length) })
           ]),
-          tpElClient("span", { "class": "tp-cw-count", text: String(items.length) })
+          collapseBtn
         ]);
+
+        if (isCollapsed) {
+          mount.replaceChildren(headerEl);
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+          return;
+        }
+
         const scrollEl = tpElClient("div", { "class": "tp-cw-scroll", role: "list" });
         for (let i = 0; i < items.length; i++) {
           const item = items[i];
-          const resolvedPoster = typeof resolveTmdbImageUrl === "function"
-            ? resolveTmdbImageUrl(item.posterRaw, "w185")
+          const primaryRaw = item.backdropRaw || item.posterRaw || "";
+          const primarySize = item.backdropRaw ? "w300" : "w185";
+          const resolvedThumb = typeof resolveTmdbImageUrl === "function"
+            ? resolveTmdbImageUrl(primaryRaw, primarySize)
             : "";
-          const posterSrc = resolvedPoster || (typeof buildPosterFallbackSvg === "function"
+          const thumbSrc = resolvedThumb || (typeof buildPosterFallbackSvg === "function"
             ? buildPosterFallbackSvg(item.title, item.typeCode === "s", item.year || "")
             : LAZY_POSTER_FALLBACK_SVG);
           const imgEl = tpElClient("img", {
             "class": "tp-cw-poster-img",
-            src: posterSrc,
+            src: thumbSrc,
             loading: "lazy",
             decoding: "async",
             referrerpolicy: "no-referrer",
             draggable: "false",
             alt: item.title
           });
-          const posterChildren = [imgEl];
-          if (item.badgeText) {
-            posterChildren.push(tpElClient("span", {
-              "class": "tp-cw-ep-pill" + (item.isNextEpisodeJump ? " is-next" : ""),
-              text: item.badgeText
-            }));
-          }
-          posterChildren.push(tpElClient("span", { "class": "tp-cw-play-badge", "aria-hidden": "true" }, [
-            tpUiIcoNodeClient("play", "ui-ico-xs")
-          ]));
+          const thumbChildren = [
+            imgEl,
+            tpElClient("span", { "class": "tp-cw-play-badge", "aria-hidden": "true" }, [
+              tpUiIcoNodeClient("play", "ui-ico-xs")
+            ])
+          ];
           if (item.percent > 0) {
             const fillEl = tpElClient("div", { "class": "tp-cw-progress-fill" });
             fillEl.style.width = Math.max(4, Math.min(100, item.percent)) + "%";
-            posterChildren.push(tpElClient("div", { "class": "tp-cw-progress-track", "aria-hidden": "true" }, [fillEl]));
+            thumbChildren.push(tpElClient("div", { "class": "tp-cw-progress-track", "aria-hidden": "true" }, [fillEl]));
           }
+
+          const dismissBtn = tpElClient("span", {
+            "class": "tp-cw-dismiss-btn",
+            role: "button",
+            tabindex: "-1",
+            "aria-label": item.title + " aus Weiter schauen entfernen",
+            title: "Aus Weiter schauen entfernen (Entf)"
+          }, [
+            tpElClient("span", { "aria-hidden": "true", text: "×" })
+          ]);
+
+          const subCls = "tp-cw-sub" + (item.isNextEpisodeJump ? " is-next" : "");
           const cardBtn = tpElClient("button", {
             type: "button",
             "class": "tp-cw-card",
             role: "listitem",
+            "data-cw-media-id": item.mediaId,
+            "data-cw-index": String(i),
             title: item.title + " — " + item.subText
           }, [
-            tpElClient("div", { "class": "tp-cw-poster-wrap" }, posterChildren),
+            tpElClient("div", { "class": "tp-cw-poster-wrap" }, thumbChildren),
             tpElClient("div", { "class": "tp-cw-meta" }, [
               tpElClient("span", { "class": "tp-cw-title", text: item.title }),
-              tpElClient("span", { "class": "tp-cw-sub", text: item.subText })
-            ])
+              tpElClient("span", { "class": subCls, text: item.subText })
+            ]),
+            dismissBtn
           ]);
+
+          dismissBtn.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            dismissContinueWatchingItemClient(item.mediaId, cardBtn);
+          });
           cardBtn.addEventListener("click", (ev) => {
             resumeContinueWatchingItemClient(ev, item);
           });
           scrollEl.appendChild(cardBtn);
         }
         mount.replaceChildren(headerEl, scrollEl);
+        if (prevScrollLeft > 0) {
+          scrollEl.scrollLeft = prevScrollLeft;
+        }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }

@@ -6,7 +6,7 @@ import re
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from studio_modules.helpers_core import DEFAULT_VAULT_DIR, HOME, redact_sensitive_log_text
 

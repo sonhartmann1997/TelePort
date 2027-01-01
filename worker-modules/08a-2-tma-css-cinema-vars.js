@@ -1690,11 +1690,15 @@
       body {
         overscroll-behavior-x: none;
       }
-      /* Hintergrund-Scroll-Sperre sobald ein Seitenmenü (Links oder Rechts) aktiv/geöffnet ist */
+      /* Hintergrund-Scroll-Sperre sobald ein Seitenmenü (Links oder Rechts) aktiv/geöffnet ist (ohne !important) */
+      html.tp-scroll-locked,
+      html.tp-scroll-locked body,
       body.tp-left-sidebar-open,
-      body.tp-right-menu-open {
-        overflow: hidden !important;
-        overscroll-behavior: none !important;
+      body.tp-right-menu-open,
+      body.tp-left-sidebar-open .modal-backdrop,
+      body.tp-right-menu-open .modal-backdrop {
+        overflow: hidden;
+        overscroll-behavior: none;
       }
       .sidebar-body,
       .sidebar-right-subpanel,
@@ -2369,41 +2373,52 @@
         opacity: 1;
         pointer-events: auto;
       }
+      body.tp-detail-lower-zone :is(.catalog-edge-trigger-left, .catalog-edge-trigger-right) {
+        z-index: 108;
+      }
+      body .sidebar-backdrop.is-forced-overlay {
+        z-index: 140;
+      }
+      body .sidebar-drawer.is-forced-overlay {
+        z-index: 145;
+      }
       body.in-hero-slider :is(.tv-quick-jump-elevator:not(.is-forced-overlay), .elevator-backdrop:not(.is-forced-overlay), .catalog-edge-trigger-left, .catalog-edge-trigger-right),
       body.tp-hero-trailer-fg-open :is(.catalog-edge-trigger-left, .catalog-edge-trigger-right),
-      body.tp-modal-open :is(.tv-quick-jump-elevator:not(.is-forced-overlay), .elevator-backdrop:not(.is-forced-overlay), .catalog-edge-trigger-left, .catalog-edge-trigger-right),
+      body.tp-trailer-fg-open :is(.catalog-edge-trigger-left, .catalog-edge-trigger-right),
+      body.tp-modal-open:not(.tp-detail-lower-zone) :is(.tv-quick-jump-elevator:not(.is-forced-overlay), .elevator-backdrop:not(.is-forced-overlay), .catalog-edge-trigger-left, .catalog-edge-trigger-right),
+      body.tp-overlay-open :is(.tv-quick-jump-elevator:not(.is-forced-overlay), .elevator-backdrop:not(.is-forced-overlay), .catalog-edge-trigger-left, .catalog-edge-trigger-right),
       body.tp-left-sidebar-open :is(.tv-quick-jump-elevator, .elevator-backdrop, .catalog-edge-trigger-left, .catalog-edge-trigger-right),
       body.tp-dialog-open :is(.tv-quick-jump-elevator, .elevator-backdrop, .catalog-edge-trigger-left, .catalog-edge-trigger-right),
       body.tp-spotlight-open :is(.tv-quick-jump-elevator, .elevator-backdrop, .catalog-edge-trigger-left, .catalog-edge-trigger-right),
       body.tp-right-menu-open .catalog-edge-trigger-right {
-        display: none !important;
-        opacity: 0 !important;
-        pointer-events: none !important;
+        display: none;
+        opacity: 0;
+        pointer-events: none;
       }
-      .tv-quick-jump-elevator.is-forced-overlay {
-        display: flex !important;
-        z-index: 132 !important;
+      body .tv-quick-jump-elevator.is-forced-overlay {
+        display: flex;
+        z-index: 132;
       }
-      .tv-quick-jump-elevator.is-forced-overlay + .elevator-backdrop,
-      .elevator-backdrop.is-forced-overlay {
-        display: block !important;
-        z-index: 130 !important;
+      body .tv-quick-jump-elevator.is-forced-overlay + .elevator-backdrop,
+      body .elevator-backdrop.is-forced-overlay {
+        display: block;
+        z-index: 130;
       }
-      .tv-quick-jump-elevator:not(.is-dismissed).has-subpanel,
-      .tv-quick-jump-elevator:not(.is-dismissed).is-hover-expanded,
-      .tv-quick-jump-elevator:not(.is-dismissed).is-visible,
+      body .tv-quick-jump-elevator:not(.is-dismissed).has-subpanel,
+      body .tv-quick-jump-elevator:not(.is-dismissed).is-hover-expanded,
+      body .tv-quick-jump-elevator:not(.is-dismissed).is-visible,
       body:not([data-device="tv"]) .tv-quick-jump-elevator:not(.is-dismissed):has(.spatial-focus) {
-        opacity: 1 !important;
-        pointer-events: auto !important;
-        transform: translateX(0) !important;
+        opacity: 1;
+        pointer-events: auto;
+        transform: translateX(0);
       }
-      .tv-quick-jump-elevator.is-dismissed {
-        transform: translateX(104%) !important;
-        pointer-events: none !important;
+      body .tv-quick-jump-elevator.is-dismissed {
+        transform: translateX(104%);
+        pointer-events: none;
       }
-      .tv-quick-jump-elevator.is-dismissed + .elevator-backdrop {
-        opacity: 0 !important;
-        pointer-events: none !important;
+      body .tv-quick-jump-elevator.is-dismissed + .elevator-backdrop {
+        opacity: 0;
+        pointer-events: none;
       }
       .tv-elevator-btn {
         width: 100%;

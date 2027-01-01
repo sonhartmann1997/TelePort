@@ -700,6 +700,25 @@
         const isRangeOrNonTextInput = activeTag === "INPUT" && (activeInputType === "range" || activeInputType === "button" || activeInputType === "checkbox" || activeInputType === "radio" || activeInputType === "submit" || activeInputType === "reset");
         const isTypingInInput = (activeTag === "INPUT" && !isRangeOrNonTextInput) || activeTag === "TEXTAREA" || Boolean(activeEl && activeEl.isContentEditable);
 
+        if (
+          ev.key === "Delete" &&
+          !ev.repeat &&
+          !isTypingInInput &&
+          typeof currentSpatialEl !== "undefined" &&
+          currentSpatialEl &&
+          currentSpatialEl.classList &&
+          currentSpatialEl.classList.contains("tp-cw-card") &&
+          typeof dismissContinueWatchingItemClient === "function"
+        ) {
+          const cwMediaId = currentSpatialEl.getAttribute("data-cw-media-id") || "";
+          if (cwMediaId) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            dismissContinueWatchingItemClient(cwMediaId, currentSpatialEl);
+            return;
+          }
+        }
+
         const isBackKey = ev.key === "Escape" || ev.key === "GoBack" || ev.key === "BrowserBack" || ev.key === "XF86Back" || ev.keyCode === 4 || ev.keyCode === 166 || (ev.key === "Backspace" && !isTypingInInput);
         if (isBackKey) {
           if (Date.now() - (window._tpLastNativeBackHandledAt || 0) < 260) {

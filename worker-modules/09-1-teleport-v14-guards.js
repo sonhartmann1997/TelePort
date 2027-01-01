@@ -1954,6 +1954,38 @@ async function tpV14HandleAdminBatchCas(request, url, env) {
   }
 
   tpV1InvalidateCatalogHeadCache();
+  if (typeof tpV1PublishCatalogHeadToKv === "function") {
+    void tpV1PublishCatalogHeadToKv(env, {
+      db_epoch_id: dbEpochId,
+      catalog_head_rev: nextRev,
+      current_key_version: Number(meta?.current_key_version || 1),
+      min_write_key_version: Number(meta?.min_write_key_version || 1),
+    }).catch(() => {});
+  }
+  if (slabItems.length > 0 && env?.MOVIE_SAVED && typeof env.MOVIE_SAVED.put === "function") {
+    // Mirror opaque slab routing (slab_id -> channel_id + bot_api_message_id, ZERO titles/filenames)
+    // so Bot Delivery continues working even if D1 is completely down or quota-exhausted.
+    const mirrorCap = Math.min(slabItems.length, 32);
+    for (let si = 0; si < mirrorCap; si++) {
+      const sl = slabItems[si];
+      if (!sl || String(sl.role || "data") !== "data") continue;
+      const sid = String(sl.slab_id || "").trim().toLowerCase();
+      const cid = tpV1NormalizeStorageChannelId(sl.channel_id);
+      const mid = Number(sl.bot_api_message_id || 0);
+      if (tpV14IsValidSlabId(sid) && cid && Number.isSafeInteger(mid) && mid > 0) {
+        const routeObj = {
+          c: cid,
+          m: mid,
+          r: String(sl.slab_root_hex || ""),
+          kv: Number(sl.key_version || 1),
+        };
+        if (typeof tpV14CacheSlabRouteInRam === "function") {
+          tpV14CacheSlabRouteInRam(sid, routeObj);
+        }
+        void env.MOVIE_SAVED.put(`tp_slab_route_v1:${sid}`, JSON.stringify(routeObj)).catch(() => {});
+      }
+    }
+  }
   if (channelItems.length > 0 && typeof tpV1InvalidateStorageChannelsEmptyCache === "function") {
     tpV1InvalidateStorageChannelsEmptyCache(rawDb);
   }
@@ -2360,13 +2392,43 @@ async function tpV14MarkDeliveryBotStartedForTelegramUser(env, telegramUserId, b
   }
 }
 
+const tpV14SlabRouteRamCache = new Map();
+const tpV14RamDeliveryDedupCache = new Map();
+
+function tpV14CacheSlabRouteInRam(slabId, routeObj) {
+  if (!slabId || !routeObj) return;
+  if (tpV14SlabRouteRamCache.size >= 512 && !tpV14SlabRouteRamCache.has(slabId)) {
+    const oldest = tpV14SlabRouteRamCache.keys().next().value;
+    if (oldest !== undefined) tpV14SlabRouteRamCache.delete(oldest);
+  }
+  tpV14SlabRouteRamCache.set(slabId, {
+    ...routeObj,
+    expiresAt: Date.now() + 10 * 60 * 1000,
+  });
+}
+
+function tpV14GetSlabRouteFromRam(slabId) {
+  const hit = tpV14SlabRouteRamCache.get(slabId);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) {
+    tpV14SlabRouteRamCache.delete(slabId);
+    return null;
+  }
+  return hit;
+}
+
+function tpV14PutRamDeliveryDedup(key, entry) {
+  if (!key || !entry) return;
+  if (tpV14RamDeliveryDedupCache.size >= 512 && !tpV14RamDeliveryDedupCache.has(key)) {
+    const oldest = tpV14RamDeliveryDedupCache.keys().next().value;
+    if (oldest !== undefined) tpV14RamDeliveryDedupCache.delete(oldest);
+  }
+  tpV14RamDeliveryDedupCache.set(key, entry);
+}
+
 async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = null) {
   if (!tpV1HasAnyAuthHeader(request)) {
     return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
-  }
-  const rawDb = await tpV1GetReadyDb(env);
-  if (!rawDb) {
-    return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
   }
 
   let body = preParsedBody;
@@ -2384,9 +2446,43 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
     body = parsedBody.body;
   }
 
-  // Auth gate strictly BEFORE any delivery D1 query
-  const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
+  let rawDb = null;
+  let d1DegradedMode = false;
+  try {
+    rawDb = await tpV1GetReadyDb(env);
+  } catch (dbInitErr) {
+    if (typeof tpV1IsD1WriteQuotaOrTransientError === "function" && tpV1IsD1WriteQuotaOrTransientError(dbInitErr)) {
+      d1DegradedMode = true;
+      rawDb = null;
+    } else {
+      throw dbInitErr;
+    }
+  }
+  if (!rawDb) {
+    d1DegradedMode = true;
+  }
+
+  // Auth gate strictly BEFORE any delivery D1/KV query (with stateless tp1s fallback ONLY when D1 is unavailable)
+  let caller = null;
+  if (rawDb) {
+    try {
+      caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
+    } catch (authErr) {
+      if (typeof tpV1IsD1WriteQuotaOrTransientError === "function" && tpV1IsD1WriteQuotaOrTransientError(authErr)) {
+        d1DegradedMode = true;
+        rawDb = null;
+      } else {
+        throw authErr;
+      }
+    }
+  }
+  if (!caller && d1DegradedMode && typeof tpV1ResolveStatelessTp1sCaller === "function") {
+    caller = await tpV1ResolveStatelessTp1sCaller(request, env, body);
+  }
   if (!caller) {
+    if (d1DegradedMode && !TP_V1_REVOKED_REQUEST_MAP.get(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
     return tpV1AuthRejectedResponse(request, url, env);
   }
 
@@ -2401,9 +2497,22 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
     return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_DEVICE_ID" }, 400);
   }
 
-  // 5s cached Grow-Only device_revocations check
-  if (await tpV14IsDeviceRevoked(rawDb, deviceId)) {
+  // 5s cached Grow-Only device_revocations check (plus RAM set in degraded mode)
+  if (typeof tpV1IsDeviceRevokedInRam === "function" && tpV1IsDeviceRevokedInRam(deviceId)) {
     return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_REVOKED" }, 403);
+  }
+  if (rawDb) {
+    try {
+      if (await tpV14IsDeviceRevoked(rawDb, deviceId)) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_REVOKED" }, 403);
+      }
+    } catch (revErr) {
+      if (typeof tpV1IsD1WriteQuotaOrTransientError === "function" && tpV1IsD1WriteQuotaOrTransientError(revErr)) {
+        d1DegradedMode = true;
+      } else {
+        throw revErr;
+      }
+    }
   }
   if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
     return tpV1JsonResponse(request, url, env, { ok: false, error: "SHADOW_QUARANTINE" }, 403);
@@ -2471,13 +2580,24 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
     );
   }
 
-  const schemaCaps = await tpV14EnsureAdditiveSchema(rawDb);
+  let schemaCaps = { hasSlabDeliveryPk: true };
+  if (rawDb && !d1DegradedMode) {
+    try {
+      schemaCaps = await tpV14EnsureAdditiveSchema(rawDb);
+    } catch (scErr) {
+      if (typeof tpV1IsD1WriteQuotaOrTransientError === "function" && tpV1IsD1WriteQuotaOrTransientError(scErr)) {
+        d1DegradedMode = true;
+      } else {
+        throw scErr;
+      }
+    }
+  }
 
   // Zero-Knowledge target_chat_id binding check
   const targetChatHash = await tpV1ComputeUserHash(env, targetChatId);
   if (caller.is_guest) {
     let guestDeliveryHash = String(caller.delivery_tg_hash || "");
-    if (!guestDeliveryHash && caller.guest_pass_id) {
+    if (!guestDeliveryHash && caller.guest_pass_id && rawDb && !d1DegradedMode) {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const gpRow = await rawDb
         .prepare(
@@ -2497,15 +2617,23 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
     let deviceDeliveryHash = hasPreloadedDeliveryHash
       ? String(caller.delivery_tg_hash ?? "")
       : "";
-    if (!hasPreloadedDeliveryHash && deviceId !== "default") {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      const devRow = await rawDb
-        .prepare(
-          "SELECT delivery_tg_hash FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL"
-        )
-        .bind(caller.user_hash, deviceId)
-        .first();
-      deviceDeliveryHash = String(devRow?.delivery_tg_hash || "");
+    if (!hasPreloadedDeliveryHash && deviceId !== "default" && rawDb && !d1DegradedMode) {
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const devRow = await rawDb
+          .prepare(
+            "SELECT delivery_tg_hash FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL"
+          )
+          .bind(caller.user_hash, deviceId)
+          .first();
+        deviceDeliveryHash = String(devRow?.delivery_tg_hash || "");
+      } catch (devErr) {
+        if (typeof tpV1IsD1WriteQuotaOrTransientError === "function" && tpV1IsD1WriteQuotaOrTransientError(devErr)) {
+          d1DegradedMode = true;
+        } else {
+          throw devErr;
+        }
+      }
     }
     const matchesPrimaryUser = tpV1TimingSafeEqualStr(targetChatHash, caller.user_hash);
     const matchesDeliveryAccount =
@@ -2516,15 +2644,70 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
   }
 
   // Authoritative Routing-Guard JOIN: ONLY data slabs on active storage channels
-  if (typeof countD1Subrequest === "function") countD1Subrequest();
-  const slabRow = await rawDb
-    .prepare(
-      "SELECT s.slab_id, s.channel_id, s.bot_api_message_id, s.slab_root_hex, s.key_version FROM slabs s JOIN storage_channels c ON c.channel_id = s.channel_id WHERE s.slab_id = ?1 AND s.role = 'data' AND c.role = 'storage' AND c.is_active = 1 LIMIT 1"
-    )
-    .bind(slabId)
-    .first();
+  // With opaque RAM/KV routing fallback ONLY when D1 is unavailable/quota-exhausted
+  let slabRow = null;
+  let routeSource = "d1";
+  if (rawDb && !d1DegradedMode) {
+    try {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      slabRow = await rawDb
+        .prepare(
+          "SELECT s.slab_id, s.channel_id, s.bot_api_message_id, s.slab_root_hex, s.key_version FROM slabs s JOIN storage_channels c ON c.channel_id = s.channel_id WHERE s.slab_id = ?1 AND s.role = 'data' AND c.role = 'storage' AND c.is_active = 1 LIMIT 1"
+        )
+        .bind(slabId)
+        .first();
+      if (slabRow) {
+        tpV14CacheSlabRouteInRam(slabId, {
+          c: tpV1NormalizeStorageChannelId(slabRow.channel_id),
+          m: Number(slabRow.bot_api_message_id || 0),
+          r: String(slabRow.slab_root_hex || ""),
+          kv: Number(slabRow.key_version || 1),
+        });
+      }
+    } catch (slabErr) {
+      if (typeof tpV1IsD1WriteQuotaOrTransientError === "function" && tpV1IsD1WriteQuotaOrTransientError(slabErr)) {
+        d1DegradedMode = true;
+      } else {
+        throw slabErr;
+      }
+    }
+  }
+  if (!slabRow && d1DegradedMode) {
+    const ramRoute = tpV14GetSlabRouteFromRam(slabId);
+    if (ramRoute && ramRoute.c && ramRoute.m > 0) {
+      slabRow = {
+        slab_id: slabId,
+        channel_id: ramRoute.c,
+        bot_api_message_id: ramRoute.m,
+        slab_root_hex: ramRoute.r || "",
+        key_version: ramRoute.kv || 1,
+      };
+      routeSource = "ram_fallback";
+    } else if (env?.MOVIE_SAVED && typeof env.MOVIE_SAVED.get === "function") {
+      try {
+        const kvRouteRaw = await env.MOVIE_SAVED.get(`tp_slab_route_v1:${slabId}`);
+        if (kvRouteRaw) {
+          const kvRoute = JSON.parse(kvRouteRaw);
+          if (kvRoute && kvRoute.c && Number(kvRoute.m || 0) > 0) {
+            tpV14CacheSlabRouteInRam(slabId, kvRoute);
+            slabRow = {
+              slab_id: slabId,
+              channel_id: kvRoute.c,
+              bot_api_message_id: Number(kvRoute.m),
+              slab_root_hex: String(kvRoute.r || ""),
+              key_version: Number(kvRoute.kv || 1),
+            };
+            routeSource = "kv_fallback";
+          }
+        }
+      } catch {}
+    }
+  }
 
   if (!slabRow) {
+    if (d1DegradedMode) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
     let hasActiveStorage = true;
     try {
       const cachedEmpty =
@@ -2585,15 +2768,21 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
     );
   }
 
-  // started_bots_mask selection (BigInt-safe, Anti-403)
+  // started_bots_mask selection (BigInt-safe, Anti-403; D1-down safe)
   let rawStartedBotsMask = caller.started_bots_mask;
-  if (rawStartedBotsMask === undefined || rawStartedBotsMask === null) {
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const maskRow = await rawDb
-      .prepare("SELECT started_bots_mask FROM allowed_users WHERE user_hash = ?1 LIMIT 1")
-      .bind(caller.user_hash)
-      .first();
-    rawStartedBotsMask = maskRow?.started_bots_mask;
+  if ((rawStartedBotsMask === undefined || rawStartedBotsMask === null) && rawDb && !d1DegradedMode) {
+    try {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const maskRow = await rawDb
+        .prepare("SELECT started_bots_mask FROM allowed_users WHERE user_hash = ?1 LIMIT 1")
+        .bind(caller.user_hash)
+        .first();
+      rawStartedBotsMask = maskRow?.started_bots_mask;
+    } catch (maskErr) {
+      if (typeof tpV1IsD1WriteQuotaOrTransientError === "function" && tpV1IsD1WriteQuotaOrTransientError(maskErr)) {
+        d1DegradedMode = true;
+      }
+    }
   }
   let startedBotsMask = tpV14ParseBigIntMask(rawStartedBotsMask, 1n);
 
@@ -2621,7 +2810,7 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
 
   // Multi-bot health & FloodWait awareness: deprioritize flooded or missing_channel_admin bots
   let healthRankedCandidates = startedCandidatesRaw;
-  if (startedCandidatesRaw.length > 1) {
+  if (startedCandidatesRaw.length > 1 && rawDb && !d1DegradedMode) {
     try {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const healthRowsRes = await rawDb
@@ -2714,21 +2903,36 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
   const primaryBotNorm = tpV1NormalizeBotUsername(primaryBotUsername);
   const now = Date.now();
 
-  // Check existing active_delivery_chunks entry (dedup unless force_refresh: true)
-  if (typeof countD1Subrequest === "function") countD1Subrequest();
-  const existingRow = schemaCaps.hasSlabDeliveryPk
-    ? await rawDb
-        .prepare(
-          "SELECT correlation_tag, bot_username, target_chat_hash, delivered_bot_msg_id, last_used_at, created_at FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND slab_id = ?3"
-        )
-        .bind(caller.user_hash, deviceId, slabId)
-        .first()
-    : await rawDb
-        .prepare(
-          "SELECT correlation_tag, bot_username, target_chat_hash, delivered_bot_msg_id, last_used_at, created_at FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = 0"
-        )
-        .bind(caller.user_hash, deviceId, slabId)
-        .first();
+  // Check existing active_delivery_chunks entry (dedup unless force_refresh: true; RAM fallback if D1 unavailable)
+  const ramDedupKey = `${caller.user_hash}|${deviceId}|${slabId}`;
+  let existingRow = null;
+  if (rawDb && !d1DegradedMode) {
+    try {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      existingRow = schemaCaps.hasSlabDeliveryPk
+        ? await rawDb
+            .prepare(
+              "SELECT correlation_tag, bot_username, target_chat_hash, delivered_bot_msg_id, last_used_at, created_at FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND slab_id = ?3"
+            )
+            .bind(caller.user_hash, deviceId, slabId)
+            .first()
+        : await rawDb
+            .prepare(
+              "SELECT correlation_tag, bot_username, target_chat_hash, delivered_bot_msg_id, last_used_at, created_at FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND source_id = ?3 AND chunk_index = 0"
+            )
+            .bind(caller.user_hash, deviceId, slabId)
+            .first();
+    } catch (dedupReadErr) {
+      if (typeof tpV1IsD1WriteQuotaOrTransientError === "function" && tpV1IsD1WriteQuotaOrTransientError(dedupReadErr)) {
+        d1DegradedMode = true;
+      } else {
+        throw dedupReadErr;
+      }
+    }
+  }
+  if (!existingRow && d1DegradedMode) {
+    existingRow = tpV14RamDeliveryDedupCache.get(ramDedupKey) || null;
+  }
 
   const prevDeliveredMsgId = Number(existingRow?.delivered_bot_msg_id || 0);
   const prevTargetChatHash = String(existingRow?.target_chat_hash || "");
@@ -2748,7 +2952,7 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
     now - Number(existingRow.created_at || existingRow.last_used_at || 0) < TP_V1_DELIVERY_TTL_MS
   ) {
     const prevLastUsedAt = Number(existingRow.last_used_at || 0);
-    if (now - prevLastUsedAt > TP_V14_LAST_USED_THROTTLE_MS) {
+    if (rawDb && !d1DegradedMode && now - prevLastUsedAt > TP_V14_LAST_USED_THROTTLE_MS) {
       const touchLastUsedPromise = (async () => {
         try {
           if (typeof countD1Subrequest === "function") countD1Subrequest();
@@ -2874,25 +3078,27 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
         const candBit = 1n << BigInt(candidate.slot);
         if ((startedBotsMask & candBit) === 0n || isBotStartRecoveryProbe) {
           startedBotsMask = startedBotsMask | candBit;
-          const restorePromise = (async () => {
-            try {
-              if (typeof countD1Subrequest === "function") countD1Subrequest();
-              await rawDb
-                .prepare(
-                  "UPDATE allowed_users SET started_bots_mask = (COALESCE(started_bots_mask, 0) | ?1), updated_at = ?2 WHERE user_hash = ?3"
-                )
-                .bind(Number(candBit), Date.now(), caller.user_hash)
-                .run();
-            } catch (_restoreErr) {}
-          })();
-          if (ctx && typeof ctx.waitUntil === "function") {
-            ctx.waitUntil(restorePromise);
-          } else {
-            await restorePromise;
+          if (rawDb && !d1DegradedMode) {
+            const restorePromise = (async () => {
+              try {
+                if (typeof countD1Subrequest === "function") countD1Subrequest();
+                await rawDb
+                  .prepare(
+                    "UPDATE allowed_users SET started_bots_mask = (COALESCE(started_bots_mask, 0) | ?1), updated_at = ?2 WHERE user_hash = ?3"
+                  )
+                  .bind(Number(candBit), Date.now(), caller.user_hash)
+                  .run();
+              } catch (_restoreErr) {}
+            })();
+            if (ctx && typeof ctx.waitUntil === "function") {
+              ctx.waitUntil(restorePromise);
+            } else {
+              await restorePromise;
+            }
           }
         }
         // Reset degraded delivery_bots health only if row was previously degraded (0 writes when healthy)
-        if (candidateUsername && botPool.length > 1) {
+        if (rawDb && !d1DegradedMode && candidateUsername && botPool.length > 1) {
           const clearHealthPromise = (async () => {
             try {
               if (typeof countD1Subrequest === "function") countD1Subrequest();
@@ -3086,46 +3292,71 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
     }
 
     // Persist via ON CONFLICT(user_hash, device_id, slab_id) DO UPDATE (breaks FILE_REFERENCE_EXPIRED loop)
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    if (schemaCaps.hasSlabDeliveryPk) {
-      await rawDb
-        .prepare(
-          "INSERT INTO active_delivery_chunks (user_hash, device_id, target_chat_hash, slab_id, correlation_tag, bot_username, delivered_bot_msg_id, last_used_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8) ON CONFLICT(user_hash, device_id, slab_id) DO UPDATE SET target_chat_hash = excluded.target_chat_hash, correlation_tag = excluded.correlation_tag, bot_username = excluded.bot_username, delivered_bot_msg_id = excluded.delivered_bot_msg_id, last_used_at = excluded.last_used_at, created_at = excluded.created_at"
-        )
-        .bind(
-          caller.user_hash,
-          deviceId,
-          targetChatHash,
-          slabId,
-          correlationTag,
-          chosenBotUsername,
-          deliveredBotMsgId,
-          now
-        )
-        .run();
+    // ZERO-D1-WRITE RESILIENCE: If D1 write quota is exhausted, NEVER fail a successful Telegram delivery!
+    let d1WriteSkipped = false;
+    tpV14PutRamDeliveryDedup(ramDedupKey, {
+      correlation_tag: correlationTag,
+      bot_username: chosenBotUsername,
+      target_chat_hash: targetChatHash,
+      delivered_bot_msg_id: deliveredBotMsgId,
+      last_used_at: now,
+      created_at: now,
+    });
+    if (rawDb && !d1DegradedMode) {
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        if (schemaCaps.hasSlabDeliveryPk) {
+          await rawDb
+            .prepare(
+              "INSERT INTO active_delivery_chunks (user_hash, device_id, target_chat_hash, slab_id, correlation_tag, bot_username, delivered_bot_msg_id, last_used_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8) ON CONFLICT(user_hash, device_id, slab_id) DO UPDATE SET target_chat_hash = excluded.target_chat_hash, correlation_tag = excluded.correlation_tag, bot_username = excluded.bot_username, delivered_bot_msg_id = excluded.delivered_bot_msg_id, last_used_at = excluded.last_used_at, created_at = excluded.created_at"
+            )
+            .bind(
+              caller.user_hash,
+              deviceId,
+              targetChatHash,
+              slabId,
+              correlationTag,
+              chosenBotUsername,
+              deliveredBotMsgId,
+              now
+            )
+            .run();
+        } else {
+          await rawDb
+            .prepare(
+              "INSERT INTO active_delivery_chunks (user_hash, device_id, target_chat_hash, source_id, chunk_index, correlation_tag, bot_username, source_channel_id, source_msg_id, delivered_bot_msg_id, last_used_at, created_at) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10, ?10) ON CONFLICT(user_hash, device_id, source_id, chunk_index) DO UPDATE SET target_chat_hash = excluded.target_chat_hash, correlation_tag = excluded.correlation_tag, bot_username = excluded.bot_username, source_channel_id = excluded.source_channel_id, source_msg_id = excluded.source_msg_id, delivered_bot_msg_id = excluded.delivered_bot_msg_id, last_used_at = excluded.last_used_at, created_at = excluded.created_at"
+            )
+            .bind(
+              caller.user_hash,
+              deviceId,
+              targetChatHash,
+              slabId,
+              correlationTag,
+              chosenBotUsername,
+              sourceChannelId,
+              sourceMessageId,
+              deliveredBotMsgId,
+              now
+            )
+            .run();
+        }
+      } catch (persistErr) {
+        if (typeof tpV1IsD1WriteQuotaOrTransientError === "function" && tpV1IsD1WriteQuotaOrTransientError(persistErr)) {
+          d1WriteSkipped = true;
+          d1DegradedMode = true;
+          console.warn("[tpV14Delivery] D1 write quota/error bypassed after successful Telegram copyMessage:", String(persistErr?.message || persistErr));
+        } else {
+          throw persistErr;
+        }
+      }
     } else {
-      await rawDb
-        .prepare(
-          "INSERT INTO active_delivery_chunks (user_hash, device_id, target_chat_hash, source_id, chunk_index, correlation_tag, bot_username, source_channel_id, source_msg_id, delivered_bot_msg_id, last_used_at, created_at) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10, ?10) ON CONFLICT(user_hash, device_id, source_id, chunk_index) DO UPDATE SET target_chat_hash = excluded.target_chat_hash, correlation_tag = excluded.correlation_tag, bot_username = excluded.bot_username, source_channel_id = excluded.source_channel_id, source_msg_id = excluded.source_msg_id, delivered_bot_msg_id = excluded.delivered_bot_msg_id, last_used_at = excluded.last_used_at, created_at = excluded.created_at"
-        )
-        .bind(
-          caller.user_hash,
-          deviceId,
-          targetChatHash,
-          slabId,
-          correlationTag,
-          chosenBotUsername,
-          sourceChannelId,
-          sourceMessageId,
-          deliveredBotMsgId,
-          now
-        )
-        .run();
+      d1WriteSkipped = true;
     }
 
-    // Async LRU-3 eviction + delete superseded message on force_refresh
+    // Async LRU-3 eviction + delete superseded message on force_refresh (skipped cleanly if D1 writes exhausted)
     const chosenBotNorm = tpV1NormalizeBotUsername(chosenBotUsername);
     const cleanupPromise = (async () => {
+      if (!rawDb || d1DegradedMode || d1WriteSkipped) return;
       try {
         if (typeof countD1Subrequest === "function") countD1Subrequest();
         const allRes = schemaCaps.hasSlabDeliveryPk
@@ -3254,6 +3485,12 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
         bot_slot: chosenBot.slot,
         reused: false,
         refreshed: forceRefresh,
+        ...(d1WriteSkipped
+          ? {
+              d1_write_skipped: true,
+              delivery_mode: routeSource === "d1" ? "no_d1_write" : "kv_stateless_fallback",
+            }
+          : {}),
       },
     };
   };

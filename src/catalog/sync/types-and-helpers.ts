@@ -318,6 +318,32 @@ export interface CatalogSyncProgressState {
   errorMessage?: string;
 }
 
+export type CatalogSourceKind =
+  | 'local_fresh'
+  | 'r2_snapshot'
+  | 'kv_snapshot'
+  | 'static_assets'
+  | 'd1_delta'
+  | 'local_offline';
+
+export interface TmdbSyncConfig {
+  session_id: string;
+  account_id: number;
+  username: string;
+  last_sync_at?: number;
+}
+
+export interface TelegramSyncPostConfig {
+  enabled: boolean;
+  mode: 'bot_chat' | 'custom_chat';
+  target_chat_id: string;
+  message_id?: number;
+  rev?: number;
+  last_sync_at?: number;
+  format?: 'text' | 'document';
+  last_state_digest?: string;
+}
+
 export interface CatalogSyncResult {
   ok: boolean;
   offline: boolean;
@@ -340,6 +366,9 @@ export interface CatalogSyncResult {
   errorCode?: string;
   kcommitMismatch?: boolean;
   kcommitMismatchCount?: number;
+  catalogSource?: CatalogSourceKind;
+  d1Reads?: number;
+  upToDateLocal?: boolean;
 }
 
 export interface StreamChunkManifest {

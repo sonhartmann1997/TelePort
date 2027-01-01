@@ -1284,6 +1284,249 @@ function tpV1InvalidateCatalogHeadCache() {
   tpV1CatalogHeadCache.expiresAt = 0;
   tpV1CatalogHeadCache.catalog_total_rev = -1;
   tpV1CatalogSnapRamCache.clear();
+  try {
+    if (globalThis.__tpV1KvHeadRamCache) globalThis.__tpV1KvHeadRamCache = new WeakMap();
+  } catch {}
+}
+
+const tpV1RevokedDeviceRamSet = new Set();
+
+function tpV1MarkDeviceRevokedInRam(deviceId) {
+  const cleanId = String(deviceId || "").trim();
+  if (!cleanId) return;
+  if (tpV1RevokedDeviceRamSet.size >= 4096) {
+    const oldest = tpV1RevokedDeviceRamSet.values().next().value;
+    if (oldest !== undefined) tpV1RevokedDeviceRamSet.delete(oldest);
+  }
+  tpV1RevokedDeviceRamSet.add(cleanId);
+}
+
+function tpV1IsDeviceRevokedInRam(deviceId) {
+  const cleanId = String(deviceId || "").trim();
+  return Boolean(cleanId && tpV1RevokedDeviceRamSet.has(cleanId));
+}
+
+function tpV1IsD1WriteQuotaOrTransientError(err) {
+  const msg = String(err?.message || err || "");
+  return /D1_ERROR|D1_TYPE_ERROR|exceeded|quota|limit|readonly|read-only|database is locked|overloaded|disk I\/O|SQLITE_FULL|SQLITE_READONLY|SQLITE_BUSY|D1 unavailable/i.test(
+    msg
+  );
+}
+
+async function tpV1ResolveStatelessTp1sCaller(request, env, bodyObj = null) {
+  const authHeader = String(request.headers.get("Authorization") || "").trim();
+  const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
+    ? authHeader.slice(7).trim()
+    : "";
+  const sessionHeader = String(
+    request.headers.get("X-Teleport-Session") || bearerToken || bodyObj?.session_token || ""
+  ).trim();
+  if (!sessionHeader) return null;
+  const tok = await tpV1VerifyToken(env, "tp1s", sessionHeader);
+  if (!tok || !tok.uh) return null;
+  const reqDeviceId = String(
+    request.headers.get("X-Device-Id") ||
+      request.headers.get("X-TP-Device-Id") ||
+      bodyObj?.device_id ||
+      ""
+  ).trim();
+  const effectiveDeviceId = String(tok.did || reqDeviceId || "").trim();
+  if (effectiveDeviceId && tpV1IsDeviceRevokedInRam(effectiveDeviceId)) {
+    TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: effectiveDeviceId });
+    return null;
+  }
+  const isGuestPassToken = typeof tok.gp === "string" && tok.gp.trim().length > 0;
+  const roleStr = isGuestPassToken ? "guest" : String(tok.role || "member");
+  const isVip = !isGuestPassToken && (roleStr === "admin" || roleStr === "trusted" || Boolean(tok.vip));
+  return {
+    user_hash: String(tok.uh),
+    role: roleStr,
+    is_vip: isVip,
+    status: "active",
+    shadow_quarantine: false,
+    is_guest: isGuestPassToken,
+    guest_pass_id: isGuestPassToken ? String(tok.gp).trim() : "",
+    forced_profile_id: isGuestPassToken ? "guest" : undefined,
+    device_id: effectiveDeviceId,
+    device_revocation_checked: true,
+    device_matched: Boolean(effectiveDeviceId),
+    delivery_tg_hash: String(tok.dth || ""),
+    started_bots_mask: tok.sbm !== undefined ? tok.sbm : 1,
+    current_key_version: Number(tok.kv || tpV1CatalogHeadCache.current_key_version || 1),
+    min_write_key_version: Number(tpV1CatalogHeadCache.min_write_key_version || 1),
+    db_epoch_id: String(tok.ep || tpV1CatalogHeadCache.db_epoch_id || ""),
+    catalog_revision_id: Number(tpV1CatalogHeadCache.catalog_head_rev || 0),
+    stateless_auth: true,
+  };
+}
+
+async function tpV1PublishCatalogHeadToKv(env, patch = {}) {
+  try {
+    const kvBinding =
+      env?.MOVIE_SAVED && typeof env.MOVIE_SAVED.put === "function" ? env.MOVIE_SAVED : null;
+    const now = Date.now();
+    let prev = null;
+    if (kvBinding && typeof kvBinding.get === "function") {
+      try {
+        const raw = await kvBinding.get("tp_catalog_head_v1");
+        if (raw) prev = JSON.parse(raw);
+      } catch {}
+    }
+    const nextEpoch = String(
+      patch.db_epoch_id || prev?.db_epoch_id || tpV1CatalogHeadCache.db_epoch_id || ""
+    ).trim();
+    const epochChanged = Boolean(nextEpoch && prev?.db_epoch_id && nextEpoch !== prev.db_epoch_id);
+    const prevCatalogRev = epochChanged ? 0 : Number(prev?.catalog_head_rev || 0);
+    const prevSnapRev = epochChanged ? 0 : Number(prev?.snapshot_rev || 0);
+    const nextCatalogRev =
+      patch.catalog_head_rev !== undefined
+        ? Math.max(prevCatalogRev, Number(patch.catalog_head_rev || 0))
+        : Math.max(prevCatalogRev, Number(patch.snapshot_rev || 0));
+    const nextSnapRev =
+      patch.snapshot_rev !== undefined
+        ? Math.max(prevSnapRev, Number(patch.snapshot_rev || 0))
+        : prevSnapRev;
+    const headObj = {
+      schema: 1,
+      db_epoch_id: nextEpoch,
+      catalog_head_rev: nextCatalogRev,
+      snapshot_rev: nextSnapRev,
+      current_key_version: Math.max(
+        1,
+        Number(patch.current_key_version || prev?.current_key_version || tpV1CatalogHeadCache.current_key_version || 1)
+      ),
+      min_write_key_version: Math.max(
+        1,
+        Number(patch.min_write_key_version || prev?.min_write_key_version || tpV1CatalogHeadCache.min_write_key_version || 1)
+      ),
+      catalog_total:
+        patch.catalog_total !== undefined
+          ? Math.max(0, Number(patch.catalog_total || 0))
+          : Math.max(0, Number(prev?.catalog_total || tpV1CatalogHeadCache.catalog_total || 0)),
+      kv_snapshot_available: Boolean(nextSnapRev > 0 || prev?.kv_snapshot_available),
+      updated_at: now,
+    };
+    tpV1CatalogHeadCache = {
+      expiresAt: now + TP_V1_CATALOG_HEAD_TTL_MS,
+      db_epoch_id: headObj.db_epoch_id,
+      catalog_head_rev: headObj.catalog_head_rev,
+      current_key_version: headObj.current_key_version,
+      min_write_key_version: headObj.min_write_key_version,
+      catalog_total: headObj.catalog_total,
+      catalog_total_rev: headObj.catalog_head_rev,
+      catalog_total_epoch: headObj.db_epoch_id,
+    };
+    if (kvBinding) {
+      await kvBinding.put("tp_catalog_head_v1", JSON.stringify(headObj));
+      const ramMap =
+        globalThis.__tpV1KvHeadRamCache ||
+        (globalThis.__tpV1KvHeadRamCache = new WeakMap());
+      ramMap.set(kvBinding, { head: headObj, expiresAt: now + 30_000 });
+    }
+    return headObj;
+  } catch {
+    return null;
+  }
+}
+
+async function tpV1ReadCatalogHeadZeroD1(env, rawDb = null) {
+  const now = Date.now();
+  const kvBinding =
+    env?.MOVIE_SAVED && typeof env.MOVIE_SAVED.get === "function" ? env.MOVIE_SAVED : null;
+
+  // 1. Isolate-RAM KV-Head cache (0 D1 reads, 0 KV reads)
+  if (kvBinding) {
+    const ramMap =
+      globalThis.__tpV1KvHeadRamCache ||
+      (globalThis.__tpV1KvHeadRamCache = new WeakMap());
+    const cached = ramMap.get(kvBinding);
+    if (cached && cached.expiresAt > now && cached.head) {
+      return { ...cached.head, source: "ram_kv_head", d1_reads: 0 };
+    }
+    // 2. Single KV read on tp_catalog_head_v1 first (50% fewer KV reads on cold isolates!)
+    //    Only read tp_catalog_snapshot_v1:manifest if head key is absent; merge warm RAM manifest if available.
+    try {
+      const headRaw = await kvBinding.get("tp_catalog_head_v1").catch(() => null);
+      let headObj = null;
+      if (headRaw) {
+        try {
+          headObj = JSON.parse(headRaw);
+        } catch {}
+      }
+      const ramSnapEntry = globalThis.__tpV1KvSnapManifestCache?.get(kvBinding);
+      let snapObj =
+        ramSnapEntry && ramSnapEntry.expiresAt > now && ramSnapEntry.manifestObj
+          ? ramSnapEntry.manifestObj
+          : null;
+      if (!headObj && !snapObj) {
+        const snapRaw = await kvBinding.get("tp_catalog_snapshot_v1:manifest").catch(() => null);
+        if (snapRaw) {
+          try {
+            snapObj = JSON.parse(snapRaw);
+          } catch {}
+        }
+      }
+      if (headObj || snapObj) {
+        const snapRev = Math.max(
+          Number(headObj?.snapshot_rev || 0),
+          Number(snapObj?.snapshot_rev ?? snapObj?.snapshot_revision_id ?? 0)
+        );
+        const epochId = String(headObj?.db_epoch_id || snapObj?.db_epoch_id || "").trim();
+        const catRev = Math.max(Number(headObj?.catalog_head_rev || 0), snapRev);
+        const merged = {
+          db_epoch_id: epochId,
+          catalog_head_rev: catRev,
+          snapshot_rev: snapRev,
+          current_key_version: Math.max(1, Number(headObj?.current_key_version || snapObj?.key_version || 1)),
+          min_write_key_version: Math.max(1, Number(headObj?.min_write_key_version || 1)),
+          catalog_total: Math.max(0, Number(headObj?.catalog_total || snapObj?.total_items || 0)),
+          kv_snapshot_available: Boolean(headObj?.kv_snapshot_available || (snapObj && snapRev > 0) || snapRev > 0),
+          updated_at: Number(headObj?.updated_at || now),
+        };
+        ramMap.set(kvBinding, { head: merged, expiresAt: now + 30_000 });
+        return { ...merged, source: headObj ? "kv_head" : "kv_snapshot", d1_reads: 0 };
+      }
+    } catch {}
+  }
+
+  // 3. Isolate-RAM D1 head cache (0 D1 reads)
+  if (tpV1CatalogHeadCache.expiresAt > now && tpV1CatalogHeadCache.db_epoch_id) {
+    return {
+      db_epoch_id: tpV1CatalogHeadCache.db_epoch_id,
+      catalog_head_rev: Number(tpV1CatalogHeadCache.catalog_head_rev || 0),
+      snapshot_rev: 0,
+      current_key_version: Number(tpV1CatalogHeadCache.current_key_version || 1),
+      min_write_key_version: Number(tpV1CatalogHeadCache.min_write_key_version || 1),
+      catalog_total: Number(tpV1CatalogHeadCache.catalog_total || 0),
+      kv_snapshot_available: false,
+      updated_at: now,
+      source: "ram_d1_head",
+      d1_reads: 0,
+    };
+  }
+
+  // 4. Cold-miss fallback: 1 single lightweight D1 read on system_meta, then mirror to KV
+  if (rawDb) {
+    try {
+      const meta = await tpV1GetCatalogHeadMeta(rawDb, null);
+      const published = {
+        db_epoch_id: String(meta.db_epoch_id || "ep_default"),
+        catalog_head_rev: Number(meta.catalog_head_rev || 0),
+        snapshot_rev: 0,
+        current_key_version: Number(meta.current_key_version || 1),
+        min_write_key_version: Number(meta.min_write_key_version || 1),
+        catalog_total: Number(meta.catalog_total || 0),
+        kv_snapshot_available: false,
+        updated_at: now,
+      };
+      if (kvBinding) {
+        void tpV1PublishCatalogHeadToKv(env, published).catch(() => {});
+      }
+      return { ...published, source: "d1_cold_prime", d1_reads: 1 };
+    } catch {}
+  }
+
+  return null;
 }
 
 async function tpV1GetCatalogTotalCountCached(rawDb, headMeta) {
@@ -2233,7 +2476,10 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const sessionToken = await tpV1SignToken(env, "tp1s", {
       uh: userHash,
       role: row.role,
+      vip: Number(row.is_vip || 0) === 1 || row.role === "admin" || row.role === "trusted" ? 1 : 0,
       did: requestedDeviceId,
+      kv: Number(row.current_key_version || 1),
+      ep: String(row.db_epoch_id || ""),
       tma: 1,
       exp: expiresAt,
     });
@@ -3214,7 +3460,10 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const sessionToken = await tpV1SignToken(env, "tp1s", {
       uh: caller.user_hash,
       role: caller.role,
+      vip: caller.is_vip ? 1 : 0,
       did: deviceId,
+      kv: Number(caller.current_key_version || 1),
+      ep: String(caller.db_epoch_id || ""),
       exp: expiresAt,
     });
 

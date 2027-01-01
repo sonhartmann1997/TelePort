@@ -1,5 +1,109 @@
+  // 10-0. Ultra-lightweight 0-D1 Catalog Freshness Check (GET /api/v1/catalog/head)
+  //       Returns 304 Not Modified (0 D1 reads!) when local IndexedDB catalog is already current.
+  if (
+    method === "GET" &&
+    (pathname === "/api/v1/catalog/head" || pathname === "/api/catalog/head")
+  ) {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    let caller =
+      typeof tpV1ResolveStatelessTp1sCaller === "function"
+        ? await tpV1ResolveStatelessTp1sCaller(request, env)
+        : null;
+    let rawDbForHead = null;
+    if (!caller && !TP_V1_REVOKED_REQUEST_MAP.has(request)) {
+      rawDbForHead = await tpV1GetReadyDb(env);
+      if (rawDbForHead) {
+        caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDbForHead);
+      }
+    }
+    if (!caller) {
+      return tpV1AuthRejectedResponse(request, url, env);
+    }
+    if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "SHADOW_QUARANTINE" }, 403);
+    }
+    const head =
+      typeof tpV1ReadCatalogHeadZeroD1 === "function"
+        ? await tpV1ReadCatalogHeadZeroD1(env, rawDbForHead)
+        : {
+            db_epoch_id: String(caller.db_epoch_id || ""),
+            catalog_head_rev: Number(caller.catalog_revision_id || 0),
+            snapshot_rev: 0,
+            current_key_version: Number(caller.current_key_version || 1),
+            min_write_key_version: Number(caller.min_write_key_version || 1),
+            catalog_total: 0,
+            kv_snapshot_available: false,
+            source: "fallback",
+            d1_reads: 0,
+          };
+    // Only touch D1 as cold-start prime if KV/RAM had zero revision info AND D1 is available
+    let effectiveHead = head;
+    if (effectiveHead.catalog_head_rev === 0 && effectiveHead.snapshot_rev === 0 && !rawDbForHead) {
+      const coldDb = await tpV1GetReadyDb(env).catch(() => null);
+      if (coldDb && typeof tpV1ReadCatalogHeadZeroD1 === "function") {
+        effectiveHead = await tpV1ReadCatalogHeadZeroD1(env, coldDb);
+      }
+    }
+    const headRev = Math.max(
+      0,
+      Number(effectiveHead.catalog_head_rev || 0),
+      Number(effectiveHead.snapshot_rev || 0)
+    );
+    const headEpoch = String(effectiveHead.db_epoch_id || "").trim();
+    const epochToken = headEpoch.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 64) || "default";
+    const headEtag = `"tp-head-${epochToken}-${headRev}-${Number(effectiveHead.snapshot_rev || 0)}-${Number(effectiveHead.current_key_version || 1)}"`;
+    const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
+    const hasSinceRevParam = url.searchParams.has("since_revision");
+    const reqSinceRev = Math.max(0, Math.floor(Number(url.searchParams.get("since_revision") || 0) || 0));
+    const reqEpoch = String(url.searchParams.get("db_epoch_id") || "").trim();
+    const epochMatches = !reqEpoch || !headEpoch || reqEpoch === headEpoch;
+    const revMatches = !(hasSinceRevParam && headRev > reqSinceRev);
+    const isUpToDate =
+      epochMatches &&
+      revMatches &&
+      ((Boolean(ifNoneMatch) && ifNoneMatch === headEtag) ||
+        (reqSinceRev > 0 && headRev > 0 && reqSinceRev >= headRev));
+    const headHeaders = {
+      ETag: headEtag,
+      "Cache-Control": "private, no-cache",
+      "X-TP-D1-Reads": String(Number(effectiveHead.d1_reads || 0)),
+      "X-TP-Head-Source": String(effectiveHead.source || "unknown"),
+    };
+    if (isUpToDate) {
+      return new Response(null, {
+        status: 304,
+        headers: tpV1BuildHeaders(request, url, env, headHeaders),
+      });
+    }
+    const r2PublicUrl = String(env?.R2_SNAPSHOT_PUBLIC_URL || env?.CATALOG_R2_PUBLIC_URL || "").trim();
+    return tpV1JsonResponse(
+      request,
+      url,
+      env,
+      {
+        ok: true,
+        db_epoch_id: headEpoch,
+        catalog_head_rev: headRev,
+        snapshot_rev: Number(effectiveHead.snapshot_rev || 0),
+        current_key_version: Number(effectiveHead.current_key_version || 1),
+        min_write_key_version: Number(effectiveHead.min_write_key_version || 1),
+        catalog_total: Number(effectiveHead.catalog_total || 0),
+        kv_snapshot_available: Boolean(effectiveHead.kv_snapshot_available),
+        r2_snapshot_public_url: r2PublicUrl,
+        up_to_date: false,
+        source: String(effectiveHead.source || "unknown"),
+        d1_reads: Number(effectiveHead.d1_reads || 0),
+      },
+      200,
+      headHeaders
+    );
+  }
+
   // 10a. Encrypted 0-D1 Catalog Snapshot from Cloudflare KV behind Login Auth
   //      (GET /api/v1/catalog/snapshot & GET /api/v1/catalog/snapshot/:part)
+  //      Stateless tp1s verification first => 0 D1 reads and survives full D1 outage!
   if (
     method === "GET" &&
     (pathname === "/api/v1/catalog/snapshot" ||
@@ -10,11 +114,27 @@
     if (!tpV1HasAnyAuthHeader(request)) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
     }
-    const rawDb = await tpV1GetReadyDb(env);
-    if (!rawDb) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    let caller =
+      typeof tpV1ResolveStatelessTp1sCaller === "function"
+        ? await tpV1ResolveStatelessTp1sCaller(request, env)
+        : null;
+    if (!caller && !TP_V1_REVOKED_REQUEST_MAP.has(request)) {
+      const rawDb = await tpV1GetReadyDb(env);
+      if (rawDb) {
+        caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+      } else {
+        const authHeader = String(request.headers.get("Authorization") || "").trim();
+        const sessionHeader = String(request.headers.get("X-Teleport-Session") || "").trim();
+        const hasNonTp1sAuth = Boolean(
+          request.headers.get("X-Telegram-Init-Data") ||
+            (authHeader && !authHeader.toLowerCase().startsWith("bearer tp1s.")) ||
+            (sessionHeader && !sessionHeader.startsWith("tp1s."))
+        );
+        if (hasNonTp1sAuth) {
+          return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+        }
+      }
     }
-    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
     if (!caller) {
       return tpV1AuthRejectedResponse(request, url, env);
     }
@@ -1552,47 +1672,47 @@
       }
     }
 
+    if (clientEtagRev >= 0 && !hasProgCompositeCursor && !hasWlCompositeCursor) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const quickHeadRow = await rawDb
+        .prepare(
+          "SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2 LIMIT 1"
+        )
+        .bind(caller.user_hash, profileId)
+        .first();
+      const quickHeadRev = Number(quickHeadRow?.head_revision_id || 0);
+      if (quickHeadRev === clientEtagRev) {
+        const fastEtag = `W/"tp1-us-${caller.db_epoch_id || "ep_default"}-${profileId}-${quickHeadRev}"`;
+        return new Response(null, {
+          status: 304,
+          headers: tpV1BuildHeaders(request, url, env, {
+            "Cache-Control": "private, no-store",
+            "ETag": fastEtag,
+          }),
+        });
+      }
+    }
+
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const [progressRes, watchlistRes, headRevRes] = await rawDb.batch([
-      clientEtagRev >= 0
-        ? rawDb
-            .prepare(
-              "SELECT profile_id, media_id, season, episode, revision_id, key_version, encrypted_state_b64u, updated_at FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2 AND (revision_id, media_id, season, episode) > (?3, ?4, ?5, ?6) AND COALESCE((SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2 LIMIT 1), 0) != ?8 ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT ?7"
-            )
-            .bind(
-              caller.user_hash,
-              profileId,
-              boundProgRev,
-              boundProgMediaId,
-              boundProgSeason,
-              boundProgEpisode,
-              queryLimit,
-              clientEtagRev
-            )
-        : rawDb
-            .prepare(
-              "SELECT profile_id, media_id, season, episode, revision_id, key_version, encrypted_state_b64u, updated_at FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2 AND (revision_id, media_id, season, episode) > (?3, ?4, ?5, ?6) ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT ?7"
-            )
-            .bind(
-              caller.user_hash,
-              profileId,
-              boundProgRev,
-              boundProgMediaId,
-              boundProgSeason,
-              boundProgEpisode,
-              queryLimit
-            ),
-      clientEtagRev >= 0
-        ? rawDb
-            .prepare(
-              "SELECT profile_id, media_id, revision_id, key_version, is_deleted, encrypted_item_b64u, updated_at FROM watchlist WHERE user_hash = ?1 AND profile_id = ?2 AND (revision_id, media_id) > (?3, ?4) AND COALESCE((SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2 LIMIT 1), 0) != ?6 ORDER BY revision_id ASC, media_id ASC LIMIT ?5"
-            )
-            .bind(caller.user_hash, profileId, boundWlRev, boundWlMediaId, queryLimit, clientEtagRev)
-        : rawDb
-            .prepare(
-              "SELECT profile_id, media_id, revision_id, key_version, is_deleted, encrypted_item_b64u, updated_at FROM watchlist WHERE user_hash = ?1 AND profile_id = ?2 AND (revision_id, media_id) > (?3, ?4) ORDER BY revision_id ASC, media_id ASC LIMIT ?5"
-            )
-            .bind(caller.user_hash, profileId, boundWlRev, boundWlMediaId, queryLimit),
+      rawDb
+        .prepare(
+          "SELECT profile_id, media_id, season, episode, revision_id, key_version, encrypted_state_b64u, updated_at FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2 AND (revision_id, media_id, season, episode) > (?3, ?4, ?5, ?6) ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT ?7"
+        )
+        .bind(
+          caller.user_hash,
+          profileId,
+          boundProgRev,
+          boundProgMediaId,
+          boundProgSeason,
+          boundProgEpisode,
+          queryLimit
+        ),
+      rawDb
+        .prepare(
+          "SELECT profile_id, media_id, revision_id, key_version, is_deleted, encrypted_item_b64u, updated_at FROM watchlist WHERE user_hash = ?1 AND profile_id = ?2 AND (revision_id, media_id) > (?3, ?4) ORDER BY revision_id ASC, media_id ASC LIMIT ?5"
+        )
+        .bind(caller.user_hash, profileId, boundWlRev, boundWlMediaId, queryLimit),
       rawDb
         .prepare(
           "SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2 LIMIT 1"
@@ -2270,6 +2390,753 @@
     }
   }
 
+  // 13b. Privacy: Atomic Purge of Personal Watch History & Watchlist on Server
+  //      (POST /api/v1/user/state/purge & /api/user/state/purge)
+  if (
+    method === "POST" &&
+    (pathname === "/api/v1/user/state/purge" || pathname === "/api/user/state/purge")
+  ) {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    if (!caller) {
+      return tpV1AuthRejectedResponse(request, url, env);
+    }
+    if (caller.is_guest || caller.role === "guest") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_FORBIDDEN" }, 403);
+    }
+    if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "SHADOW_QUARANTINE" }, 403);
+    }
+    const purgeRl = tpV15CheckRamRateLimit(`purge:${caller.user_hash}`, 3, 60000);
+    if (!purgeRl.allowed) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_sec: purgeRl.retryAfterSec },
+        429,
+        { "Retry-After": String(purgeRl.retryAfterSec) }
+      );
+    }
+    const parsedBody = await tpV1ReadJsonBodyLimited(request, 8192);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error || "INVALID_JSON" },
+        parsedBody.status || 400
+      );
+    }
+    const body = parsedBody.body || {};
+    if (String(body.confirm || "").trim() !== "DELETE_MY_SERVER_DATA") {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "CONFIRMATION_REQUIRED", expected: "DELETE_MY_SERVER_DATA" },
+        400
+      );
+    }
+    const userHash = String(caller.user_hash || "").trim();
+    const idemPrefix = `${userHash}:%`;
+    const purgeBatch = [
+      rawDb.prepare("DELETE FROM watch_progress WHERE user_hash = ?1").bind(userHash),
+      rawDb.prepare("DELETE FROM watchlist WHERE user_hash = ?1").bind(userHash),
+      rawDb.prepare("DELETE FROM user_state_revisions WHERE user_hash = ?1").bind(userHash),
+      rawDb
+        .prepare("DELETE FROM user_state_idempotency WHERE idem_key LIKE ?1")
+        .bind(idemPrefix),
+    ];
+    const res = await tpV1RunD1BatchWithRetry(rawDb, purgeBatch);
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      purged: true,
+      deleted_counts: {
+        watch_progress: Number(res?.[0]?.meta?.changes || 0),
+        watchlist: Number(res?.[1]?.meta?.changes || 0),
+        user_state_revisions: Number(res?.[2]?.meta?.changes || 0),
+        user_state_idempotency: Number(res?.[3]?.meta?.changes || 0),
+      },
+      purged_at: Date.now(),
+    });
+  }
+
+  // 13c. Stateless Zero-D1 Zero-Log Bidirectional TMDB Sync Proxy
+  //      (POST /api/v1/user/tmdb-proxy & /api/user/tmdb-proxy)
+  //      Works even with Server Opt-Out active & D1 offline (0 D1 reads/writes).
+  if (
+    method === "POST" &&
+    (pathname === "/api/v1/user/tmdb-proxy" || pathname === "/api/user/tmdb-proxy")
+  ) {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    let caller =
+      typeof tpV1ResolveStatelessTp1sCaller === "function"
+        ? await tpV1ResolveStatelessTp1sCaller(request, env)
+        : null;
+    if (!caller && !TP_V1_REVOKED_REQUEST_MAP.has(request)) {
+      const rawDb = await tpV1GetReadyDb(env).catch(() => null);
+      if (rawDb) caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    }
+    if (!caller) {
+      return tpV1AuthRejectedResponse(request, url, env);
+    }
+    if (caller.is_guest || caller.role === "guest") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_FORBIDDEN" }, 403);
+    }
+    if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "SHADOW_QUARANTINE" }, 403);
+    }
+    const rl = tpV15CheckRamRateLimit(`tmdb:${caller.user_hash}`, 45, 60000);
+    if (!rl.allowed) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_sec: rl.retryAfterSec },
+        429,
+        { "Retry-After": String(rl.retryAfterSec) }
+      );
+    }
+    const tmdbBearer = String(env?.TMDB_BEARER_TOKEN || "").trim();
+    const tmdbApiKey = String(env?.TMDB_API_KEY || env?.TMDB_KEY || "").trim();
+    if (!tmdbBearer && !tmdbApiKey) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "TMDB_NOT_CONFIGURED_ON_WORKER" },
+        503
+      );
+    }
+    const parsedBody = await tpV1ReadJsonBodyLimited(request, 16384);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error || "INVALID_JSON" },
+        parsedBody.status || 400
+      );
+    }
+    const body = parsedBody.body || {};
+    const action = String(body.action || "").trim();
+    const SESSION_RE = /^[A-Za-z0-9_-]{16,128}$/;
+
+    const tmdbFetchJson = async (relPath, queryObj = {}, fetchMethod = "GET", jsonPayload = null) => {
+      const qs = new URLSearchParams();
+      if (!tmdbBearer && tmdbApiKey) qs.set("api_key", tmdbApiKey);
+      for (const [k, v] of Object.entries(queryObj)) {
+        if (v !== undefined && v !== null && String(v) !== "") qs.set(k, String(v));
+      }
+      const queryStr = qs.toString();
+      const targetUrl = `https://api.themoviedb.org/3${relPath}${queryStr ? `?${queryStr}` : ""}`;
+      const headers = { Accept: "application/json" };
+      if (tmdbBearer) headers.Authorization = `Bearer ${tmdbBearer}`;
+      const init = { method: fetchMethod, headers, signal: tpV1TimeoutSignal(10000) };
+      if (jsonPayload !== null) {
+        headers["Content-Type"] = "application/json;charset=utf-8";
+        init.body = JSON.stringify(jsonPayload);
+      }
+      const resp = await fetch(targetUrl, init);
+      let data = null;
+      try {
+        data = await resp.json();
+      } catch {
+        data = null;
+      }
+      return { ok: resp.ok, status: resp.status, data };
+    };
+
+    if (action === "create_token") {
+      const r = await tmdbFetchJson("/authentication/token/new", {}, "GET");
+      if (!r.ok || !r.data?.request_token) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "TMDB_TOKEN_FAILED", tmdb_status: r.status },
+          502
+        );
+      }
+      const reqTok = String(r.data.request_token);
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        request_token: reqTok,
+        expires_at: String(r.data.expires_at || ""),
+        approve_url: `https://www.themoviedb.org/authenticate/${encodeURIComponent(reqTok)}`,
+      });
+    }
+
+    if (action === "create_session") {
+      const requestToken = String(body.request_token || "").trim();
+      if (!SESSION_RE.test(requestToken)) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_REQUEST_TOKEN" }, 400);
+      }
+      const r = await tmdbFetchJson(
+        "/authentication/session/new",
+        {},
+        "POST",
+        { request_token: requestToken }
+      );
+      if (!r.ok || !r.data?.session_id) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "TMDB_SESSION_FAILED", tmdb_status: r.status },
+          502
+        );
+      }
+      const sessionId = String(r.data.session_id);
+      const acc = await tmdbFetchJson("/account", { session_id: sessionId }, "GET");
+      if (!acc.ok || !Number.isInteger(Number(acc.data?.id))) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "TMDB_ACCOUNT_FAILED", tmdb_status: acc.status },
+          502
+        );
+      }
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        session_id: sessionId,
+        account_id: Number(acc.data.id),
+        username: String(acc.data.username || acc.data.name || ""),
+      });
+    }
+
+    const sessionId = String(body.session_id || "").trim();
+    const accountId = Math.floor(Number(body.account_id || 0));
+    if (!SESSION_RE.test(sessionId) || !Number.isSafeInteger(accountId) || accountId <= 0) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_TMDB_SESSION_OR_ACCOUNT" },
+        400
+      );
+    }
+
+    if (action === "get_lists") {
+      const page = Math.max(1, Math.min(20, Math.floor(Number(body.page || 1) || 1)));
+      const [wlMov, wlTv, rtMov, rtTv] = await Promise.all([
+        tmdbFetchJson(`/account/${accountId}/watchlist/movies`, { session_id: sessionId, page }, "GET"),
+        tmdbFetchJson(`/account/${accountId}/watchlist/tv`, { session_id: sessionId, page }, "GET"),
+        tmdbFetchJson(`/account/${accountId}/rated/movies`, { session_id: sessionId, page }, "GET"),
+        tmdbFetchJson(`/account/${accountId}/rated/tv`, { session_id: sessionId, page }, "GET"),
+      ]);
+      if (!wlMov.ok && wlMov.status === 401) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "TMDB_SESSION_EXPIRED" }, 401);
+      }
+      const normList = (res, mediaType, withRating = false) =>
+        (Array.isArray(res?.data?.results) ? res.data.results : [])
+          .filter((it) => Number.isSafeInteger(Number(it?.id)) && Number(it.id) > 0)
+          .map((it) => ({
+            tmdb_id: Number(it.id),
+            media_type: mediaType,
+            media_id: `${mediaType === "tv" ? "tv" : "m"}_${Number(it.id)}`,
+            ...(withRating && typeof it.rating === "number" ? { rating: it.rating } : {}),
+          }));
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        page,
+        watchlist: [...normList(wlMov, "movie"), ...normList(wlTv, "tv")],
+        watched: [...normList(rtMov, "movie", true), ...normList(rtTv, "tv", true)],
+        total_pages: Math.max(
+          Number(wlMov?.data?.total_pages || 1),
+          Number(wlTv?.data?.total_pages || 1),
+          Number(rtMov?.data?.total_pages || 1),
+          Number(rtTv?.data?.total_pages || 1)
+        ),
+      });
+    }
+
+    if (action === "set_watchlist") {
+      const mediaType = body.media_type === "tv" ? "tv" : body.media_type === "movie" ? "movie" : "";
+      const tmdbId = Math.floor(Number(body.tmdb_id || 0));
+      const inWatchlist = Boolean(body.watchlist);
+      if (!mediaType || !Number.isSafeInteger(tmdbId) || tmdbId <= 0) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_MEDIA_REF" }, 400);
+      }
+      const r = await tmdbFetchJson(
+        `/account/${accountId}/watchlist`,
+        { session_id: sessionId },
+        "POST",
+        { media_type: mediaType, media_id: tmdbId, watchlist: inWatchlist }
+      );
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: Boolean(r.ok), status_code: r.data?.status_code || r.status },
+        r.ok ? 200 : r.status === 401 ? 401 : 502
+      );
+    }
+
+    if (action === "set_watched_rating") {
+      const mediaType = body.media_type === "tv" ? "tv" : body.media_type === "movie" ? "movie" : "";
+      const tmdbId = Math.floor(Number(body.tmdb_id || 0));
+      const watched = body.watched !== false;
+      if (!mediaType || !Number.isSafeInteger(tmdbId) || tmdbId <= 0) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_MEDIA_REF" }, 400);
+      }
+      let r;
+      if (watched) {
+        const rawRating = Number(body.rating ?? 8.0);
+        const clamped = Math.max(0.5, Math.min(10, Math.round(rawRating * 2) / 2));
+        r = await tmdbFetchJson(
+          `/${mediaType}/${tmdbId}/rating`,
+          { session_id: sessionId },
+          "POST",
+          { value: clamped }
+        );
+      } else {
+        r = await tmdbFetchJson(`/${mediaType}/${tmdbId}/rating`, { session_id: sessionId }, "DELETE");
+      }
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: Boolean(r.ok), status_code: r.data?.status_code || r.status },
+        r.ok ? 200 : r.status === 401 ? 401 : 502
+      );
+    }
+
+    return tpV1JsonResponse(request, url, env, { ok: false, error: "UNSUPPORTED_TMDB_ACTION" }, 400);
+  }
+
+  // 13d. Stateless Zero-Knowledge Editable Telegram Sync Post (Watchlist + Watch History)
+  //      (POST /api/v1/user/tg-sync-post & /api/user/tg-sync-post)
+  //      0 D1 reads/writes! Never stores plaintext chat_id or payload in D1.
+  if (
+    method === "POST" &&
+    (pathname === "/api/v1/user/tg-sync-post" || pathname === "/api/user/tg-sync-post")
+  ) {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    let caller =
+      typeof tpV1ResolveStatelessTp1sCaller === "function"
+        ? await tpV1ResolveStatelessTp1sCaller(request, env)
+        : null;
+    if (!caller && !TP_V1_REVOKED_REQUEST_MAP.has(request)) {
+      const rawDb = await tpV1GetReadyDb(env).catch(() => null);
+      if (rawDb) caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    }
+    if (!caller) {
+      return tpV1AuthRejectedResponse(request, url, env);
+    }
+    if (caller.is_guest || caller.role === "guest") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_FORBIDDEN" }, 403);
+    }
+    if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "SHADOW_QUARANTINE" }, 403);
+    }
+    const rl = tpV15CheckRamRateLimit(`tgsync:${caller.user_hash}`, 20, 60000);
+    if (!rl.allowed) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_sec: rl.retryAfterSec },
+        429,
+        { "Retry-After": String(rl.retryAfterSec) }
+      );
+    }
+    const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
+    if (!botToken) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "BOT_TOKEN_MISSING" }, 503);
+    }
+    const parsedBody = await tpV1ReadJsonBodyLimited(request, 350000);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error || "INVALID_JSON" },
+        parsedBody.status || 400
+      );
+    }
+    const body = parsedBody.body || {};
+    const action = String(body.action || "").trim();
+    const mode = body.mode === "custom_chat" ? "custom_chat" : body.mode === "bot_chat" ? "bot_chat" : "";
+    const targetChatId = String(body.target_chat_id || "").trim();
+    if (!mode || !targetChatId) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "MODE_AND_TARGET_CHAT_REQUIRED" },
+        400
+      );
+    }
+    if (mode === "bot_chat") {
+      if (!/^\d{4,16}$/.test(targetChatId)) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "INVALID_BOT_CHAT_ID" },
+          400
+        );
+      }
+      const computedHash = await tpV1ComputeUserHash(env, targetChatId);
+      const allowedHashes = new Set(
+        [String(caller.user_hash || ""), String(caller.delivery_tg_hash || "")].filter(Boolean)
+      );
+      if (!allowedHashes.has(computedHash)) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "TARGET_CHAT_MISMATCH" },
+          403
+        );
+      }
+    } else {
+      if (!/^-100\d{6,16}$|^-\d{6,16}$/.test(targetChatId)) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "INVALID_CUSTOM_CHAT_ID", detail: "Private Channel/Group ID (-100...) required." },
+          400
+        );
+      }
+      // Block targeting any server infrastructure channel (storage/backup/index/archive/beacon)
+      const normTargetChat = tpV1NormalizeStorageChannelId(targetChatId) || targetChatId;
+      const blockedInfraChats = new Set();
+      if (typeof tpV1GetConfiguredStorageChannelAllowlist === "function") {
+        for (const ch of tpV1GetConfiguredStorageChannelAllowlist(env)) {
+          if (ch) blockedInfraChats.add(String(ch));
+        }
+      }
+      for (const rawInfra of [
+        env?.BACKUP_CHANNEL_ID,
+        env?.INDEX_CHANNEL_ID,
+        env?.ARCHIVE_FORUM_CHAT_ID,
+        env?.BEACON_CHAT_ID,
+        env?.STORAGE_CHANNEL_ID,
+      ]) {
+        const s = String(rawInfra || "").trim();
+        if (s) {
+          blockedInfraChats.add(s);
+          const n = tpV1NormalizeStorageChannelId(s);
+          if (n) blockedInfraChats.add(n);
+        }
+      }
+      if (env?.MOVIE_SAVED && typeof env.MOVIE_SAVED.get === "function") {
+        try {
+          const bkRaw = await env.MOVIE_SAVED.get("tp_tg_backup_cfg_v1");
+          if (bkRaw) {
+            const bkObj = JSON.parse(bkRaw);
+            const bkChat = String(bkObj?.backup_chat_id || "").trim();
+            if (bkChat) {
+              blockedInfraChats.add(bkChat);
+              const nbk = tpV1NormalizeStorageChannelId(bkChat);
+              if (nbk) blockedInfraChats.add(nbk);
+            }
+          }
+        } catch {}
+      }
+      if (blockedInfraChats.has(targetChatId) || blockedInfraChats.has(normTargetChat)) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "FORBIDDEN_SYNC_TARGET_CHAT" },
+          403
+        );
+      }
+    }
+
+    const tgBotCall = async (apiMethod, payloadObj) => {
+      const resp = await fetch(`https://api.telegram.org/bot${botToken}/${apiMethod}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: tpV1TimeoutSignal(12000),
+        body: JSON.stringify(payloadObj),
+      });
+      let data = null;
+      try {
+        data = await resp.json();
+      } catch {
+        data = null;
+      }
+      return { ok: Boolean(resp.ok && data?.ok), status: resp.status, data };
+    };
+
+    if (action === "test") {
+      const r = await tgBotCall("getChat", { chat_id: targetChatId });
+      if (!r.ok) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          {
+            ok: false,
+            error: "TELEGRAM_CHAT_UNREACHABLE",
+            description: tpV1RedactBotToken(String(r.data?.description || ""), botToken).slice(0, 140),
+          },
+          403
+        );
+      }
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        chat_type: String(r.data?.result?.type || ""),
+        has_pinned_sync_post: Boolean(
+          typeof r.data?.result?.pinned_message?.text === "string" &&
+            r.data.result.pinned_message.text.startsWith("TP-SYNC-V1:")
+        ),
+      });
+    }
+
+    if (action === "fetch_pinned") {
+      const r = await tgBotCall("getChat", { chat_id: targetChatId });
+      if (!r.ok) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "TELEGRAM_CHAT_UNREACHABLE" },
+          403
+        );
+      }
+      const pinned = r.data?.result?.pinned_message || null;
+      const pinnedText = typeof pinned?.text === "string" ? pinned.text.trim() : "";
+      if (pinnedText.startsWith("TP-SYNC-V1:")) {
+        return tpV1JsonResponse(request, url, env, {
+          ok: true,
+          found: true,
+          format: "text",
+          message_id: Number(pinned.message_id || 0),
+          ciphertext_text: pinnedText,
+        });
+      }
+      const pinnedDoc = pinned?.document || null;
+      if (pinnedDoc?.file_id && String(pinnedDoc.file_name || "").startsWith("tp_sync_")) {
+        const gf = await tgBotCall("getFile", { file_id: String(pinnedDoc.file_id) });
+        const filePath = String(gf.data?.result?.file_path || "").trim();
+        if (gf.ok && filePath && !filePath.includes("..")) {
+          const dlResp = await fetch(`https://api.telegram.org/file/bot${botToken}/${filePath}`);
+          if (dlResp.ok) {
+            const bytes = new Uint8Array(await dlResp.arrayBuffer());
+            if (bytes.byteLength > 0 && bytes.byteLength <= 300000) {
+              return tpV1JsonResponse(request, url, env, {
+                ok: true,
+                found: true,
+                format: "document",
+                message_id: Number(pinned.message_id || 0),
+                ciphertext_doc_b64u: tpV1BytesToB64u(bytes),
+              });
+            }
+          }
+        }
+      }
+      return tpV1JsonResponse(request, url, env, { ok: true, found: false });
+    }
+
+    if (action === "upsert") {
+      const ciphertextText = String(body.ciphertext_text || "").trim();
+      const ciphertextDocB64u = String(body.ciphertext_doc_b64u || "").trim();
+      const prevMsgId = Math.floor(Number(body.message_id || 0));
+      const shouldPin = body.pin_message !== false;
+      const SYNC_TEXT_RE = /^TP-SYNC-V1:[0-9]{1,12}:[0-9]{10,15}:[A-Za-z0-9_-]{40,3900}$/;
+      const B64U_RE = /^[A-Za-z0-9_-]{64,340000}$/;
+
+      if (!ciphertextText && !ciphertextDocB64u) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "INVALID_ZERO_KNOWLEDGE_SYNC_PAYLOAD" },
+          400
+        );
+      }
+
+      if (ciphertextText) {
+        if (!SYNC_TEXT_RE.test(ciphertextText)) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            {
+              ok: false,
+              error: "INVALID_ZERO_KNOWLEDGE_SYNC_PAYLOAD",
+              detail: "Plaintext sync posts are strictly forbidden; only TP-SYNC-V1 ciphertext is allowed.",
+            },
+            400
+          );
+        }
+        let messageId = 0;
+        let edited = false;
+        let unchanged = false;
+        if (Number.isSafeInteger(prevMsgId) && prevMsgId > 0) {
+          const editRes = await tgBotCall("editMessageText", {
+            chat_id: targetChatId,
+            message_id: prevMsgId,
+            text: ciphertextText,
+            disable_web_page_preview: true,
+          });
+          if (editRes.ok) {
+            messageId = prevMsgId;
+            edited = true;
+          } else if (/message is not modified/i.test(String(editRes.data?.description || ""))) {
+            messageId = prevMsgId;
+            edited = true;
+            unchanged = true;
+          }
+        }
+        if (!edited) {
+          const sendRes = await tgBotCall("sendMessage", {
+            chat_id: targetChatId,
+            text: ciphertextText,
+            disable_notification: true,
+            disable_web_page_preview: true,
+          });
+          if (!sendRes.ok || !sendRes.data?.result?.message_id) {
+            return tpV1JsonResponse(
+              request,
+              url,
+              env,
+              {
+                ok: false,
+                error: "TELEGRAM_SYNC_POST_FAILED",
+                description: tpV1RedactBotToken(
+                  String(sendRes.data?.description || ""),
+                  botToken
+                ).slice(0, 140),
+              },
+              502
+            );
+          }
+          messageId = Number(sendRes.data.result.message_id);
+          if (shouldPin && messageId > 0) {
+            await tgBotCall("pinChatMessage", {
+              chat_id: targetChatId,
+              message_id: messageId,
+              disable_notification: true,
+            }).catch(() => {});
+          }
+        }
+        return tpV1JsonResponse(request, url, env, {
+          ok: true,
+          mode,
+          format: "text",
+          message_id: messageId,
+          edited,
+          unchanged,
+          pinned: !edited && shouldPin,
+        });
+      }
+
+      // Document mode (>3900 chars): strictly opaque encrypted .bin uploaded & edited in place
+      if (!B64U_RE.test(ciphertextDocB64u)) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "INVALID_ZERO_KNOWLEDGE_SYNC_PAYLOAD" },
+          400
+        );
+      }
+      const docBytes = tpV1B64uToBytes(ciphertextDocB64u);
+      const docSha16 = (await tpV1Sha256Hex(ciphertextDocB64u)).slice(0, 16);
+      const opaqueCaption = `tp:sync:v1:${docSha16}`;
+      let messageId = 0;
+      let edited = false;
+      let unchanged = false;
+
+      if (Number.isSafeInteger(prevMsgId) && prevMsgId > 0) {
+        const fd = new FormData();
+        fd.append("chat_id", targetChatId);
+        fd.append("message_id", String(prevMsgId));
+        fd.append(
+          "media",
+          JSON.stringify({
+            type: "document",
+            media: "attach://syncbin",
+            caption: opaqueCaption,
+          })
+        );
+        fd.append(
+          "syncbin",
+          new Blob([docBytes], { type: "application/octet-stream" }),
+          "tp_sync_v1.bin"
+        );
+        const editResp = await fetch(`https://api.telegram.org/bot${botToken}/editMessageMedia`, {
+          method: "POST",
+          signal: tpV1TimeoutSignal(12000),
+          body: fd,
+        });
+        const editData = await editResp.json().catch(() => null);
+        if (editResp.ok && editData?.ok) {
+          messageId = prevMsgId;
+          edited = true;
+        } else if (/message is not modified/i.test(String(editData?.description || ""))) {
+          messageId = prevMsgId;
+          edited = true;
+          unchanged = true;
+        }
+      }
+      if (!edited) {
+        const fd = new FormData();
+        fd.append("chat_id", targetChatId);
+        fd.append("disable_notification", "true");
+        fd.append("caption", opaqueCaption);
+        fd.append(
+          "document",
+          new Blob([docBytes], { type: "application/octet-stream" }),
+          "tp_sync_v1.bin"
+        );
+        const sendResp = await fetch(`https://api.telegram.org/bot${botToken}/sendDocument`, {
+          method: "POST",
+          signal: tpV1TimeoutSignal(12000),
+          body: fd,
+        });
+        const sendData = await sendResp.json().catch(() => null);
+        if (!sendResp.ok || !sendData?.ok || !sendData?.result?.message_id) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "TELEGRAM_SYNC_DOC_FAILED" },
+            502
+          );
+        }
+        messageId = Number(sendData.result.message_id);
+        if (shouldPin && messageId > 0) {
+          await tgBotCall("pinChatMessage", {
+            chat_id: targetChatId,
+            message_id: messageId,
+            disable_notification: true,
+          }).catch(() => {});
+        }
+      }
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        mode,
+        format: "document",
+        message_id: messageId,
+        edited,
+        unchanged,
+        pinned: !edited && shouldPin,
+      });
+    }
+
+    return tpV1JsonResponse(request, url, env, { ok: false, error: "UNSUPPORTED_TG_SYNC_ACTION" }, 400);
+  }
+
   // 14a/14b. Delegated to 09-2-teleport-v20-community.js (Code-Hygiene Split)
   if (typeof handleTeleportV20CommunityRequest === "function") {
     const v20Resp = await handleTeleportV20CommunityRequest(request, url, env, ctx, method, pathname);
@@ -2408,6 +3275,330 @@ async function tpV15SealAirlockPayload(ingestPubKeyB64u, payloadObj, airlockChat
   out.set(iv, 33);
   out.set(ctBuf, 45);
   return tpV1BytesToB64u(out);
+}
+
+const tpV15RamRateLimitMap = new Map();
+
+function tpV15CheckRamRateLimit(key, maxRequests = 30, windowMs = 60000) {
+  const now = Date.now();
+  let rec = tpV15RamRateLimitMap.get(key);
+  if (!rec || now >= rec.resetAt) {
+    rec = { count: 0, resetAt: now + windowMs };
+  }
+  rec.count += 1;
+  tpV15RamRateLimitMap.set(key, rec);
+  if (tpV15RamRateLimitMap.size > 4000) {
+    for (const [k, v] of tpV15RamRateLimitMap) {
+      if (now >= v.resetAt) tpV15RamRateLimitMap.delete(k);
+    }
+  }
+  if (rec.count > maxRequests) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((rec.resetAt - now) / 1000)),
+    };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+async function tpV15MaybeGzipBytes(rawBytes) {
+  if (typeof CompressionStream === "undefined") {
+    return { bytes: rawBytes, compressed: false };
+  }
+  try {
+    const cs = new CompressionStream("gzip");
+    const writer = cs.writable.getWriter();
+    await writer.write(rawBytes);
+    await writer.close();
+    const outBuf = await new Response(cs.readable).arrayBuffer();
+    return { bytes: new Uint8Array(outBuf), compressed: true };
+  } catch {
+    return { bytes: rawBytes, compressed: false };
+  }
+}
+
+/**
+ * Zero-Knowledge Asymmetric X25519 D1 Backup Sealed Container (V2):
+ * Worker holds ONLY the Admin's X25519 Public Key and CANNOT decrypt its own backups.
+ * Wire format:
+ *   "TPBK2\x00\x01" (7B) || compFlag (1B: 1=gzip,0=raw) || ephPub (32B) || iv (12B) ||
+ *   aadLen (u16be) || aadBytes || AES-256-GCM(4096-B bucket-padded u32be(len)||payload)
+ */
+async function tpV15SealTelegramBackupBytes(pubKeyB64u, plainBytes, contextStr = "1/1") {
+  const validPub =
+    typeof tpV14IsValidRawX25519PubKeyB64u === "function"
+      ? tpV14IsValidRawX25519PubKeyB64u(pubKeyB64u)
+      : tpV1IsValidX25519PubKeyB64u(pubKeyB64u);
+  if (!validPub) {
+    throw new Error("INVALID_BACKUP_X25519_PUBLIC_KEY");
+  }
+  const peerPubBytes = tpV1B64uToBytes(pubKeyB64u);
+  const peerPubKey = await crypto.subtle.importKey(
+    "raw",
+    peerPubBytes,
+    { name: "X25519" },
+    false,
+    []
+  );
+  const ephKp = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
+  const ephPubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", ephKp.publicKey));
+  const sharedBits = new Uint8Array(
+    await crypto.subtle.deriveBits({ name: "X25519", public: peerPubKey }, ephKp.privateKey, 256)
+  );
+  let sharedOr = 0;
+  for (let i = 0; i < sharedBits.byteLength; i++) sharedOr |= sharedBits[i];
+  if (sharedOr === 0) {
+    sharedBits.fill(0);
+    throw new Error("X25519_ALL_ZERO_SHARED_SECRET");
+  }
+  const hkdfKey = await crypto.subtle.importKey("raw", sharedBits, "HKDF", false, ["deriveKey"]);
+  sharedBits.fill(0);
+  const aesKey = await crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: ephPubRaw,
+      info: tpV1Utf8Bytes("teleport:v2:d1-tg-backup"),
+    },
+    hkdfKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt"]
+  );
+  const { bytes: compBytes, compressed } = await tpV15MaybeGzipBytes(plainBytes);
+  // 4096-byte bucket padding to obscure exact D1 size
+  const rawFrameLen = 4 + compBytes.byteLength;
+  const paddedLen = Math.max(4096, Math.ceil(rawFrameLen / 4096) * 4096);
+  const paddedBuf = new Uint8Array(paddedLen);
+  new DataView(paddedBuf.buffer).setUint32(0, compBytes.byteLength, false);
+  paddedBuf.set(compBytes, 4);
+
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aadBytes = tpV1Utf8Bytes(`teleport:v2:d1-tg-backup|${String(contextStr || "1/1")}`);
+  const ctBuf = new Uint8Array(
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aadBytes }, aesKey, paddedBuf)
+  );
+  paddedBuf.fill(0);
+
+  const magic = new Uint8Array([0x54, 0x50, 0x42, 0x4b, 0x32, 0x00, 0x01, compressed ? 1 : 0]);
+  const out = new Uint8Array(
+    magic.byteLength + 32 + 12 + 2 + aadBytes.byteLength + ctBuf.byteLength
+  );
+  let off = 0;
+  out.set(magic, off);
+  off += magic.byteLength;
+  out.set(ephPubRaw, off);
+  off += 32;
+  out.set(iv, off);
+  off += 12;
+  new DataView(out.buffer).setUint16(off, aadBytes.byteLength, false);
+  off += 2;
+  out.set(aadBytes, off);
+  off += aadBytes.byteLength;
+  out.set(ctBuf, off);
+  return out;
+}
+
+const TP_V15_DEFAULT_BACKUP_TABLES = {
+  system_meta: ["id", "schema_version", "db_epoch_id", "current_key_version", "min_write_key_version", "catalog_revision_id", "min_supported_app_version", "client_api_version", "ingest_pub_key", "beacon_chat_id", "last_cleanup_at", "updated_at"],
+  allowed_users: ["user_hash", "role", "status", "is_vip", "started_bots_mask", "created_at", "updated_at"],
+  user_devices: ["user_hash", "device_id", "platform", "device_name", "device_pubkey_b64u", "enc_pub_key", "enc_key_sig_b64u", "reg_mac_b64u", "wrapped_user_key_b64u", "delivery_tg_hash", "device_tier", "revoked_by_admin", "revoked_at", "last_seen_at", "created_at"],
+  device_revocations: ["device_id", "user_hash", "revoked_by_seq", "revoked_at"],
+  key_envelopes: ["user_hash", "device_id", "key_version", "status", "wrapped_app_key_b64u", "updated_at", "created_at"],
+  storage_channels: ["channel_id", "role", "zone", "account_slot", "dc_id", "msg_count", "is_writable", "is_active", "health_status", "fail_count", "created_at"],
+  media_catalog: ["media_id", "tmdb_id", "media_type", "revision_id", "key_version", "is_deleted", "deleted_at", "encrypted_meta_b64u", "updated_at"],
+  media_sources: ["media_id", "tmdb_id", "season", "episode", "revision_id", "key_version", "is_deleted", "deleted_at", "encrypted_sources_b64u", "updated_at"],
+  watch_progress: ["user_hash", "profile_id", "media_id", "season", "episode", "revision_id", "key_version", "encrypted_state_b64u", "updated_at"],
+  watchlist: ["user_hash", "profile_id", "media_id", "revision_id", "key_version", "is_deleted", "encrypted_item_b64u", "updated_at"],
+  user_profiles: ["user_hash", "profile_id", "key_version", "is_deleted", "encrypted_profile_b64u", "updated_at"],
+  guest_passes: ["pass_id", "owner_user_hash", "token_hash", "device_id", "delivery_tg_hash", "label", "wrapped_readonly_app_key_b64u", "is_revoked", "expires_at", "created_at"],
+  media_wishes: ["wish_id", "user_hash", "key_version", "status", "encrypted_wish_b64u", "created_at", "updated_at"],
+  user_state_revisions: ["user_hash", "profile_id", "head_revision_id", "updated_at"],
+  active_stream_chunks: ["source_id", "chunk_index", "channel_id", "bot_api_message_id", "tdlib_message_id", "byte_offset", "byte_size", "sha256", "created_at"],
+  slabs: ["slab_id", "role", "channel_id", "bot_api_message_id", "tdlib_message_id", "byte_size", "slab_root_hex", "key_version", "active_slots", "stripe_id", "stripe_pos", "updated_at", "created_at"],
+  delivery_bots: ["bot_id", "bot_username", "zone", "mode", "encrypted_token_b64u", "peer_origin", "accessible_channels_json", "owner_chat_id", "is_active", "health_status", "flood_until", "fail_count", "last_used_at", "created_at", "updated_at"],
+  curator_key_envelopes: ["user_hash", "device_id", "wrapped_ingest_priv_b64u", "created_at", "updated_at"],
+  invite_tokens: ["token_hash", "label", "max_uses", "used_count", "is_revoked", "expires_at", "created_at"],
+  welcome_envelopes: ["invite_id", "claim_token_hash_b64u", "envelope_b64u", "role", "device_tier", "label_hint_enc", "target_user_hash", "strict_target", "claimed_by_device_id", "claim_lock_until_ms", "failed_attempts", "expires_at_ms", "created_at_ms", "status"],
+  recovery_vaults: ["user_hash", "part_a_b64u", "vault_envelope_b64u", "escrow_user_key_b64u", "pin_token_hash_b64u", "pin_failed_attempts", "updated_at_ms"],
+  club_cards: ["card_id", "user_hash", "claim_token_hash_b64u", "envelope_b64u", "device_tier", "failed_attempts", "status", "created_at_ms", "last_used_at_ms", "expires_at_ms", "max_claims", "claims_count", "require_telegram"],
+};
+
+async function tpV15RunTelegramZeroKnowledgeBackup(
+  rawDb,
+  env,
+  tablesSchemaMap = null,
+  overrideCfg = {}
+) {
+  const kvBinding =
+    env?.MOVIE_SAVED && typeof env.MOVIE_SAVED.get === "function" ? env.MOVIE_SAVED : null;
+  let storedCfg = {};
+  if (kvBinding) {
+    try {
+      const raw = await kvBinding.get("tp_tg_backup_cfg_v1");
+      if (raw) storedCfg = JSON.parse(raw) || {};
+    } catch {
+      storedCfg = {};
+    }
+  }
+  const backupChatId = String(
+    overrideCfg.backup_chat_id || storedCfg.backup_chat_id || env?.BACKUP_CHANNEL_ID || ""
+  ).trim();
+  const normalizedChatId = backupChatId
+    ? tpV1NormalizeStorageChannelId(backupChatId) || backupChatId
+    : "";
+  const backupPubKey = String(
+    overrideCfg.backup_x25519_pub_b64u ||
+      storedCfg.backup_x25519_pub_b64u ||
+      env?.BACKUP_X25519_PUBLIC_KEY ||
+      env?.INGEST_X25519_PUBLIC_KEY ||
+      ""
+  ).trim();
+  const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
+  if (!normalizedChatId || !/^-100\d{6,16}$|^-\d{6,16}$/.test(normalizedChatId)) {
+    return { ok: false, status: 400, error: "BACKUP_CHAT_ID_NOT_CONFIGURED" };
+  }
+  if (!backupPubKey) {
+    return { ok: false, status: 400, error: "BACKUP_X25519_PUBLIC_KEY_NOT_CONFIGURED" };
+  }
+  if (!botToken) {
+    return { ok: false, status: 503, error: "BOT_TOKEN_MISSING" };
+  }
+  if (!rawDb) {
+    return { ok: false, status: 503, error: "D1_UNAVAILABLE" };
+  }
+
+  const schemaMap = tablesSchemaMap || TP_V15_DEFAULT_BACKUP_TABLES;
+  const exportedTables = {};
+  let totalRows = 0;
+  let catalogRev = 0;
+  let dbEpochId = "";
+
+  for (const [tableName, allowedCols] of Object.entries(schemaMap)) {
+    if (!/^[a-z_]{2,40}$/.test(tableName)) continue;
+    try {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const infoRes = await rawDb.prepare(`PRAGMA table_info(${tableName})`).all();
+      const existingSet = new Set(
+        (infoRes?.results || []).map((c) => String(c.name || "").trim()).filter(Boolean)
+      );
+      const safeCols = allowedCols.filter((c) => existingSet.has(c));
+      if (safeCols.length === 0) continue;
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const rowsRes = await rawDb
+        .prepare(`SELECT ${safeCols.join(", ")} FROM ${tableName} LIMIT 25000`)
+        .all();
+      const rows = Array.isArray(rowsRes?.results) ? rowsRes.results : [];
+      exportedTables[tableName] = rows;
+      totalRows += rows.length;
+      if (tableName === "system_meta" && rows[0]) {
+        catalogRev = Number(rows[0].catalog_revision_id || 0);
+        dbEpochId = String(rows[0].db_epoch_id || "");
+      }
+    } catch {
+      // Skip tables absent in older schemas
+    }
+  }
+
+  const bundleJson = JSON.stringify({
+    schema: 2,
+    exported_at: Date.now(),
+    db_epoch_id: dbEpochId,
+    catalog_revision_id: catalogRev,
+    tables: exportedTables,
+  });
+  const plainBytes = tpV1Utf8Bytes(bundleJson);
+  const MAX_PART_PLAIN_BYTES = 16 * 1024 * 1024;
+  const totalParts = Math.max(1, Math.ceil(plainBytes.byteLength / MAX_PART_PLAIN_BYTES));
+  const randHexBytes = crypto.getRandomValues(new Uint8Array(8));
+  const opaqueId = Array.from(randHexBytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+
+  const uploadedFiles = [];
+  let lastSha16 = "";
+
+  for (let p = 0; p < totalParts; p++) {
+    const start = p * MAX_PART_PLAIN_BYTES;
+    const slice = plainBytes.subarray(start, Math.min(plainBytes.byteLength, start + MAX_PART_PLAIN_BYTES));
+    const partLabel = `${p + 1}/${totalParts}`;
+    const sealedBytes = await tpV15SealTelegramBackupBytes(
+      backupPubKey,
+      slice,
+      `${partLabel}|${opaqueId}`
+    );
+    const shaFull = await tpV1Sha256Hex(sealedBytes);
+    const sha16 = shaFull.slice(0, 16);
+    lastSha16 = sha16;
+    const opaqueFilename =
+      totalParts === 1
+        ? `tp_bk_${opaqueId}.bin`
+        : `tp_bk_${opaqueId}_p${String(p + 1).padStart(2, "0")}.bin`;
+    const opaqueCaption =
+      totalParts === 1 ? `tp:bk:v2:${sha16}` : `tp:bk:v2:${sha16}:${partLabel}`;
+
+    const fd = new FormData();
+    fd.append("chat_id", normalizedChatId);
+    fd.append("disable_notification", "true");
+    fd.append("caption", opaqueCaption);
+    fd.append(
+      "document",
+      new Blob([sealedBytes], { type: "application/octet-stream" }),
+      opaqueFilename
+    );
+    const tgResp = await fetch(`https://api.telegram.org/bot${botToken}/sendDocument`, {
+      method: "POST",
+      signal: tpV1TimeoutSignal(20000),
+      body: fd,
+    });
+    const tgData = await tgResp.json().catch(() => null);
+    if (!tgResp.ok || !tgData?.ok) {
+      return {
+        ok: false,
+        status: 502,
+        error: "TELEGRAM_BACKUP_UPLOAD_FAILED",
+        detail: tpV1RedactBotToken(String(tgData?.description || tgResp.status), botToken).slice(
+          0,
+          140
+        ),
+      };
+    }
+    uploadedFiles.push({
+      filename: opaqueFilename,
+      bytes: sealedBytes.byteLength,
+      sha16,
+      message_id: Number(tgData.result?.message_id || 0),
+    });
+  }
+
+  const now = Date.now();
+  if (kvBinding && typeof kvBinding.put === "function") {
+    try {
+      await kvBinding.put(
+        "tp_tg_backup_cfg_v1",
+        JSON.stringify({
+          ...storedCfg,
+          enabled: storedCfg.enabled !== false,
+          backup_chat_id: storedCfg.backup_chat_id || normalizedChatId,
+          last_backup_rev: catalogRev,
+          last_backup_at: now,
+          last_backup_parts: totalParts,
+          last_backup_sha16: lastSha16,
+        })
+      );
+    } catch {}
+  }
+
+  return {
+    ok: true,
+    encrypted: true,
+    algorithm: "X25519-HKDF-SHA256-AES256GCM",
+    parts: totalParts,
+    rows_backed_up: totalRows,
+    catalog_revision_id: catalogRev,
+    uploaded_files: uploadedFiles,
+    backed_up_at: now,
+  };
 }
 
 async function tpV15MaybeCaptureAirlockPost(channelPost, env) {
@@ -3510,13 +4701,60 @@ async function runTeleportV1ScheduledTick(event, env, ctx, prefetchedReplProbe =
     }
   }
 
-  // 2. Daily D1 hygiene cleanup (strictly 0 D1 writes outside 03:00-03:09 UTC window or when no expired rows exist)
+  // 2. Daily D1 hygiene cleanup + optional Zero-Knowledge Telegram D1 Backup
+  //    (strictly 0 D1 writes/reads outside 03:00-03:09 UTC window or when unchanged!)
   const now = Number(event?.scheduledTime) > 0 ? Number(event.scheduledTime) : Date.now();
   const forceCleanup = Boolean(event?.forceCleanup);
+  const forceTelegramBackup = Boolean(event?.forceTelegramBackup);
   const tickDate = new Date(now);
   const isDailyCleanupWindow =
-    forceCleanup || (tickDate.getUTCHours() === 3 && tickDate.getUTCMinutes() < 10);
+    forceCleanup || forceTelegramBackup || (tickDate.getUTCHours() === 3 && tickDate.getUTCMinutes() < 10);
   if (!isDailyCleanupWindow) {
+    return;
+  }
+
+  // 2a. Optional Zero-Knowledge X25519 D1 Backup to Telegram (0 D1 reads/writes if disabled or unchanged!)
+  if (typeof tpV15RunTelegramZeroKnowledgeBackup === "function") {
+    try {
+      const kvBinding =
+        env?.MOVIE_SAVED && typeof env.MOVIE_SAVED.get === "function" ? env.MOVIE_SAVED : null;
+      if (kvBinding) {
+        const rawBkCfg = await kvBinding.get("tp_tg_backup_cfg_v1");
+        if (rawBkCfg) {
+          const bkCfg = JSON.parse(rawBkCfg);
+          if (bkCfg && bkCfg.enabled && (bkCfg.cron_enabled || forceTelegramBackup)) {
+            const lastBkAt = Number(bkCfg.last_backup_at || 0);
+            const lastBkRev = Number(bkCfg.last_backup_rev || 0);
+            const kvHead =
+              typeof tpV1ReadCatalogHeadZeroD1 === "function"
+                ? await tpV1ReadCatalogHeadZeroD1(env, null)
+                : null;
+            const currentKvRev = Number(kvHead?.catalog_head_rev || 0);
+            const recentlyBackedUp = lastBkAt > 0 && now - lastBkAt < TP_V1_CLEANUP_INTERVAL_MS;
+            const revUnchanged = currentKvRev > 0 && currentKvRev <= lastBkRev;
+            if (forceTelegramBackup || (!recentlyBackedUp && !revUnchanged)) {
+              await tpV15RunTelegramZeroKnowledgeBackup(
+                rawDb,
+                env,
+                TP_V15_DEFAULT_BACKUP_TABLES,
+                { force: forceTelegramBackup }
+              );
+            }
+          }
+        }
+      }
+    } catch (bkCronErr) {
+      console.warn(
+        "[tpV1Scheduled] Zero-Knowledge Telegram backup skipped:",
+        tpV1RedactBotToken(
+          bkCronErr?.message || String(bkCronErr),
+          String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "")
+        )
+      );
+    }
+  }
+
+  if (!forceCleanup && !(tickDate.getUTCHours() === 3 && tickDate.getUTCMinutes() < 10)) {
     return;
   }
   const cachedLastCleanupAt = Number(tpV1LastCleanupAtByDb.get(rawDb) || 0);

@@ -1936,8 +1936,22 @@
         if (curTrig && typeof lastElevatorReturnEl !== "undefined" && (!lastElevatorReturnEl || !document.body.contains(lastElevatorReturnEl))) {
           lastElevatorReturnEl = curTrig;
         }
-        if (drawer) drawer.classList.add("open");
-        if (backdrop) backdrop.classList.add("open");
+        const isOverDetailLower = Boolean(
+          document.body &&
+          document.body.classList.contains("tp-detail-lower-zone") &&
+          document.querySelector("#modalRoot #detailContentBodyEl")
+        );
+        if (drawer) {
+          drawer.classList.add("open");
+          drawer.classList.toggle("is-forced-overlay", isOverDetailLower);
+        }
+        if (backdrop) {
+          backdrop.classList.add("open");
+          backdrop.classList.toggle("is-forced-overlay", isOverDetailLower);
+        }
+        if (typeof syncTelePortBodyUiStateClassesClient === "function") {
+          syncTelePortBodyUiStateClassesClient();
+        }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -1967,7 +1981,19 @@
             jumpSpatialFocus(firstCatTab, false);
           }
         }
+        if (typeof syncTelePortBodyUiStateClassesClient === "function") {
+          syncTelePortBodyUiStateClassesClient();
+        }
         syncTelegramBackButtonClient();
+      }
+
+      function closeFilterSidebarAndDetailClient() {
+        closeFilterSidebar();
+        try {
+          if (document.querySelector("#modalRoot #detailContentBodyEl") && typeof closeModal === "function") {
+            closeModal();
+          }
+        } catch (_e) {}
       }
 
       function closeFilterSidebar(suppressEdgeHint = false) {
@@ -1983,9 +2009,14 @@
         const drawer = document.getElementById("filterSidebarDrawer");
         const backdrop = document.getElementById("sidebarBackdrop");
         if (drawer) {
-          drawer.classList.remove("open", "has-subpanel");
+          drawer.classList.remove("open", "has-subpanel", "is-forced-overlay");
         }
-        if (backdrop) backdrop.classList.remove("open");
+        if (backdrop) backdrop.classList.remove("open", "is-forced-overlay");
+        if (typeof window.__tpResetAllTouchScrollLocksClient === "function") {
+          try { window.__tpResetAllTouchScrollLocksClient(); } catch (_rlErr) {}
+        } else if (typeof syncTelePortBodyUiStateClassesClient === "function") {
+          syncTelePortBodyUiStateClassesClient();
+        }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -2406,16 +2437,16 @@
                 '<span class="sidebar-profile-cta">' + fskBtnCtaHtml + '</span>' +
               '</button>' +
               (u.isAdmin ? (
-                '<button id="adminHeaderBtn" class="btn blue" style="grid-column:1 / -1;justify-content:center" onclick="closeFilterSidebar();loadAdminPanelView()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>Admin-Werkzeuge</button>'
+                '<button id="adminHeaderBtn" class="btn blue" style="grid-column:1 / -1;justify-content:center" onclick="closeFilterSidebarAndDetailClient();loadAdminPanelView()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>Admin-Werkzeuge</button>'
               ) : '') +
               '<button id="sidebarRandomBtn" class="btn" onclick="closeFilterSidebar();triggerRandom()" title="Zufälligen Titel mit aktiven Filtern ziehen">' +
                 '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>' +
                 (state.type === 's' ? 'Zufalls-Serie' : 'Zufalls-Film') +
               '</button>' +
-              '<button id="sidebarFranchisesBtn" class="btn" onclick="closeFilterSidebar();loadFranchisesHub()" title="Alle Filmreihen & Filmuniversen öffnen">' +
+              '<button id="sidebarFranchisesBtn" class="btn" onclick="closeFilterSidebarAndDetailClient();loadFranchisesHub()" title="Alle Filmreihen & Filmuniversen öffnen">' +
                 '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Welten & Reihen' +
               '</button>' +
-              '<button type="button" id="sidebarWishlistHubBtn" class="btn" style="grid-column:1 / -1;justify-content:space-between" onclick="closeFilterSidebar();openUnifiedWishlistHubClient()" title="Merkliste & eigene Playlisten öffnen">' +
+              '<button type="button" id="sidebarWishlistHubBtn" class="btn" style="grid-column:1 / -1;justify-content:space-between" onclick="closeFilterSidebarAndDetailClient();openUnifiedWishlistHubClient()" title="Merkliste & eigene Playlisten öffnen">' +
                 '<span style="display:inline-flex;align-items:center;gap:7px;min-width:0;overflow:hidden;text-overflow:ellipsis">' +
                   '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>' +
                   '<span>Merkliste &amp; Playlisten</span>' +
@@ -2507,7 +2538,7 @@
               '<span>App & Werkzeuge</span>' +
             '</div>' +
             '<div class="sidebar-nav-grid">' +
-              '<button id="sidebarSettingsBtn" class="btn" onclick="closeFilterSidebar();loadSettingsView()" title="Alle Einstellungen öffnen">' +
+              '<button id="sidebarSettingsBtn" class="btn" onclick="closeFilterSidebarAndDetailClient();loadSettingsView()" title="Alle Einstellungen öffnen">' +
                 '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>Einstellungen' +
               '</button>' +
               (!isTvDev ? (
@@ -4101,6 +4132,18 @@
             '</div>' +
           '</details>';
 
+          // Datenschutz, Offline-Katalog, TMDB-Sync & Verschlüsselter Telegram-Sync-Post (Safe DOM Mount)
+          const isPrivacyOpen = Boolean(state.accountPrivacySyncOpen);
+          bodyHtml += '<details id="tpAccPrivacySyncDrawer" class="tp-acc-drawer" ontoggle="state.accountPrivacySyncOpen=this.open;if(this.open&&typeof mountAccountPrivacySyncPanelClient===\\'function\\')mountAccountPrivacySyncPanelClient();"' + (isPrivacyOpen ? ' open' : '') + '>' +
+            '<summary class="tp-acc-drawer-summary">' +
+              '<span class="ui-inline">' + uiIcoClient("shield", "ui-ico-sm") + '<span>Datenschutz, Offline &amp; Sync</span></span>' +
+              '<span class="tp-acc-drawer-summary-meta"><span class="tp-acc-drawer-chevron" aria-hidden="true">▾</span></span>' +
+            '</summary>' +
+            '<div class="tp-acc-drawer-body">' +
+              '<div id="tpAccPrivacySyncMount"></div>' +
+            '</div>' +
+          '</details>';
+
           bodyHtml += helpResetDrawerHtml;
         } else {
           const hasLiveTmaInitForLogin = Boolean(typeof extractClientTelegramInitData === "function" && extractClientTelegramInitData());
@@ -4255,6 +4298,9 @@
         }
         if (typeof syncTelegramBackButtonClient === "function") {
           syncTelegramBackButtonClient();
+        }
+        if (state.accountPrivacySyncOpen && typeof mountAccountPrivacySyncPanelClient === "function") {
+          void mountAccountPrivacySyncPanelClient();
         }
 
         const hasKeyringSessionForModal = Boolean(
@@ -4605,3 +4651,547 @@
           localStorage.removeItem(TP_EMERGENCY_VAULT_SEED_KEY);
         } catch (_e) {}
       }
+
+      let _tpPendingTmdbRequestToken = "";
+      let _tpPendingTmdbApproveUrl = "";
+
+      function formatCatalogSourceBadgeLabelClient(src) {
+        switch (String(src || "")) {
+          case "local_up_to_date":
+            return "Lokal aktuell · 0 D1-Abfragen";
+          case "r2_snapshot":
+            return "R2-Snapshot · 0 D1-Abfragen";
+          case "kv_snapshot":
+            return "KV-Snapshot · 0 D1-Abfragen";
+          case "static_snapshot":
+            return "Statischer Snapshot · 0 D1-Abfragen";
+          case "d1_delta":
+            return "D1-Delta-Sync";
+          case "offline_local":
+            return "Offline-Katalog (Lokal)";
+          case "native_sqlite":
+            return "Lokale App-Datenbank";
+          default:
+            return "Lokal bereit";
+        }
+      }
+
+      function formatShortSyncTimeClient(ts) {
+        const n = Number(ts || 0);
+        if (!Number.isFinite(n) || n <= 0) return "noch nie";
+        try {
+          return new Date(n).toLocaleString("de-DE", {
+            day: "2-digit",
+            month: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit"
+          });
+        } catch (_e) {
+          return "aktiv";
+        }
+      }
+
+      async function mountAccountPrivacySyncPanelClient() {
+        const mount = document.getElementById("tpAccPrivacySyncMount");
+        if (!mount) return;
+        const cat = window.TelePortCatalog;
+        while (mount.firstChild) mount.removeChild(mount.firstChild);
+
+        const mk = (tag, cls, text) => {
+          const el = document.createElement(tag);
+          if (cls) el.className = cls;
+          if (text !== undefined && text !== null) el.textContent = String(text);
+          return el;
+        };
+
+        if (!cat || typeof cat.getServerStateSyncOptOut !== "function") {
+          mount.appendChild(mk("p", "tp-acc-card-desc", "Lokale Sync-Engine wird initialisiert…"));
+          return;
+        }
+
+        const rootWrap = mk("div", "tp-priv-stack");
+
+        // 1. Katalog-Quelle & 0-D1 Status
+        const sourceCard = mk("div", "tp-acc-card tp-priv-card");
+        const sourceRow = mk("div", "tp-priv-row");
+        sourceRow.appendChild(mk("span", "tp-acc-card-title", "Katalog-Quelle"));
+        const srcKind = typeof cat.getLastCatalogSource === "function" ? cat.getLastCatalogSource() : "local_up_to_date";
+        const srcBadge = mk("span", "tp-priv-badge", formatCatalogSourceBadgeLabelClient(srcKind));
+        sourceRow.appendChild(srcBadge);
+        sourceCard.appendChild(sourceRow);
+        sourceCard.appendChild(
+          mk("p", "tp-acc-card-desc", "Ist der lokale Katalog aktuell, prüft TelePort nur kurz die Version und liest alle Titel direkt offline ohne D1-Last.")
+        );
+        rootWrap.appendChild(sourceCard);
+
+        // 2. Server-Datenschutz (Opt-Out + Server-Daten löschen)
+        const serverCard = mk("div", "tp-acc-card tp-priv-card");
+        serverCard.appendChild(mk("div", "tp-acc-card-title", "Server-Datenschutz (Verlauf & Merkliste)"));
+        serverCard.appendChild(
+          mk("p", "tp-acc-card-desc", "Verlauf und Merkliste werden immer zuerst lokal auf deinem Gerät gespeichert. Du kannst den Server-Sync komplett abschalten (Opt-Out).")
+        );
+
+        const optLabel = mk("label", "tp-priv-check-row");
+        const optChk = document.createElement("input");
+        optChk.type = "checkbox";
+        optChk.id = "tpPrivServerSyncToggle";
+        optChk.checked = !cat.getServerStateSyncOptOut();
+        const optText = mk("span", "tp-priv-check-label", "Verlauf & Merkliste zusätzlich auf TelePort-Server synchronisieren");
+        optLabel.appendChild(optChk);
+        optLabel.appendChild(optText);
+        serverCard.appendChild(optLabel);
+
+        const serverFb = mk("div", "tp-priv-feedback", "");
+        serverCard.appendChild(serverFb);
+
+        optChk.addEventListener("change", async () => {
+          optChk.disabled = true;
+          try {
+            const optOutNow = !optChk.checked;
+            await cat.setServerStateSyncOptOut(optOutNow);
+            serverFb.textContent = optOutNow
+              ? "Server-Opt-Out aktiv: Verlauf & Merkliste bleiben rein lokal (keine Server-Speicherung)."
+              : "Server-Sync aktiviert: Änderungen werden wieder verschlüsselt synchronisiert.";
+            serverFb.className = "tp-priv-feedback is-ok";
+          } catch (err) {
+            serverFb.textContent = "Fehler beim Speichern: " + String(err && err.message ? err.message : err);
+            serverFb.className = "tp-priv-feedback is-err";
+          } finally {
+            optChk.disabled = false;
+          }
+        });
+
+        const purgeBtn = mk("button", "btn red tp-priv-btn", "Alle persönlichen Daten vom Server löschen");
+        purgeBtn.type = "button";
+        const purgeConfirmBox = mk("div", "tp-priv-confirm-box");
+        purgeConfirmBox.hidden = true;
+        purgeConfirmBox.appendChild(
+          mk("p", "tp-acc-card-desc", "Löscht deinen Verlauf und deine Merkliste unwiderruflich aus der TelePort-Server-Datenbank und aktiviert automatisch den Server-Opt-Out. Deine lokalen Daten bleiben auf diesem Gerät erhalten.")
+        );
+        const purgeConfirmActions = mk("div", "tp-priv-actions");
+        const purgeYesBtn = mk("button", "btn red tp-priv-btn", "Endgültig vom Server löschen");
+        purgeYesBtn.type = "button";
+        const purgeCancelBtn = mk("button", "btn tp-priv-btn", "Abbrechen");
+        purgeCancelBtn.type = "button";
+        purgeConfirmActions.appendChild(purgeYesBtn);
+        purgeConfirmActions.appendChild(purgeCancelBtn);
+        purgeConfirmBox.appendChild(purgeConfirmActions);
+
+        purgeBtn.addEventListener("click", () => {
+          purgeConfirmBox.hidden = !purgeConfirmBox.hidden;
+        });
+        purgeCancelBtn.addEventListener("click", () => {
+          purgeConfirmBox.hidden = true;
+        });
+        purgeYesBtn.addEventListener("click", async () => {
+          purgeYesBtn.disabled = true;
+          purgeCancelBtn.disabled = true;
+          serverFb.textContent = "Lösche Server-Daten…";
+          serverFb.className = "tp-priv-feedback";
+          try {
+            const res = await cat.purgeServerUserState(true);
+            if (!res || !res.ok) {
+              serverFb.textContent = "Löschen fehlgeschlagen: " + String((res && res.error) || "Unbekannter Fehler");
+              serverFb.className = "tp-priv-feedback is-err";
+            } else {
+              optChk.checked = false;
+              purgeConfirmBox.hidden = true;
+              const counts = res.deleted_counts || {};
+              const wpDel = Number(counts.watch_progress || 0);
+              const wlDel = Number(counts.watchlist || 0);
+              serverFb.textContent = "Server-Daten gelöscht (" + wpDel + " Verlauf, " + wlDel + " Merkliste). Server-Opt-Out ist jetzt aktiv.";
+              serverFb.className = "tp-priv-feedback is-ok";
+            }
+          } catch (err) {
+            serverFb.textContent = "Fehler beim Löschen: " + String(err && err.message ? err.message : err);
+            serverFb.className = "tp-priv-feedback is-err";
+          } finally {
+            purgeYesBtn.disabled = false;
+            purgeCancelBtn.disabled = false;
+          }
+        });
+
+        serverCard.appendChild(purgeBtn);
+        serverCard.appendChild(purgeConfirmBox);
+        rootWrap.appendChild(serverCard);
+
+        // 3. Bidirektionaler TMDB-Sync (Merkliste + Gesehen)
+        const tmdbCard = mk("div", "tp-acc-card tp-priv-card");
+        tmdbCard.appendChild(mk("div", "tp-acc-card-title", "Bidirektionaler TMDB-Sync (Merkliste & Gesehen)"));
+        tmdbCard.appendChild(
+          mk("p", "tp-acc-card-desc", "Synchronisiert Merkliste und gesehene Titel direkt mit deinem TMDB-Konto — auch bei aktivem Server-Opt-Out. Deine TMDB-Session wird verschlüsselt nur lokal gespeichert.")
+        );
+        const tmdbFb = mk("div", "tp-priv-feedback", "");
+        let tmdbCfg = null;
+        try {
+          tmdbCfg = await cat.getTmdbSyncConfig();
+        } catch (_te) {
+          tmdbCfg = null;
+        }
+
+        if (tmdbCfg && tmdbCfg.session_id) {
+          const tmdbMeta = mk(
+            "div",
+            "tp-priv-meta-line",
+            "Verbunden: " + (tmdbCfg.username ? "@" + tmdbCfg.username : "TMDB #" + String(tmdbCfg.account_id || "")) +
+            " · Letzter Sync: " + formatShortSyncTimeClient(tmdbCfg.last_sync_at)
+          );
+          tmdbCard.appendChild(tmdbMeta);
+
+          const tmdbBtns = mk("div", "tp-priv-actions");
+          const syncNowBtn = mk("button", "btn blue tp-priv-btn", "Jetzt bidirektional syncen");
+          syncNowBtn.type = "button";
+          const disconnectBtn = mk("button", "btn tp-priv-btn", "Trennen");
+          disconnectBtn.type = "button";
+
+          syncNowBtn.addEventListener("click", async () => {
+            syncNowBtn.disabled = true;
+            tmdbFb.textContent = "Synchronisiere Merkliste & Gesehen mit TMDB…";
+            tmdbFb.className = "tp-priv-feedback";
+            try {
+              const r = await cat.syncWithTmdbBidirectional("default");
+              if (!r || !r.ok) {
+                tmdbFb.textContent = "TMDB-Sync fehlgeschlagen: " + String((r && r.error) || "Fehler");
+                tmdbFb.className = "tp-priv-feedback is-err";
+              } else {
+                tmdbFb.textContent = "TMDB-Sync fertig: +" + r.pulledWatchlist + " Merkliste / +" + r.pulledWatched + " Gesehen geholt · " + r.pushedWatchlist + " / " + r.pushedWatched + " gesendet.";
+                tmdbFb.className = "tp-priv-feedback is-ok";
+                if (typeof syncRightMenuBadgesClient === "function") {
+                  try { syncRightMenuBadgesClient(); } catch (_be) {}
+                }
+                if (typeof mountContinueWatchingRowClient === "function") {
+                  try { mountContinueWatchingRowClient(); } catch (_ce) {}
+                }
+              }
+            } catch (err) {
+              tmdbFb.textContent = "TMDB-Fehler: " + String(err && err.message ? err.message : err);
+              tmdbFb.className = "tp-priv-feedback is-err";
+            } finally {
+              syncNowBtn.disabled = false;
+            }
+          });
+
+          disconnectBtn.addEventListener("click", async () => {
+            disconnectBtn.disabled = true;
+            try {
+              await cat.disconnectTmdbSync();
+              _tpPendingTmdbRequestToken = "";
+              _tpPendingTmdbApproveUrl = "";
+              await mountAccountPrivacySyncPanelClient();
+            } finally {
+              disconnectBtn.disabled = false;
+            }
+          });
+
+          tmdbBtns.appendChild(syncNowBtn);
+          tmdbBtns.appendChild(disconnectBtn);
+          tmdbCard.appendChild(tmdbBtns);
+        } else {
+          const tmdbBtns = mk("div", "tp-priv-actions");
+          const startBtn = mk("button", "btn blue tp-priv-btn", "Mit TMDB verbinden");
+          startBtn.type = "button";
+          tmdbBtns.appendChild(startBtn);
+          tmdbCard.appendChild(tmdbBtns);
+
+          const approveWrap = mk("div", "tp-priv-approve-box");
+          approveWrap.hidden = !_tpPendingTmdbRequestToken;
+          const approveLink = mk("a", "btn green tp-priv-btn", "1. Auf TMDB freigeben");
+          approveLink.target = "_blank";
+          approveLink.rel = "noopener noreferrer";
+          if (_tpPendingTmdbApproveUrl && _tpPendingTmdbApproveUrl.indexOf("https://www.themoviedb.org/") === 0) {
+            approveLink.href = _tpPendingTmdbApproveUrl;
+          }
+          const confirmBtn = mk("button", "btn blue tp-priv-btn", "2. Verbindung bestätigen");
+          confirmBtn.type = "button";
+          approveWrap.appendChild(approveLink);
+          approveWrap.appendChild(confirmBtn);
+          tmdbCard.appendChild(approveWrap);
+
+          startBtn.addEventListener("click", async () => {
+            startBtn.disabled = true;
+            tmdbFb.textContent = "Fordere TMDB-Freigabe-Token an…";
+            tmdbFb.className = "tp-priv-feedback";
+            try {
+              const r = await cat.startTmdbAuth();
+              if (!r || !r.ok || !r.request_token || !r.approve_url || r.approve_url.indexOf("https://www.themoviedb.org/") !== 0) {
+                tmdbFb.textContent = "TMDB-Start fehlgeschlagen: " + String((r && r.error) || "Unbekannter Fehler");
+                tmdbFb.className = "tp-priv-feedback is-err";
+              } else {
+                _tpPendingTmdbRequestToken = r.request_token;
+                _tpPendingTmdbApproveUrl = r.approve_url;
+                approveLink.href = r.approve_url;
+                approveWrap.hidden = false;
+                tmdbFb.textContent = "Öffne zuerst den TMDB-Link, erlaube den Zugriff und klicke danach auf „Verbindung bestätigen“.";
+                tmdbFb.className = "tp-priv-feedback is-ok";
+              }
+            } catch (err) {
+              tmdbFb.textContent = "TMDB-Fehler: " + String(err && err.message ? err.message : err);
+              tmdbFb.className = "tp-priv-feedback is-err";
+            } finally {
+              startBtn.disabled = false;
+            }
+          });
+
+          confirmBtn.addEventListener("click", async () => {
+            if (!_tpPendingTmdbRequestToken) return;
+            confirmBtn.disabled = true;
+            tmdbFb.textContent = "Bestätige TMDB-Sitzung…";
+            tmdbFb.className = "tp-priv-feedback";
+            try {
+              const r = await cat.completeTmdbAuth(_tpPendingTmdbRequestToken);
+              if (!r || !r.ok) {
+                tmdbFb.textContent = "Bestätigung fehlgeschlagen: " + String((r && r.error) || "Bitte erst auf TMDB freigeben");
+                tmdbFb.className = "tp-priv-feedback is-err";
+              } else {
+                _tpPendingTmdbRequestToken = "";
+                _tpPendingTmdbApproveUrl = "";
+                await mountAccountPrivacySyncPanelClient();
+              }
+            } catch (err) {
+              tmdbFb.textContent = "TMDB-Fehler: " + String(err && err.message ? err.message : err);
+              tmdbFb.className = "tp-priv-feedback is-err";
+            } finally {
+              confirmBtn.disabled = false;
+            }
+          });
+        }
+        tmdbCard.appendChild(tmdbFb);
+        rootWrap.appendChild(tmdbCard);
+
+        // 4. Verschlüsselter, editierbarer Telegram-Sync-Post
+        const tgCard = mk("div", "tp-acc-card tp-priv-card");
+        tgCard.appendChild(mk("div", "tp-acc-card-title", "Verschlüsselter Telegram-Sync-Post"));
+        tgCard.appendChild(
+          mk("p", "tp-acc-card-desc", "Speichert Merkliste & Verlauf verschlüsselt in einem einzelnen Telegram-Post, der bei jeder Änderung automatisch editiert wird — komplett ohne D1-Datenbank.")
+        );
+
+        let tgCfg = null;
+        try {
+          tgCfg = await cat.getTelegramSyncPostConfig();
+        } catch (_tge) {
+          tgCfg = null;
+        }
+        const defaultUserTgId = (state && state.authUser && state.authUser.telegramId) ? String(state.authUser.telegramId) : "";
+        let curMode = (tgCfg && tgCfg.mode === "custom_chat") ? "custom_chat" : "bot_chat";
+
+        const modeRow = mk("div", "tp-priv-radio-group");
+        const mkRadio = (val, labelTxt) => {
+          const lab = mk("label", "tp-priv-radio-item");
+          const inp = document.createElement("input");
+          inp.type = "radio";
+          inp.name = "tpTgSyncPostMode";
+          inp.value = val;
+          inp.checked = curMode === val;
+          lab.appendChild(inp);
+          lab.appendChild(mk("span", "", labelTxt));
+          return { lab, inp };
+        };
+        const rBot = mkRadio("bot_chat", "1:1-Bot-Chat (verschlüsselt)");
+        const rCustom = mkRadio("custom_chat", "Privater Kanal / Gruppe (verschlüsselt)");
+        modeRow.appendChild(rBot.lab);
+        modeRow.appendChild(rCustom.lab);
+        tgCard.appendChild(modeRow);
+
+        const warnBox = mk(
+          "div",
+          "tp-priv-warn-banner",
+          "Warnung (1:1-Bot-Chat): Bei einer Sperrung des Bots oder deines Telegram-Kontos können gespeicherte Daten im Bot-Chat verloren gehen. Ein eigener privater Kanal oder eine private Gruppe (Bot als Admin hinzufügen) ist ausfallsicherer. Beide Optionen werden lokal Ende-zu-Ende verschlüsselt."
+        );
+        warnBox.hidden = curMode !== "bot_chat";
+        tgCard.appendChild(warnBox);
+
+        const chatInp = document.createElement("input");
+        chatInp.type = "text";
+        chatInp.id = "tpTgSyncChatIdInp";
+        chatInp.className = "tma-input tp-acc-input";
+        chatInp.inputMode = "numeric";
+        chatInp.value = (tgCfg && tgCfg.target_chat_id) ? tgCfg.target_chat_id : (curMode === "bot_chat" ? defaultUserTgId : "");
+        const syncChatInpUi = () => {
+          warnBox.hidden = curMode !== "bot_chat";
+          chatInp.placeholder = curMode === "bot_chat"
+            ? "Deine Telegram-User-ID (z. B. 123456789)"
+            : "Private Kanal-/Gruppen-ID (z. B. -1001234567890)";
+          if (curMode === "bot_chat" && !chatInp.value.trim() && defaultUserTgId) {
+            chatInp.value = defaultUserTgId;
+          }
+        };
+        syncChatInpUi();
+        rBot.inp.addEventListener("change", () => {
+          if (rBot.inp.checked) {
+            curMode = "bot_chat";
+            syncChatInpUi();
+          }
+        });
+        rCustom.inp.addEventListener("change", () => {
+          if (rCustom.inp.checked) {
+            curMode = "custom_chat";
+            syncChatInpUi();
+          }
+        });
+        tgCard.appendChild(chatInp);
+
+        const autoLabel = mk("label", "tp-priv-check-row");
+        const autoChk = document.createElement("input");
+        autoChk.type = "checkbox";
+        autoChk.checked = Boolean(tgCfg && tgCfg.enabled);
+        autoLabel.appendChild(autoChk);
+        autoLabel.appendChild(mk("span", "tp-priv-check-label", "Automatisch bei jeder Änderung im selben Post aktualisieren"));
+        tgCard.appendChild(autoLabel);
+        autoChk.addEventListener("change", async () => {
+          const targetId = chatInp.value.trim();
+          if (!targetId) return;
+          try {
+            tgCfg = await cat.saveTelegramSyncPostConfig({
+              enabled: autoChk.checked,
+              mode: curMode,
+              target_chat_id: targetId,
+              message_id: Number((tgCfg && tgCfg.message_id) || 0),
+              rev: Number((tgCfg && tgCfg.rev) || 0),
+              last_sync_at: Number((tgCfg && tgCfg.last_sync_at) || 0),
+              format: (tgCfg && tgCfg.format) || "text"
+            });
+          } catch (_ae) {}
+        });
+
+        if (tgCfg && (tgCfg.message_id || tgCfg.last_sync_at)) {
+          const fmtLabel = tgCfg.format === "document" ? ".bin-Dokument" : "Text-Post";
+          tgCard.appendChild(
+            mk(
+              "div",
+              "tp-priv-meta-line",
+              "Post #" + String(tgCfg.message_id || 0) + " (" + fmtLabel + ", Rev " + String(tgCfg.rev || 0) + ") · " + formatShortSyncTimeClient(tgCfg.last_sync_at)
+            )
+          );
+        }
+
+        const tgFb = mk("div", "tp-priv-feedback", "");
+        const tgActions = mk("div", "tp-priv-actions");
+        const testBtn = mk("button", "btn tp-priv-btn", "Verbindung testen");
+        testBtn.type = "button";
+        const savePushBtn = mk("button", "btn green tp-priv-btn", "Speichern & Jetzt syncen");
+        savePushBtn.type = "button";
+        const restoreBtn = mk("button", "btn blue tp-priv-btn", "Aus Telegram wiederherstellen");
+        restoreBtn.type = "button";
+        tgActions.appendChild(testBtn);
+        tgActions.appendChild(savePushBtn);
+        tgActions.appendChild(restoreBtn);
+        tgCard.appendChild(tgActions);
+        tgCard.appendChild(tgFb);
+
+        testBtn.addEventListener("click", async () => {
+          const targetId = chatInp.value.trim();
+          if (!targetId) {
+            tgFb.textContent = "Bitte zuerst eine Telegram-ID oder Kanal-ID (-100…) eingeben.";
+            tgFb.className = "tp-priv-feedback is-err";
+            return;
+          }
+          testBtn.disabled = true;
+          tgFb.textContent = "Prüfe Erreichbarkeit…";
+          tgFb.className = "tp-priv-feedback";
+          try {
+            const r = await cat.testTelegramSyncPost(curMode, targetId);
+            if (!r || !r.ok) {
+              tgFb.textContent = "Test fehlgeschlagen: " + String((r && r.error) || "Bot hat keinen Zugriff");
+              tgFb.className = "tp-priv-feedback is-err";
+            } else {
+              tgFb.textContent = "Erreichbar (" + String(r.chat_type || "chat") + ")" + (r.has_pinned_sync_post ? " · Vorhandener Sync-Post gefunden!" : ".");
+              tgFb.className = "tp-priv-feedback is-ok";
+            }
+          } catch (err) {
+            tgFb.textContent = "Fehler: " + String(err && err.message ? err.message : err);
+            tgFb.className = "tp-priv-feedback is-err";
+          } finally {
+            testBtn.disabled = false;
+          }
+        });
+
+        savePushBtn.addEventListener("click", async () => {
+          const targetId = chatInp.value.trim();
+          if (!targetId) {
+            tgFb.textContent = "Bitte zuerst eine Ziel-ID eingeben.";
+            tgFb.className = "tp-priv-feedback is-err";
+            return;
+          }
+          savePushBtn.disabled = true;
+          tgFb.textContent = "Verschlüssele & aktualisiere Telegram-Post…";
+          tgFb.className = "tp-priv-feedback";
+          try {
+            const changedTarget = !tgCfg || tgCfg.target_chat_id !== targetId || tgCfg.mode !== curMode;
+            await cat.saveTelegramSyncPostConfig({
+              enabled: true,
+              mode: curMode,
+              target_chat_id: targetId,
+              message_id: changedTarget ? 0 : Number((tgCfg && tgCfg.message_id) || 0),
+              rev: changedTarget ? 0 : Number((tgCfg && tgCfg.rev) || 0),
+              last_sync_at: Number((tgCfg && tgCfg.last_sync_at) || 0),
+              format: (tgCfg && tgCfg.format) || "text"
+            });
+            autoChk.checked = true;
+            const r = await cat.pushTelegramSyncPostNow("default");
+            if (!r || !r.ok) {
+              tgFb.textContent = "Sync fehlgeschlagen: " + String((r && r.error) || "Fehler");
+              tgFb.className = "tp-priv-feedback is-err";
+            } else {
+              tgFb.textContent = (r.edited ? "Post #" + r.message_id + " verschlüsselt aktualisiert." : "Neuer verschlüsselter Post #" + r.message_id + " erstellt & angepinnt.");
+              tgFb.className = "tp-priv-feedback is-ok";
+              tgCfg = await cat.getTelegramSyncPostConfig();
+            }
+          } catch (err) {
+            tgFb.textContent = "Fehler: " + String(err && err.message ? err.message : err);
+            tgFb.className = "tp-priv-feedback is-err";
+          } finally {
+            savePushBtn.disabled = false;
+          }
+        });
+
+        restoreBtn.addEventListener("click", async () => {
+          const targetId = chatInp.value.trim();
+          if (!targetId) {
+            tgFb.textContent = "Bitte zuerst die Ziel-ID eingeben.";
+            tgFb.className = "tp-priv-feedback is-err";
+            return;
+          }
+          restoreBtn.disabled = true;
+          tgFb.textContent = "Lade & entschlüssele angepinnten Sync-Post…";
+          tgFb.className = "tp-priv-feedback";
+          try {
+            await cat.saveTelegramSyncPostConfig({
+              enabled: autoChk.checked,
+              mode: curMode,
+              target_chat_id: targetId,
+              message_id: Number((tgCfg && tgCfg.message_id) || 0),
+              rev: Number((tgCfg && tgCfg.rev) || 0),
+              last_sync_at: Number((tgCfg && tgCfg.last_sync_at) || 0),
+              format: (tgCfg && tgCfg.format) || "text"
+            });
+            const r = await cat.restoreFromTelegramSyncPost("default");
+            if (!r || !r.ok) {
+              tgFb.textContent = "Wiederherstellen fehlgeschlagen: " + String((r && r.error) || "Kein Sync-Post gefunden");
+              tgFb.className = "tp-priv-feedback is-err";
+            } else {
+              tgFb.textContent = "Wiederhergestellt: " + r.watchlistRestored + " Merkliste & " + r.progressRestored + " Verlauf-Einträge.";
+              tgFb.className = "tp-priv-feedback is-ok";
+              if (typeof syncRightMenuBadgesClient === "function") {
+                try { syncRightMenuBadgesClient(); } catch (_be2) {}
+              }
+              if (typeof mountContinueWatchingRowClient === "function") {
+                try { mountContinueWatchingRowClient(); } catch (_ce2) {}
+              }
+            }
+          } catch (err) {
+            tgFb.textContent = "Fehler: " + String(err && err.message ? err.message : err);
+            tgFb.className = "tp-priv-feedback is-err";
+          } finally {
+            restoreBtn.disabled = false;
+          }
+        });
+
+        rootWrap.appendChild(tgCard);
+        mount.appendChild(rootWrap);
+
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+      }
+      window.mountAccountPrivacySyncPanelClient = mountAccountPrivacySyncPanelClient;
+

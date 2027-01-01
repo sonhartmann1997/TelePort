@@ -2518,12 +2518,23 @@
         if (!isAnySideMenuOpenClient()) return false;
         const sb = document.getElementById("filterSidebarDrawer");
         const elev = document.getElementById("tvQuickJumpElevator");
-        const sbVis = Boolean(sb && sb.classList.contains("open") && sb.offsetParent !== null);
+        const isFixedElVisible = (el) => {
+          if (!el || !el.isConnected) return false;
+          try {
+            const cs = window.getComputedStyle(el);
+            if (!cs || cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          } catch (_e) {
+            return true;
+          }
+        };
+        const sbVis = Boolean(sb && sb.classList.contains("open") && isFixedElVisible(sb));
         const elevVis = Boolean(
           elev &&
           !elev.classList.contains("is-dismissed") &&
           (elev.classList.contains("has-subpanel") || elev.classList.contains("is-visible") || elev.classList.contains("is-hover-expanded")) &&
-          elev.offsetParent !== null
+          isFixedElVisible(elev)
         );
         if (!sbVis && !elevVis) {
           if (typeof syncTelePortBodyUiStateClassesClient === "function") {
@@ -3208,15 +3219,24 @@
       // =========================================================================
       const TP_VIP_WATCH_ALERTS_STORAGE_KEY = "tp_vip_watch_alerts_v1";
       const TP_VIP_WATCH_ALERTS_ETAG_KEY = "tp_vip_watch_alerts_etag_v1";
+      const TP_VIP_WATCH_ALERTS_SYNC_AT_KEY = "tp_vip_watch_alerts_last_sync_v1";
       let _tpVipAlertsEtag = "";
-      try { _tpVipAlertsEtag = String(sessionStorage.getItem(TP_VIP_WATCH_ALERTS_ETAG_KEY) || ""); } catch (_e) {}
       let _tpVipAlertsLastServerSyncAt = 0;
+      try {
+        _tpVipAlertsEtag = String(sessionStorage.getItem(TP_VIP_WATCH_ALERTS_ETAG_KEY) || "");
+        _tpVipAlertsLastServerSyncAt = Number(sessionStorage.getItem(TP_VIP_WATCH_ALERTS_SYNC_AT_KEY) || 0) || 0;
+      } catch (_e) {}
 
       function setVipAlertsEtagClient(val) {
         _tpVipAlertsEtag = String(val || "");
         try {
-          if (_tpVipAlertsEtag) sessionStorage.setItem(TP_VIP_WATCH_ALERTS_ETAG_KEY, _tpVipAlertsEtag);
-          else sessionStorage.removeItem(TP_VIP_WATCH_ALERTS_ETAG_KEY);
+          if (_tpVipAlertsEtag) {
+            sessionStorage.setItem(TP_VIP_WATCH_ALERTS_ETAG_KEY, _tpVipAlertsEtag);
+          } else {
+            sessionStorage.removeItem(TP_VIP_WATCH_ALERTS_ETAG_KEY);
+            _tpVipAlertsLastServerSyncAt = 0;
+            sessionStorage.removeItem(TP_VIP_WATCH_ALERTS_SYNC_AT_KEY);
+          }
         } catch (_e) {}
       }
 
@@ -3565,6 +3585,7 @@
         const now = Date.now();
         if (wantServer && canUseVipWatchAlertsApiClient() && (now - _tpVipAlertsLastServerSyncAt > 5 * 60 * 1000)) {
           _tpVipAlertsLastServerSyncAt = now;
+          try { sessionStorage.setItem(TP_VIP_WATCH_ALERTS_SYNC_AT_KEY, String(now)); } catch (_stErr) {}
           try {
             const headers = buildVipWatchAlertsAuthHeadersClient(
               _tpVipAlertsEtag ? { "If-None-Match": _tpVipAlertsEtag } : {}

@@ -2322,12 +2322,35 @@
       let leftEdgeHoverOpenTimer = null;
       let rightEdgeHoverOpenTimer = null;
 
+      function isDetailLowerZoneActiveClient() {
+        const modalRoot = document.getElementById("modalRoot");
+        if (!modalRoot || !modalRoot.firstElementChild) return false;
+        if (modalRoot.querySelector && modalRoot.querySelector(".tp-overlay-backdrop")) return false;
+        const detailBody = document.getElementById("detailContentBodyEl");
+        if (!detailBody) return false;
+        if (document.getElementById("detailHeroStageEl")?.classList.contains("is-trailer-foreground-mode")) return false;
+        if (document.body && document.body.classList.contains("tp-detail-lower-zone")) return true;
+        const curtainEl = document.getElementById("detailCurtainShell");
+        if (document.body && document.body.classList.contains("detail-scrolled")) return true;
+        if (curtainEl && curtainEl.classList.contains("is-collapsed")) return true;
+        const vhNow = window.innerHeight || document.documentElement.clientHeight || 0;
+        if (vhNow > 0 && typeof detailBody.getBoundingClientRect === "function") {
+          return detailBody.getBoundingClientRect().top < vhNow * 0.62;
+        }
+        return false;
+      }
+      window.isDetailLowerZoneActiveClient = isDetailLowerZoneActiveClient;
+
       function canTriggerSideMenuEdgeHoverClient() {
         if (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus())) return false;
         if (document.body && document.body.classList.contains("in-hero-slider")) return false;
         if (document.getElementById("heroStageEl")?.classList.contains("is-trailer-foreground-mode")) return false;
         if (document.getElementById("detailHeroStageEl")?.classList.contains("is-trailer-foreground-mode")) return false;
-        if (document.getElementById("modalRoot")?.firstElementChild) return false;
+        const modalRoot = document.getElementById("modalRoot");
+        if (modalRoot && modalRoot.firstElementChild) {
+          if (modalRoot.querySelector && modalRoot.querySelector(".tp-overlay-backdrop")) return false;
+          if (!isDetailLowerZoneActiveClient()) return false;
+        }
         if (document.getElementById("customDialogRoot")?.firstElementChild) return false;
         if (document.getElementById("lightboxRoot")?.firstElementChild) return false;
         if (document.getElementById("personSpotlightOverlayRoot")?.firstElementChild) return false;
@@ -2417,7 +2440,8 @@
         const rightEdge = document.getElementById("catalogEdgeTriggerRight");
         if (!leftEdge && !rightEdge) return;
         if (document.body && document.body.classList.contains("in-hero-slider")) return;
-        if (document.getElementById("modalRoot")?.firstElementChild) return;
+        const modalRootHint = document.getElementById("modalRoot");
+        if (modalRootHint && modalRootHint.firstElementChild && !isDetailLowerZoneActiveClient()) return;
         if (leftEdge) leftEdge.classList.add("is-edge-hint-visible");
         if (rightEdge) rightEdge.classList.add("is-edge-hint-visible");
         if (sideEdgeHintsFadeTimer) {
@@ -2459,7 +2483,16 @@
           }
         }
         window.__rmDismissedUntil = 0;
+        const elevBackdropOpen = document.getElementById("elevatorBackdrop");
+        const needsForcedOverlay = Boolean(
+          document.body &&
+          (document.body.classList.contains("in-hero-slider") || document.body.classList.contains("tp-modal-open"))
+        );
         elev.classList.remove("is-dismissed");
+        elev.classList.toggle("is-forced-overlay", needsForcedOverlay);
+        if (elevBackdropOpen) {
+          elevBackdropOpen.classList.toggle("is-forced-overlay", needsForcedOverlay);
+        }
         elev.classList.add("is-visible", "is-hover-expanded");
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
@@ -2531,7 +2564,9 @@
         if (wasOpen && suppressHoverUntilLeave) {
           triggerSideEdgeHintsAutoFadeClient(2500, "close");
         }
-        if (typeof syncTelePortBodyUiStateClassesClient === "function") {
+        if (typeof window.__tpResetAllTouchScrollLocksClient === "function") {
+          try { window.__tpResetAllTouchScrollLocksClient(); } catch (_rlErr) {}
+        } else if (typeof syncTelePortBodyUiStateClassesClient === "function") {
           syncTelePortBodyUiStateClassesClient();
         }
         syncTelegramBackButtonClient();
@@ -2632,7 +2667,11 @@
           if (document.body && document.body.classList.contains("in-hero-slider")) return true;
           if (document.getElementById("heroStageEl")?.classList.contains("is-trailer-foreground-mode")) return true;
           if (document.getElementById("detailHeroStageEl")?.classList.contains("is-trailer-foreground-mode")) return true;
-          if (document.getElementById("modalRoot")?.firstElementChild) return true;
+          const modalRoot = document.getElementById("modalRoot");
+          if (modalRoot && modalRoot.firstElementChild) {
+            if (modalRoot.querySelector && modalRoot.querySelector(".tp-overlay-backdrop")) return true;
+            if (!isDetailLowerZoneActiveClient()) return true;
+          }
           if (document.getElementById("lightboxRoot")?.firstElementChild) return true;
           if (document.getElementById("customDialogRoot")?.firstElementChild) return true;
           if (document.getElementById("subModalOverlayRoot")?.firstElementChild) return true;
@@ -2666,10 +2705,13 @@
         const isCoverOverviewSidebarGestureTarget = (targetEl) => {
           if (hasBlockingOverlayForEdgeOpen()) return false;
           if (!targetEl || !targetEl.closest) return false;
-          if (targetEl.closest("#heroStageEl, .hero, .hero-stage-wrap, #topUnifiedBar, .floating-filter-bar, .ff-controls-grid, .worlds-portal-tray, #filterSidebarDrawer, #tvQuickJumpElevator")) {
+          if (targetEl.closest("#heroStageEl, .hero, .hero-stage-wrap, #detailCurtainShell, #detailHeroStageEl, #topUnifiedBar, .floating-filter-bar, .ff-controls-grid, .worlds-portal-tray, #filterSidebarDrawer, #tvQuickJumpElevator, .tp-cw-scroll, .detail-cast-row, .detail-similar-row, .episodes-row")) {
             return false;
           }
           if (isInteractiveOrHorizScrollTarget(targetEl, document.body)) return false;
+          if (isDetailLowerZoneActiveClient()) {
+            return Boolean(targetEl.closest("#detailContentBodyEl, .modal, .modal-backdrop"));
+          }
           const inCatalogSurface = Boolean(
             targetEl.closest("#resultsGridContainer, #appRoot, .section, .grid, .card") ||
             targetEl === document.body ||
@@ -2755,7 +2797,7 @@
           if (y < TOP_SAFE_Y || y > vh - BOTTOM_SAFE_MARGIN) return;
           if (hasBlockingOverlayForEdgeOpen()) return;
           const target = ev.target;
-          if (target && target.closest && target.closest("#heroStageEl, .hero, .hero-stage-wrap, #topUnifiedBar")) return;
+          if (target && target.closest && target.closest("#heroStageEl, .hero, .hero-stage-wrap, #detailCurtainShell, #detailHeroStageEl, #topUnifiedBar")) return;
           if (isInteractiveOrHorizScrollTarget(target, document.body)) return;
 
           if (x <= EDGE_ZONE_PX) {
@@ -2904,6 +2946,9 @@
         document.addEventListener("touchcancel", () => {
           swipe = null;
         }, { passive: true });
+        window.addEventListener("blur", () => {
+          swipe = null;
+        });
 
         // Horizontales Trackpad-/Mausrad-Scrollen in der Cover-Übersicht (NICHT im Hero-Slider!) öffnet linke / rechte Sidebar
         // WICHTIG: passive: false + preventDefault() blockiert Browser-Zurück/Vorwärts-Navigation (inkl. Trackpad-Momentum-Auslauf)!

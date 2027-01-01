@@ -291,18 +291,90 @@
         );
         const heroFgOpen = Boolean(heroStage && heroStage.classList.contains("is-trailer-foreground-mode"));
         const detailFgOpen = Boolean(detailStage && detailStage.classList.contains("is-trailer-foreground-mode"));
+        const leftSidebarOpen = Boolean(sb && sb.classList.contains("open"));
+        const spotOpen = Boolean(spotRoot && spotRoot.firstElementChild);
+        const detailBodyEl = modalBackdropOpen ? document.getElementById("detailContentBodyEl") : null;
+        const detailCurtainEl = modalBackdropOpen ? document.getElementById("detailCurtainShell") : null;
+        const detailModalOpen = Boolean(modalBackdropOpen && detailBodyEl);
+        let detailPastHero = Boolean(
+          detailModalOpen && (
+            body.classList.contains("detail-scrolled") ||
+            (detailCurtainEl && detailCurtainEl.classList.contains("is-collapsed"))
+          )
+        );
+        if (!detailPastHero && detailModalOpen && detailBodyEl && typeof detailBodyEl.getBoundingClientRect === "function") {
+          const vhNow = window.innerHeight || document.documentElement.clientHeight || 0;
+          const bRect = detailBodyEl.getBoundingClientRect();
+          if (vhNow > 0 && bRect.top < vhNow * 0.62) {
+            detailPastHero = true;
+          }
+        }
+        const detailLowerZone = Boolean(
+          detailModalOpen &&
+          detailPastHero &&
+          !detailFgOpen &&
+          !heroFgOpen &&
+          !overlayBackdropOpen &&
+          !dialogOpen &&
+          !spotOpen
+        );
+        if (!leftSidebarOpen) {
+          if (sb && sb.classList.contains("is-forced-overlay")) {
+            sb.classList.remove("is-forced-overlay");
+          }
+          const sbBackdrop = document.getElementById("sidebarBackdrop");
+          if (sbBackdrop && sbBackdrop.classList.contains("is-forced-overlay")) {
+            sbBackdrop.classList.remove("is-forced-overlay");
+          }
+        }
 
         setCls("tp-has-hero-curtain", Boolean(document.getElementById("heroCurtainShell")));
-        setCls("tp-left-sidebar-open", Boolean(sb && sb.classList.contains("open")));
+        setCls("tp-left-sidebar-open", leftSidebarOpen);
         setCls("tp-right-menu-open", rightMenuOpen);
         setCls("tp-right-subpanel-open", rightSubOpen);
         setCls("tp-modal-open", modalBackdropOpen);
+        setCls("tp-detail-modal-open", detailModalOpen);
+        setCls("tp-detail-lower-zone", detailLowerZone);
         setCls("tp-overlay-open", overlayBackdropOpen);
         setCls("tp-dialog-open", dialogOpen);
-        setCls("tp-spotlight-open", Boolean(spotRoot && spotRoot.firstElementChild));
+        setCls("tp-spotlight-open", spotOpen);
         setCls("tp-hero-trailer-fg-open", heroFgOpen);
         setCls("tp-trailer-fg-open", heroFgOpen || detailFgOpen);
         setCls("tp-search-dd-open", Boolean((acBox && acBox.classList.contains("open")) || (genreDd && genreDd.classList.contains("open"))));
+        if (document.documentElement && document.documentElement.classList) {
+          const wantScrollLock = Boolean(leftSidebarOpen || rightMenuOpen);
+          const wasScrollLocked = document.documentElement.classList.contains("tp-scroll-locked");
+          document.documentElement.classList.toggle("tp-scroll-locked", wantScrollLock);
+          if (wasScrollLocked && !wantScrollLock) {
+            // Mobile WebView / iOS Safari Guard: sicherstellen, dass kein verwaistes inline overflow den Scroll-Container einfriert
+            if (document.documentElement.style && document.documentElement.style.overflow === "hidden") {
+              document.documentElement.style.overflow = "";
+            }
+            if (body.style && body.style.overflow === "hidden") {
+              body.style.overflow = "";
+            }
+          }
+        }
+        if (typeof MutationObserver !== "undefined" && !window._tpSidebarsStateObserverBound) {
+          const sbNode = document.getElementById("filterSidebarDrawer");
+          const elevNode = document.getElementById("tvQuickJumpElevator");
+          if (sbNode || elevNode) {
+            window._tpSidebarsStateObserverBound = true;
+            let pendingSync = false;
+            const obs = new MutationObserver(() => {
+              if (pendingSync) return;
+              pendingSync = true;
+              const runSync = () => {
+                pendingSync = false;
+                try { syncTelePortBodyUiStateClassesClient(); } catch (_obsErr) {}
+              };
+              if (typeof queueMicrotask === "function") queueMicrotask(runSync);
+              else Promise.resolve().then(runSync);
+            });
+            if (sbNode) obs.observe(sbNode, { attributes: true, attributeFilter: ["class"] });
+            if (elevNode) obs.observe(elevNode, { attributes: true, attributeFilter: ["class"] });
+          }
+        }
       }
 
       function tpMountSafeTemplateClient(targetEl, markup) {

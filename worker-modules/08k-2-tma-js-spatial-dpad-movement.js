@@ -2604,6 +2604,90 @@
           }
         }
 
+        // Deterministische TV-Navigation für die kompakte „Weiter schauen“-Leiste (.tp-cw-scroll / .tp-cw-card):
+        // Links/Rechts wandert Karte für Karte mit mittigem Scrollen; am linken/rechten Rand öffnet Weiterdrücken die jeweilige Sidebar!
+        const curCwScroll = currentSpatialEl.closest ? currentSpatialEl.closest(".tp-cw-scroll") : null;
+        if (curCwScroll && currentSpatialEl.classList && currentSpatialEl.classList.contains("tp-cw-card")) {
+          const cwCards = Array.from(curCwScroll.querySelectorAll(".tp-cw-card")).filter(el => list.includes(el));
+          const cwIdx = cwCards.indexOf(currentSpatialEl);
+          if (cwIdx !== -1 && (dir === "left" || dir === "right")) {
+            const nextCwIdx = dir === "right" ? cwIdx + 1 : cwIdx - 1;
+            if (nextCwIdx >= 0 && nextCwIdx < cwCards.length) {
+              const targetCw = cwCards[nextCwIdx];
+              edgePushLastStepAt = Date.now();
+              edgePushArrivedEl = null;
+              setSpatialFocus(targetCw, !suppressScroll, dir);
+              try {
+                const desiredLeft = Math.max(0, targetCw.offsetLeft - Math.max(0, (curCwScroll.clientWidth - targetCw.offsetWidth) / 2));
+                curCwScroll.scrollTo({ left: desiredLeft, behavior: suppressScroll ? "auto" : "smooth" });
+              } catch (_cwScrErr) {}
+              return;
+            }
+            const nowEdgeCw = Date.now();
+            if (isRepeatEvent && edgePushArrivedEl !== currentSpatialEl && (nowEdgeCw - edgePushLastStepAt < 200)) {
+              edgePushArrivedEl = currentSpatialEl;
+              edgePushArrivedAt = nowEdgeCw;
+              return;
+            }
+            if (isRepeatEvent && edgePushArrivedEl === currentSpatialEl && (nowEdgeCw - edgePushArrivedAt < 180)) {
+              return;
+            }
+            edgePushArrivedEl = null;
+            if (dir === "left" && typeof toggleFilterSidebar === "function") {
+              lastElevatorReturnEl = currentSpatialEl;
+              window._tpSidebarOpenedByEdgeAt = Date.now();
+              toggleFilterSidebar();
+              return;
+            }
+            if (dir === "right") {
+              const elevCw = document.getElementById("tvQuickJumpElevator");
+              if (elevCw) {
+                lastElevatorReturnEl = currentSpatialEl;
+                window._tpSidebarOpenedByEdgeAt = Date.now();
+                if (typeof openRightMenuOverlayClient === "function") {
+                  openRightMenuOverlayClient(true);
+                }
+                const targetElevBtnCw = document.getElementById("tvElevBtnWishlist") || document.getElementById("tvElevBtnSearch") || elevCw.querySelector(".tv-elevator-btn");
+                if (targetElevBtnCw) {
+                  setSpatialFocus(targetElevBtnCw, false, "right");
+                }
+                return;
+              }
+            }
+          }
+          if (dir === "down") {
+            const cwRectDown = getSpatialLayoutBox(currentSpatialEl);
+            const cwCxDown = cwRectDown.left + cwRectDown.width / 2;
+            const ffBarDown = document.querySelector(".floating-filter-bar");
+            const downTargets = ffBarDown
+              ? Array.from(ffBarDown.querySelectorAll(".mode-filter-select, .new-filter-select, .sort-select, .ff-controls-grid > .btn, .f-pill, .return-last-detail-chip, .world-portal-card")).filter(el => el && !el.disabled && el.offsetParent !== null)
+              : [];
+            const gridFallback = downTargets.length > 0 ? downTargets : Array.from(document.querySelectorAll("#resultsGridContainer .card")).slice(0, 12);
+            if (gridFallback.length > 0) {
+              let bestDown = gridFallback[0];
+              let bestDownDist = Infinity;
+              for (let i = 0; i < gridFallback.length; i++) {
+                const r = getSpatialLayoutBox(gridFallback[i]);
+                const d = Math.abs((r.left + r.width / 2) - cwCxDown) + Math.max(0, r.top - cwRectDown.bottom) * 0.2;
+                if (d < bestDownDist) { bestDownDist = d; bestDown = gridFallback[i]; }
+              }
+              setSpatialFocus(bestDown, !suppressScroll, "down");
+              return;
+            }
+          }
+          if (dir === "up") {
+            if (typeof expandHeroSliderAndFocusClient === "function" && expandHeroSliderAndFocusClient("hero")) {
+              return;
+            }
+            const collapseBtnUp = document.querySelector("#tpContinueWatchingMount .tp-cw-collapse-btn");
+            if (collapseBtnUp && collapseBtnUp.offsetParent !== null) {
+              setSpatialFocus(collapseBtnUp, !suppressScroll, "up");
+              return;
+            }
+            if (focusSearchOrHeaderUp()) return;
+          }
+        }
+
         // Deterministische Links/Rechts-Navigation innerhalb horizontaler Cover-Slider (.detail-cast-track / .detail-similar-track),
         // damit Pfeil Rechts/Links lückenlos Karte für Karte durch den Slider wandert und das Sichtfeld automatisch mitscrollt!
         const curHorizTrack = currentSpatialEl.closest
@@ -2615,7 +2699,39 @@
           if (tIdx !== -1) {
             const nextTIdx = dir === "right" ? tIdx + 1 : tIdx - 1;
             if (nextTIdx >= 0 && nextTIdx < trackCards.length) {
+              edgePushLastStepAt = Date.now();
+              edgePushArrivedEl = null;
               setSpatialFocus(trackCards[nextTIdx], !suppressScroll, dir);
+              return;
+            }
+            const canBreakDetailTrack = Boolean(
+              typeof isDetailLowerZoneActiveClient === "function" &&
+              isDetailLowerZoneActiveClient() &&
+              !state.sidebarOpen
+            );
+            if (canBreakDetailTrack) {
+              const nowEdgeTr = Date.now();
+              if (isRepeatEvent && edgePushArrivedEl !== currentSpatialEl && (nowEdgeTr - edgePushLastStepAt < 200)) {
+                edgePushArrivedEl = currentSpatialEl;
+                edgePushArrivedAt = nowEdgeTr;
+                return;
+              }
+              if (isRepeatEvent && edgePushArrivedEl === currentSpatialEl && (nowEdgeTr - edgePushArrivedAt < 180)) {
+                return;
+              }
+              edgePushArrivedEl = null;
+              if (dir === "left" && typeof toggleFilterSidebar === "function") {
+                lastElevatorReturnEl = currentSpatialEl;
+                window._tpSidebarOpenedByEdgeAt = Date.now();
+                toggleFilterSidebar();
+                return;
+              }
+              if (dir === "right" && typeof openRightMenuOverlayClient === "function") {
+                lastElevatorReturnEl = currentSpatialEl;
+                window._tpSidebarOpenedByEdgeAt = Date.now();
+                openRightMenuOverlayClient(true);
+                return;
+              }
             }
             return;
           }
@@ -2625,14 +2741,36 @@
         const cx = curRect.left + curRect.width / 2;
         const cy = curRect.top + curRect.height / 2;
 
-        // Rechts-Rand-Ausbruch & Links-Rand-Ausbruch + Intelligente Zonen-Übergänge (Filterleiste ↔ Hero-Slider ↔ Cover-Grid)
+        // Rechts-Rand-Ausbruch & Links-Rand-Ausbruch + Intelligente Zonen-Übergänge (Filterleiste ↔ Weiter schauen ↔ Hero-Slider ↔ Cover-Grid)
+        const inDetailLowerBreakout = Boolean(
+          typeof isDetailLowerZoneActiveClient === "function" &&
+          isDetailLowerZoneActiveClient() &&
+          currentSpatialEl.closest &&
+          currentSpatialEl.closest("#detailContentBodyEl")
+        );
         const hasOverlayBlockingElevator = Boolean(
           getTopBlockingModalOverlayClient() ||
-          document.getElementById("modalRoot")?.firstElementChild ||
+          (document.getElementById("modalRoot")?.firstElementChild && !inDetailLowerBreakout) ||
           state.sidebarOpen
         );
         const isCurrentCatalogCard = Boolean(currentSpatialEl.classList && currentSpatialEl.classList.contains("card"));
         const inFloatingFilterBar = Boolean(currentSpatialEl.closest && currentSpatialEl.closest(".floating-filter-bar"));
+
+        // 1) Filterleiste + Hoch: erst gezielt in die sichtbare „Weiter schauen“-Leiste (falls ausgeklappt)
+        if (inFloatingFilterBar && dir === "up" && !hasOverlayBlockingElevator) {
+          const cwCardsAbove = Array.from(document.querySelectorAll("#tpContinueWatchingMount .tp-cw-card")).filter(el => el && el.offsetParent !== null);
+          if (cwCardsAbove.length > 0) {
+            let bestCwUp = cwCardsAbove[0];
+            let bestCwUpDist = Infinity;
+            for (let i = 0; i < cwCardsAbove.length; i++) {
+              const r = getSpatialLayoutBox(cwCardsAbove[i]);
+              const d = Math.abs((r.left + r.width / 2) - cx);
+              if (d < bestCwUpDist) { bestCwUpDist = d; bestCwUp = cwCardsAbove[i]; }
+            }
+            setSpatialFocus(bestCwUp, !suppressScroll, "up");
+            return;
+          }
+        }
 
         // 2) Oberste Reihe im Cover-Grid + Hoch: gezielt auf das horizontal nächstgelegene Element in der Filter-/Sortierleiste (oder Hero-Slider wieder ausfahren)
         if (isCurrentCatalogCard && dir === "up" && !hasOverlayBlockingElevator && currentSpatialEl.closest && currentSpatialEl.closest("#resultsGridContainer")) {
@@ -2683,7 +2821,7 @@
           !inTvElevator &&
           !curHorizTrack &&
           currentSpatialEl.closest &&
-          currentSpatialEl.closest("#appRoot")
+          (currentSpatialEl.closest("#appRoot") || inDetailLowerBreakout)
         ) {
           const hasRightNeighborInSameRow = list.some(cand => {
             if (cand === currentSpatialEl) return false;
@@ -2739,7 +2877,7 @@
           !inTvElevator &&
           !curHorizTrack &&
           currentSpatialEl.closest &&
-          currentSpatialEl.closest("#appRoot")
+          (currentSpatialEl.closest("#appRoot") || inDetailLowerBreakout)
         ) {
           const hasLeftNeighborInSameRow = list.some(cand => {
             if (cand === currentSpatialEl) return false;

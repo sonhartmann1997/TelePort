@@ -14,6 +14,7 @@ import {
   bytesToBase64Url,
   decryptGcmJsonAuto,
   encryptGcmJsonV2,
+  hkdfSha256Bytes,
   randomBytes,
 } from '../crypto/teleport-crypto';
 import {
@@ -57,6 +58,9 @@ import {
   type CatalogSyncRow,
   type CatalogSyncProgressState,
   type CatalogSyncResult,
+  type CatalogSourceKind,
+  type TmdbSyncConfig,
+  type TelegramSyncPostConfig,
   type StreamSourceManifestItem,
   type DecryptedSourcesManifest,
   type PreferredSourceSelection,
@@ -166,6 +170,18 @@ export class TelePortCatalogSyncEngine {
   >();
 
   private migratedFromUserHash = '';
+  private lastCatalogSource: CatalogSourceKind = 'local_offline';
+  private serverStateSyncOptOut = false;
+  private tgSyncDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private tgSyncPushInFlight: Promise<{
+    ok: boolean;
+    message_id?: number;
+    edited?: boolean;
+    skippedUnchanged?: boolean;
+    format?: 'text' | 'document';
+    error?: string;
+  }> | null = null;
+  private persistedLazySourcesLoaded = false;
 
   constructor(keyring: TelePortClientKeyring = TelePortKeyring) {
     this.keyring = keyring;
@@ -293,6 +309,8 @@ export class TelePortCatalogSyncEngine {
     this.authoritativeProfileHeadSet.clear();
     this.lazySourcesCache.clear();
     this.lazySourcesInFlight.clear();
+    this.persistedLazySourcesLoaded = false;
+    this.tgSyncPushInFlight = null;
     this.userStatePullInFlight = null;
     this.userStateSyncedOnce = false;
     this.syncProgress = {
@@ -632,6 +650,7 @@ export class TelePortCatalogSyncEngine {
       savedDbEpochId,
       savedProfileHeadRevsJson,
       savedUserStateUserHash,
+      savedServerOptOut,
     ] = await Promise.all([
       this.storage.getAll<DecryptedCatalogEntry>(CATALOG_IDB_STORES.MEDIA_CATALOG),
       this.storage.getAll<WatchProgressRecord>(CATALOG_IDB_STORES.WATCH_PROGRESS),
@@ -640,7 +659,9 @@ export class TelePortCatalogSyncEngine {
       this.getMetaValue<string>('db_epoch_id', ''),
       this.getMetaValue<string>('user_state_head_revisions', ''),
       this.getMetaValue<string>('user_state_user_hash', ''),
+      this.getMetaValue<boolean>('tp_server_state_opt_out', false),
     ]);
+    this.serverStateSyncOptOut = Boolean(savedServerOptOut);
 
     let maxRowRev = 0;
     this.catalogMap.clear();
@@ -1406,11 +1427,14 @@ export class TelePortCatalogSyncEngine {
       this.catalogMap.clear();
       this.lazySourcesCache.clear();
       this.lazySourcesInFlight.clear();
+      this.persistedLazySourcesLoaded = true;
       await this.setMetaValuesAtomic([
         ['db_epoch_id', cleanServerEpoch],
         ['catalog_cursor_rev', 0],
         ['catalog_cursor_id', ''],
         ['catalog_etag', ''],
+        ['catalog_head_etag', ''],
+        ['tp_lazy_sources_lru_v1', ''],
         ['catalog_sync_incomplete', true],
       ]);
       if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
@@ -1726,13 +1750,163 @@ export class TelePortCatalogSyncEngine {
       } catch (_e) {}
     };
 
+    // Stage 0: Ultra-Lightweight 0-D1 Freshness Check (GET /api/v1/catalog/head)
+    // If local IndexedDB catalog is already at or above head rev -> 0 D1 reads, stay 100% local!
+    let knownHeadRevFromHead = 0;
+    let knownSnapshotRevFromHead = 0;
+    let headCheckReachable = false;
+    let kvSnapshotAdvertised = false;
+    const wasIncompleteBeforeHead = Boolean(
+      await this.getMetaValue<boolean>('catalog_sync_incomplete', false)
+    );
+    if (
+      !opts.forceFull &&
+      !this.isLocalZeroWorkerEnvironment() &&
+      typeof fetch === 'function' &&
+      this.hasDecryptableLiveAppKey()
+    ) {
+      try {
+        const savedHeadEtag = String(await this.getMetaValue<string>('catalog_head_etag', ''));
+        const headQs = new URLSearchParams();
+        if (cursorRev > 0) headQs.set('since_revision', String(cursorRev));
+        if (dbEpochId) headQs.set('db_epoch_id', dbEpochId);
+        const headHeaders: Record<string, string> = { Accept: 'application/json' };
+        if (savedHeadEtag && this.catalogMap.size > 0 && !wasIncompleteBeforeHead) {
+          headHeaders['If-None-Match'] = savedHeadEtag;
+        }
+        const headRes = await this.keyring.fetchWithKeyringAuth(
+          `/api/v1/catalog/head${headQs.toString() ? `?${headQs.toString()}` : ''}`,
+          {
+            method: 'GET',
+            headers: headHeaders,
+            signal: opts.signal,
+          }
+        );
+        if (headRes.status === 304 && this.catalogMap.size > 0 && cursorRev > 0 && !wasIncompleteBeforeHead) {
+          headCheckReachable = true;
+          this.workerReachable = true;
+          this.lastCatalogSource = 'local_fresh';
+          const freshEtag = String(headRes.headers.get('ETag') || '').trim();
+          if (freshEtag && freshEtag !== savedHeadEtag) {
+            await this.setMetaValue('catalog_head_etag', freshEtag).catch(() => {});
+          }
+          this.emitSyncProgress({
+            active: false,
+            phase: 'done',
+            loadedCount: this.catalogMap.size,
+            upsertedInRun: 0,
+            currentRev: cursorRev,
+            headRev: cursorRev,
+            percent: 100,
+            isInitialSync: false,
+            errorCode: null,
+            kcommitMismatchCount: 0,
+            errorMessage: '',
+          });
+          const localFreshResult: CatalogSyncResult = {
+            ok: true,
+            offline: false,
+            notModified: true,
+            upToDateLocal: true,
+            epochReset: epochResetOccurred,
+            dbEpochId,
+            upserted: 0,
+            deleted: 0,
+            totalLocal: this.catalogMap.size,
+            cursorRev,
+            cursorId,
+            headRev: cursorRev,
+            catalogSource: 'local_fresh',
+            d1Reads: Number(headRes.headers.get('X-TP-D1-Reads') || 0),
+          };
+          return localFreshResult;
+        }
+        if (headRes.ok) {
+          headCheckReachable = true;
+          this.workerReachable = true;
+          const freshHeadEtag = String(headRes.headers.get('ETag') || '').trim();
+          const headJson = (await headRes.json().catch(() => null)) as {
+            ok?: boolean;
+            db_epoch_id?: string;
+            catalog_head_rev?: number;
+            snapshot_rev?: number;
+            kv_snapshot_available?: boolean;
+            r2_snapshot_public_url?: string;
+            d1_reads?: number;
+          } | null;
+          if (headJson && headJson.ok) {
+            knownHeadRevFromHead = Math.max(0, Number(headJson.catalog_head_rev || 0));
+            knownSnapshotRevFromHead = Math.max(0, Number(headJson.snapshot_rev || 0));
+            kvSnapshotAdvertised = Boolean(headJson.kv_snapshot_available);
+            const advR2 = headJson.r2_snapshot_public_url
+              ? normalizePublicHttpsOriginUrl(headJson.r2_snapshot_public_url)
+              : null;
+            if (advR2) {
+              void this.setMetaValue('tp_r2_snapshot_public_url', advR2).catch(() => {});
+            }
+            const headEpoch = String(headJson.db_epoch_id || '').trim();
+            const epochSame = !dbEpochId || !headEpoch || dbEpochId === headEpoch;
+            if (
+              epochSame &&
+              knownHeadRevFromHead > 0 &&
+              cursorRev >= knownHeadRevFromHead &&
+              this.catalogMap.size > 0 &&
+              !wasIncompleteBeforeHead
+            ) {
+              if (freshHeadEtag) {
+                await this.setMetaValue('catalog_head_etag', freshHeadEtag).catch(() => {});
+              }
+              this.lastCatalogSource = 'local_fresh';
+              this.emitSyncProgress({
+                active: false,
+                phase: 'done',
+                loadedCount: this.catalogMap.size,
+                upsertedInRun: 0,
+                currentRev: cursorRev,
+                headRev: knownHeadRevFromHead,
+                percent: 100,
+                isInitialSync: false,
+                errorCode: null,
+                kcommitMismatchCount: 0,
+                errorMessage: '',
+              });
+              return {
+                ok: true,
+                offline: false,
+                notModified: true,
+                upToDateLocal: true,
+                epochReset: epochResetOccurred,
+                dbEpochId: headEpoch || dbEpochId,
+                upserted: 0,
+                deleted: 0,
+                totalLocal: this.catalogMap.size,
+                cursorRev,
+                cursorId,
+                headRev: knownHeadRevFromHead,
+                catalogSource: 'local_fresh',
+                d1Reads: Number(headJson.d1_reads || 0),
+              };
+            } else if (!epochSame || (knownHeadRevFromHead > 0 && cursorRev < knownHeadRevFromHead)) {
+              // Local catalog is behind or epoch changed: clear stale head ETag until sync actually finishes
+              if (savedHeadEtag) {
+                await this.setMetaValue('catalog_head_etag', '').catch(() => {});
+              }
+            }
+          }
+        }
+      } catch (_headErr) {
+        // Proceed smoothly to R2 / KV / Static / D1 fallback chain
+      }
+    }
+
     // 3-Stage 0-Worker-R2 & 0-D1 Snapshot Loader:
     // Priority 1: Direct 0-Worker R2 fetch (credentials: 'omit', mode: 'cors') with HKDF obfuscated paths,
     //             Ed25519 manifest signature check against TOFU key, anti-rollback (snapshot_rev > cursorRev),
     //             per-chunk SHA-256 verification, and KeyringMap (v1..vN) 0x02 AES-256-GCM decryption.
-    // Priority 2: Silent fallback to existing Workers Static-Assets (/assets/tp-snap-manifest.json) / KV snapshot.
-    // Priority 3: Standard D1 Delta-Sync (always runs afterwards from snapshot_rev, or from cursorRev on fallback).
+    // Priority 2: Silent fallback to Workers Static-Assets (/assets/tp-snap-manifest.json) / 0-D1 KV snapshot.
+    // Priority 3: Standard D1 Delta-Sync (SKIPPED with 0 D1 reads when snapshot already matches headRev!).
     let snapshotApplied = false;
+    let appliedSnapshotSource: CatalogSourceKind | null = null;
     const r2BaseOrigin = await resolveR2SnapshotPublicOrigin();
     const isColdStartOrEmpty = cursorRev === 0 || Boolean(opts.forceFull) || this.catalogMap.size === 0;
     const R2_LARGE_LAG_MIN_DELTA = 250;
@@ -2007,8 +2181,16 @@ export class TelePortCatalogSyncEngine {
       }
     }
 
-    // --- Priority 2: Silent Static-Assets / KV Snapshot Fallback ---
-    if (!snapshotApplied && (cursorRev === 0 || opts.forceFull === true) && this.hasDecryptableLiveAppKey() && typeof fetch === 'function') {
+    // --- Priority 2: Silent Static-Assets / 0-D1 KV Snapshot Fallback ---
+    const shouldTryKvOrAssetSnapshot =
+      !snapshotApplied &&
+      (cursorRev === 0 ||
+        opts.forceFull === true ||
+        this.catalogMap.size === 0 ||
+        (kvSnapshotAdvertised && knownSnapshotRevFromHead > cursorRev)) &&
+      this.hasDecryptableLiveAppKey() &&
+      typeof fetch === 'function';
+    if (shouldTryKvOrAssetSnapshot) {
       try {
         let snapSource: 'asset' | 'kv' | null = null;
         let snapRes: Response | null = null;
@@ -2238,6 +2420,7 @@ export class TelePortCatalogSyncEngine {
                 }
                 await this.setMetaValuesAtomic(snapMetaUpdates);
                 snapshotApplied = true;
+                appliedSnapshotSource = snapSource === 'kv' ? 'kv_snapshot' : 'static_assets';
               } finally {
                 snapKeyCopy.fill(0);
               }
@@ -2250,6 +2433,53 @@ export class TelePortCatalogSyncEngine {
         }
         // Snapshot optional — fall back seamlessly to normal D1 Delta-Sync
       }
+    }
+
+    // 0-D1 Short-Circuit: If R2/KV/Asset snapshot already reached known head revision, skip D1 completely!
+    if (
+      snapshotApplied &&
+      knownHeadRevFromHead > 0 &&
+      cursorRev >= knownHeadRevFromHead &&
+      this.catalogMap.size > 0
+    ) {
+      const resolvedSrc: CatalogSourceKind = appliedSnapshotSource || 'r2_snapshot';
+      this.lastCatalogSource = resolvedSrc;
+      this.workerReachable = true;
+      await this.setMetaValuesAtomic([
+        ['catalog_sync_incomplete', false],
+        ['last_delta_sync_at', Date.now()],
+      ]);
+      this.emitSyncProgress({
+        active: false,
+        phase: 'done',
+        loadedCount: this.catalogMap.size,
+        upsertedInRun: totalUpserted,
+        currentRev: cursorRev,
+        headRev: Math.max(knownHeadRevFromHead, cursorRev),
+        percent: 100,
+        isInitialSync,
+        errorCode: null,
+        kcommitMismatchCount: 0,
+        errorMessage: '',
+      });
+      const snapDoneRes: CatalogSyncResult = {
+        ok: true,
+        offline: false,
+        notModified: false,
+        upToDateLocal: true,
+        epochReset: epochResetOccurred,
+        dbEpochId,
+        upserted: totalUpserted,
+        deleted: totalDeleted,
+        totalLocal: this.catalogMap.size,
+        cursorRev,
+        cursorId,
+        headRev: Math.max(knownHeadRevFromHead, cursorRev),
+        catalogSource: resolvedSrc,
+        d1Reads: 0,
+      };
+      this.dispatchCatalogSyncedEvent(snapDoneRes);
+      return snapDoneRes;
     }
 
     const KCOMMIT_MISMATCH_ABORT_THRESHOLD = 5;
@@ -2953,7 +3183,9 @@ export class TelePortCatalogSyncEngine {
         missingKeyVersion: finalMissingKeyVersion || undefined,
         incomplete: isIncompleteRun || undefined,
         headRev: lastHeadRev || cursorRev,
+        catalogSource: 'd1_delta',
       };
+      this.lastCatalogSource = 'd1_delta';
       if (
         totalUpserted > 0 ||
         totalDeleted > 0 ||
@@ -3004,21 +3236,31 @@ export class TelePortCatalogSyncEngine {
         return storageFailResult;
       }
 
-      this.workerReachable = false;
+      // If /api/v1/catalog/head or KV/R2 succeeded while D1 Delta failed (e.g. D1 quota exhausted),
+      // keep workerReachable = true so stateless Bot Delivery & KV/R2 continue seamlessly!
+      if (!headCheckReachable && !snapshotApplied) {
+        this.workerReachable = false;
+      }
       const r2AppliedOffline = snapshotApplied && totalUpserted > 0;
+      const fallbackSource: CatalogSourceKind = r2AppliedOffline
+        ? appliedSnapshotSource || 'r2_snapshot'
+        : headCheckReachable
+          ? 'local_fresh'
+          : 'local_offline';
+      this.lastCatalogSource = fallbackSource;
       this.emitSyncProgress({
         active: false,
-        phase: r2AppliedOffline ? 'done' : 'offline',
+        phase: r2AppliedOffline || headCheckReachable ? 'done' : 'offline',
         loadedCount: this.catalogMap.size,
         upsertedInRun: totalUpserted,
         currentRev: cursorRev,
-        headRev: Math.max(lastHeadRev, cursorRev),
-        percent: r2AppliedOffline ? 100 : 0,
+        headRev: Math.max(lastHeadRev, knownHeadRevFromHead, cursorRev),
+        percent: r2AppliedOffline || headCheckReachable ? 100 : 0,
         isInitialSync,
       });
       const offlineResult: CatalogSyncResult = {
         ok: true,
-        offline: true,
+        offline: !headCheckReachable && !r2AppliedOffline,
         notModified: false,
         epochReset: epochResetOccurred,
         dbEpochId,
@@ -3027,7 +3269,9 @@ export class TelePortCatalogSyncEngine {
         totalLocal: this.catalogMap.size,
         cursorRev,
         cursorId,
-        headRev: Math.max(lastHeadRev, cursorRev),
+        headRev: Math.max(lastHeadRev, knownHeadRevFromHead, cursorRev),
+        catalogSource: fallbackSource,
+        d1Reads: 0,
         error: err instanceof Error ? err.message : 'Offline',
       };
       if (r2AppliedOffline) {
@@ -3421,8 +3665,49 @@ export class TelePortCatalogSyncEngine {
       }
     }
 
-    const LAZY_SOURCES_TTL_MS = 5 * 60 * 1000;
-    const LAZY_SOURCES_MAX_ENTRIES = 64;
+    const LAZY_SOURCES_TTL_MS = 30 * 60 * 1000;
+    const LAZY_SOURCES_MAX_ENTRIES = 48;
+    if (!this.persistedLazySourcesLoaded) {
+      this.persistedLazySourcesLoaded = true;
+      try {
+        const rawLru = await this.getMetaValue<string>('tp_lazy_sources_lru_v1', '');
+        if (rawLru) {
+          const parsedLru = JSON.parse(rawLru) as Array<
+            [
+              string,
+              {
+                expiresAt: number;
+                etag: string;
+                dbEpochId: string;
+                media_id: string;
+                season: number;
+                episode: number;
+                revision_id: number;
+                key_version: number;
+                manifest: DecryptedSourcesManifest;
+                storageChannelsEmpty: boolean;
+              }
+            ]
+          >;
+          if (Array.isArray(parsedLru)) {
+            for (const pair of parsedLru.slice(-LAZY_SOURCES_MAX_ENTRIES)) {
+              if (
+                Array.isArray(pair) &&
+                typeof pair[0] === 'string' &&
+                pair[1] &&
+                pair[1].manifest &&
+                Array.isArray(pair[1].manifest.sources) &&
+                (!this.cachedDbEpochId || !pair[1].dbEpochId || pair[1].dbEpochId === this.cachedDbEpochId)
+              ) {
+                if (!this.lazySourcesCache.has(pair[0])) {
+                  this.lazySourcesCache.set(pair[0], pair[1]);
+                }
+              }
+            }
+          }
+        }
+      } catch (_lruErr) {}
+    }
     const cacheKey = `${cleanMediaId}:${normSeason}:${normEpisode}`;
     const existingCache = this.lazySourcesCache.get(cacheKey);
     const nowMs = Date.now();
@@ -3468,12 +3753,35 @@ export class TelePortCatalogSyncEngine {
       reqHeaders['If-None-Match'] = existingCache.etag;
     }
 
-    const res = await executeWithExponentialBackoff(() =>
-      this.keyring.fetchWithKeyringAuth(url, {
-        method: 'GET',
-        headers: reqHeaders,
-      })
-    );
+    let res: Response;
+    try {
+      res = await executeWithExponentialBackoff(() =>
+        this.keyring.fetchWithKeyringAuth(url, {
+          method: 'GET',
+          headers: reqHeaders,
+        })
+      );
+    } catch (netErr) {
+      if (
+        existingCache &&
+        existingCache.manifest &&
+        existingCache.manifest.sources.length > 0 &&
+        (!this.cachedDbEpochId || !existingCache.dbEpochId || existingCache.dbEpochId === this.cachedDbEpochId)
+      ) {
+        return {
+          ok: true,
+          media_id: existingCache.media_id,
+          season: existingCache.season,
+          episode: existingCache.episode,
+          revision_id: existingCache.revision_id,
+          key_version: existingCache.key_version,
+          manifest: existingCache.manifest,
+          selection: selectPreferredStreamSource(existingCache.manifest.sources, prefs),
+          storageChannelsEmpty: existingCache.storageChannelsEmpty,
+        };
+      }
+      throw netErr;
+    }
 
     if (res.status === 304 && existingCache) {
       const refreshedEpoch = String(res.headers.get('X-DB-Epoch-Id') || existingCache.dbEpochId || '').trim();
@@ -3526,6 +3834,26 @@ export class TelePortCatalogSyncEngine {
     } | null;
 
     if (!res.ok || !raw) {
+      // D1-outage / 5xx offline resilience: serve persisted local source manifest so KV-fallback bot delivery still plays!
+      if (
+        res.status >= 500 &&
+        existingCache &&
+        existingCache.manifest &&
+        existingCache.manifest.sources.length > 0 &&
+        (!this.cachedDbEpochId || !existingCache.dbEpochId || existingCache.dbEpochId === this.cachedDbEpochId)
+      ) {
+        return {
+          ok: true,
+          media_id: existingCache.media_id,
+          season: existingCache.season,
+          episode: existingCache.episode,
+          revision_id: existingCache.revision_id,
+          key_version: existingCache.key_version,
+          manifest: existingCache.manifest,
+          selection: selectPreferredStreamSource(existingCache.manifest.sources, prefs),
+          storageChannelsEmpty: existingCache.storageChannelsEmpty,
+        };
+      }
       const retryHeader = Number(res.headers.get('Retry-After') || 0);
       const retrySec =
         Number(raw?.retry_after_sec || 0) ||
@@ -3717,6 +4045,13 @@ export class TelePortCatalogSyncEngine {
       manifest: combinedManifest,
       storageChannelsEmpty,
     });
+    // Persist bounded LRU asynchronously in IndexedDB so reloads & D1 outages keep playback alive (0 D1 reads!)
+    try {
+      const serializedLru = JSON.stringify(Array.from(this.lazySourcesCache.entries()).slice(-LAZY_SOURCES_MAX_ENTRIES));
+      if (serializedLru.length <= 262_144) {
+        void this.setMetaValue('tp_lazy_sources_lru_v1', serializedLru).catch(() => {});
+      }
+    } catch (_serErr) {}
 
     return {
       ok: true,
@@ -4144,6 +4479,7 @@ export class TelePortCatalogSyncEngine {
    * Synchronous-friendly keepalive flush for `visibilitychange` (hidden) and `pagehide`.
    */
   public flushPendingOnPageHideOrHidden(): void {
+    if (this.serverStateSyncOptOut) return;
     if (this.workerReachable === false || this.isLocalZeroWorkerEnvironment()) return;
     const activeUh = String(this.keyring.getMeta().user_hash || '').trim();
     if (!this.keyring.hasUserPrivateKey() || !activeUh) return;
@@ -4280,6 +4616,8 @@ export class TelePortCatalogSyncEngine {
 
   public async flushDirtyWatchProgress(opts: { keepalive?: boolean } = {}): Promise<void> {
     await this.init();
+    this.scheduleTelegramSyncPostPush();
+    if (this.serverStateSyncOptOut) return;
     if (this.workerReachable === false || this.isLocalZeroWorkerEnvironment()) return;
     if (!this.keyring.hasUserPrivateKey() || !this.keyring.getMeta().user_hash) return;
 
@@ -4323,6 +4661,7 @@ export class TelePortCatalogSyncEngine {
     conflictDepth = 0,
     overrideAadRevisionId?: number
   ): Promise<boolean> {
+    if (this.serverStateSyncOptOut) return false;
     const userHash = this.keyring.getMeta().user_hash;
     if (!userHash || !this.keyring.hasUserPrivateKey()) return false;
     const ownerUhProg = String(await this.getMetaValue<string>('user_state_user_hash', '')).trim();
@@ -4769,8 +5108,14 @@ export class TelePortCatalogSyncEngine {
     }
 
     this.emitWatchlistUpdatedEvent();
+    this.scheduleTelegramSyncPostPush();
 
-    if (syncNow && this.workerReachable !== false && !this.isLocalZeroWorkerEnvironment()) {
+    if (
+      !this.serverStateSyncOptOut &&
+      syncNow &&
+      this.workerReachable !== false &&
+      !this.isLocalZeroWorkerEnvironment()
+    ) {
       void this.syncSingleWatchlistRecord(record).catch(() => {});
     }
     return this.watchlistMap.get(key) || record;
@@ -5207,6 +5552,9 @@ export class TelePortCatalogSyncEngine {
     watchlistMerged: number;
   }> {
     await this.init();
+    if (this.serverStateSyncOptOut) {
+      return { ok: true, progressMerged: 0, watchlistMerged: 0 };
+    }
     if (this.userStateSyncedOnce && !force) {
       return { ok: true, progressMerged: 0, watchlistMerged: 0 };
     }
@@ -5964,6 +6312,709 @@ export class TelePortCatalogSyncEngine {
     // Expose global window.__restoreLastFocus() for native Android / Fire TV player return
     const w = window as unknown as { __restoreLastFocus?: () => boolean };
     w.__restoreLastFocus = () => this.restoreLastFocus();
+  }
+
+  // ==========================================================================
+  // Privacy Opt-Out, Server State Purge, Bidirectional TMDB & Encrypted Telegram Sync Post
+  // ==========================================================================
+
+  public getLastCatalogSource(): CatalogSourceKind {
+    return this.lastCatalogSource;
+  }
+
+  public getServerStateSyncOptOut(): boolean {
+    return this.serverStateSyncOptOut;
+  }
+
+  public async setServerStateSyncOptOut(optOut: boolean): Promise<boolean> {
+    await this.init();
+    this.serverStateSyncOptOut = Boolean(optOut);
+    await this.setMetaValue('tp_server_state_opt_out', this.serverStateSyncOptOut);
+    if (typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(
+          new CustomEvent('tp:privacy-sync-changed', {
+            detail: { serverStateSyncOptOut: this.serverStateSyncOptOut },
+          })
+        );
+      } catch (_e) {}
+    }
+    return this.serverStateSyncOptOut;
+  }
+
+  public async purgeServerUserState(enableOptOutAfter = true): Promise<{
+    ok: boolean;
+    deleted_counts?: Record<string, number>;
+    error?: string;
+  }> {
+    await this.init();
+    const res = await this.keyring.fetchWithKeyringAuth('/api/v1/user/state/purge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ confirm: 'DELETE_MY_SERVER_DATA' }),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      deleted_counts?: Record<string, number>;
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: String(data?.error || `HTTP_${res.status}`) };
+    }
+    // Reset remote sync cursors locally while keeping local watch history + watchlist intact
+    await this.setMetaValuesAtomic([
+      ['user_state_cursor_rev', 0],
+      ['user_state_etag', ''],
+      ['user_state_head_revisions', ''],
+    ]);
+    this.profileHeadRevisionMap.clear();
+    this.authoritativeProfileHeadSet.clear();
+    if (enableOptOutAfter) {
+      await this.setServerStateSyncOptOut(true);
+    }
+    return { ok: true, deleted_counts: data.deleted_counts };
+  }
+
+  private async deriveLocalConfigKey(purpose: string): Promise<Uint8Array> {
+    if (!this.keyring.hasUserPrivateKey()) {
+      throw new Error('USER_STATE_KEY_MISSING');
+    }
+    // Leaf-0x01 TV-compatible: derived from shared User-State Key, NEVER user_psk!
+    const userKey = this.keyring.getUserPrivateKey();
+    const salt = new TextEncoder().encode('teleport:v1:user-state-subkey');
+    const info = new TextEncoder().encode(purpose);
+    return hkdfSha256Bytes(userKey, salt, info, 32);
+  }
+
+  private async saveEncryptedUserMeta<T>(metaKey: string, purpose: string, payload: T): Promise<void> {
+    const subKey = await this.deriveLocalConfigKey(purpose);
+    try {
+      const uh = String(this.keyring.getMeta().user_hash || 'local');
+      const enc = await encryptGcmJsonV2(subKey, payload, `v2|${purpose}|${uh}`, 1024);
+      await this.setMetaValue(metaKey, enc);
+    } finally {
+      subKey.fill(0);
+    }
+  }
+
+  private async loadEncryptedUserMeta<T>(metaKey: string, purpose: string): Promise<T | null> {
+    const raw = String(await this.getMetaValue<string>(metaKey, '')).trim();
+    if (!raw || !this.keyring.hasUserPrivateKey()) return null;
+    const subKey = await this.deriveLocalConfigKey(purpose);
+    try {
+      const uh = String(this.keyring.getMeta().user_hash || 'local');
+      return await decryptGcmJsonAuto<T>({
+        masterKey: subKey,
+        envelopeB64u: raw,
+        aadV2: `v2|${purpose}|${uh}`,
+        aadV1: '',
+        bucketSize: 1024,
+        maxInflateBytes: 128 * 1024,
+      });
+    } catch {
+      return null;
+    } finally {
+      subKey.fill(0);
+    }
+  }
+
+  // --- Bidirectional TMDB Sync (Watchlist + Watched/Rated; works with Server Opt-Out!) ---
+
+  public async getTmdbSyncConfig(): Promise<TmdbSyncConfig | null> {
+    await this.init();
+    return this.loadEncryptedUserMeta<TmdbSyncConfig>('tp_tmdb_cfg_enc_v1', 'tmdb-sync-cfg');
+  }
+
+  public async startTmdbAuth(): Promise<{
+    ok: boolean;
+    request_token?: string;
+    approve_url?: string;
+    error?: string;
+  }> {
+    await this.init();
+    const res = await this.keyring.fetchWithKeyringAuth('/api/v1/user/tmdb-proxy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ action: 'create_token' }),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      request_token?: string;
+      approve_url?: string;
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: String(data?.error || `HTTP_${res.status}`) };
+    }
+    return { ok: true, request_token: data.request_token, approve_url: data.approve_url };
+  }
+
+  public async completeTmdbAuth(requestToken: string): Promise<{
+    ok: boolean;
+    username?: string;
+    account_id?: number;
+    error?: string;
+  }> {
+    await this.init();
+    const res = await this.keyring.fetchWithKeyringAuth('/api/v1/user/tmdb-proxy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ action: 'create_session', request_token: String(requestToken || '').trim() }),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      session_id?: string;
+      account_id?: number;
+      username?: string;
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.ok || !data.session_id || !data.account_id) {
+      return { ok: false, error: String(data?.error || `HTTP_${res.status}`) };
+    }
+    const cfg: TmdbSyncConfig = {
+      session_id: data.session_id,
+      account_id: Number(data.account_id),
+      username: String(data.username || ''),
+      last_sync_at: 0,
+    };
+    await this.saveEncryptedUserMeta('tp_tmdb_cfg_enc_v1', 'tmdb-sync-cfg', cfg);
+    return { ok: true, username: cfg.username, account_id: cfg.account_id };
+  }
+
+  public async disconnectTmdbSync(): Promise<void> {
+    await this.init();
+    await this.setMetaValue('tp_tmdb_cfg_enc_v1', '');
+  }
+
+  public async syncWithTmdbBidirectional(profileId = 'default'): Promise<{
+    ok: boolean;
+    pulledWatchlist: number;
+    pulledWatched: number;
+    pushedWatchlist: number;
+    pushedWatched: number;
+    error?: string;
+  }> {
+    await this.init();
+    const cfg = await this.getTmdbSyncConfig();
+    if (!cfg || !cfg.session_id || !cfg.account_id) {
+      return {
+        ok: false,
+        pulledWatchlist: 0,
+        pulledWatched: 0,
+        pushedWatchlist: 0,
+        pushedWatched: 0,
+        error: 'TMDB_NOT_CONNECTED',
+      };
+    }
+
+    const remoteWatchlist = new Map<string, { tmdb_id: number; media_type: 'movie' | 'tv' }>();
+    const remoteWatched = new Map<string, { tmdb_id: number; media_type: 'movie' | 'tv'; rating?: number }>();
+
+    for (let page = 1; page <= 5; page++) {
+      const res = await this.keyring.fetchWithKeyringAuth('/api/v1/user/tmdb-proxy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({
+          action: 'get_lists',
+          session_id: cfg.session_id,
+          account_id: cfg.account_id,
+          page,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        watchlist?: Array<{ tmdb_id: number; media_type: 'movie' | 'tv'; media_id: string }>;
+        watched?: Array<{ tmdb_id: number; media_type: 'movie' | 'tv'; media_id: string; rating?: number }>;
+        total_pages?: number;
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok) {
+        return {
+          ok: false,
+          pulledWatchlist: 0,
+          pulledWatched: 0,
+          pushedWatchlist: 0,
+          pushedWatched: 0,
+          error: String(data?.error || `HTTP_${res.status}`),
+        };
+      }
+      for (const it of data.watchlist || []) {
+        remoteWatchlist.set(canonicalizeMediaId(it.media_id), {
+          tmdb_id: it.tmdb_id,
+          media_type: it.media_type,
+        });
+      }
+      for (const it of data.watched || []) {
+        remoteWatched.set(canonicalizeMediaId(it.media_id), {
+          tmdb_id: it.tmdb_id,
+          media_type: it.media_type,
+          rating: it.rating,
+        });
+      }
+      if (page >= Number(data.total_pages || 1)) break;
+    }
+
+    // 1. Pull TMDB -> Local IndexedDB (works 100% locally even with Server Opt-Out!)
+    let pulledWatchlist = 0;
+    for (const [mediaId, ref] of remoteWatchlist.entries()) {
+      if (!this.isInWatchlist(mediaId, profileId)) {
+        const cat = this.catalogMap.get(mediaId);
+        await this.setWatchlistItem(
+          {
+            media_id: mediaId,
+            is_deleted: 0,
+            profile_id: profileId,
+            item: {
+              tmdb_id: ref.tmdb_id,
+              media_type: ref.media_type,
+              title: cat?.meta?.title || '',
+              poster_path: cat?.meta?.poster_path || '',
+            },
+          },
+          !this.serverStateSyncOptOut
+        );
+        pulledWatchlist++;
+      }
+    }
+
+    let pulledWatched = 0;
+    for (const [mediaId, ref] of remoteWatched.entries()) {
+      const existingProg = this.getWatchProgress(mediaId, 0, 0, profileId);
+      const existingPct =
+        existingProg && Number(existingProg.state?.duration_sec || 0) > 0
+          ? (Number(existingProg.state?.position_sec || 0) / Number(existingProg.state?.duration_sec || 1)) * 100
+          : 0;
+      if (!existingProg || (!existingProg.state?.completed && existingPct < 90)) {
+        const cat = this.catalogMap.get(mediaId);
+        await this.saveLocalWatchProgress(
+          {
+            media_id: mediaId,
+            tmdb_id: ref.tmdb_id,
+            media_type: ref.media_type,
+            season: 0,
+            episode: 0,
+            position_sec: 100,
+            duration_sec: 100,
+            completed: true,
+            title: cat?.meta?.title || '',
+            profile_id: profileId,
+          },
+          true
+        );
+        pulledWatched++;
+      }
+    }
+
+    // 2. Push Local -> TMDB (capped per run to stay well within TMDB rate limits)
+    let pushedWatchlist = 0;
+    const localWl = this.getActiveWatchlist(profileId);
+    for (const wl of localWl) {
+      if (pushedWatchlist >= 25) break;
+      const cid = canonicalizeMediaId(wl.media_id);
+      if (remoteWatchlist.has(cid)) continue;
+      const m = cid.match(/^(m|tv)_(\d+)$/);
+      if (!m) continue;
+      const mediaType = m[1] === 'tv' ? 'tv' : 'movie';
+      const tmdbId = Number(m[2]);
+      const pushRes = await this.keyring.fetchWithKeyringAuth('/api/v1/user/tmdb-proxy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({
+          action: 'set_watchlist',
+          session_id: cfg.session_id,
+          account_id: cfg.account_id,
+          media_type: mediaType,
+          tmdb_id: tmdbId,
+          watchlist: true,
+        }),
+      });
+      if (pushRes.ok) pushedWatchlist++;
+    }
+
+    let pushedWatched = 0;
+    const localHistory = this.getAllWatchProgress().filter(
+      (p) => (p.profile_id || 'default') === profileId
+    );
+    for (const prog of localHistory) {
+      if (pushedWatched >= 25) break;
+      const progPct =
+        Number(prog.state?.duration_sec || 0) > 0
+          ? (Number(prog.state?.position_sec || 0) / Number(prog.state?.duration_sec || 1)) * 100
+          : 0;
+      if (!prog.state?.completed && progPct < 90) continue;
+      const cid = canonicalizeMediaId(prog.media_id);
+      if (remoteWatched.has(cid)) continue;
+      const m = cid.match(/^(m|tv)_(\d+)$/);
+      if (!m) continue;
+      const mediaType = m[1] === 'tv' ? 'tv' : 'movie';
+      const tmdbId = Number(m[2]);
+      const pushRes = await this.keyring.fetchWithKeyringAuth('/api/v1/user/tmdb-proxy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({
+          action: 'set_watched_rating',
+          session_id: cfg.session_id,
+          account_id: cfg.account_id,
+          media_type: mediaType,
+          tmdb_id: tmdbId,
+          watched: true,
+          rating: 8.0,
+        }),
+      });
+      if (pushRes.ok) pushedWatched++;
+    }
+
+    cfg.last_sync_at = Date.now();
+    await this.saveEncryptedUserMeta('tp_tmdb_cfg_enc_v1', 'tmdb-sync-cfg', cfg);
+    return { ok: true, pulledWatchlist, pulledWatched, pushedWatchlist, pushedWatched };
+  }
+
+  // --- Encrypted Editable Telegram Sync Post (1:1 Bot-Chat or Private Channel/Group) ---
+
+  public async getTelegramSyncPostConfig(): Promise<TelegramSyncPostConfig | null> {
+    await this.init();
+    return this.loadEncryptedUserMeta<TelegramSyncPostConfig>(
+      'tp_tg_sync_post_cfg_enc_v1',
+      'tg-sync-post-cfg'
+    );
+  }
+
+  public async saveTelegramSyncPostConfig(cfg: TelegramSyncPostConfig): Promise<TelegramSyncPostConfig> {
+    await this.init();
+    const clean: TelegramSyncPostConfig = {
+      enabled: Boolean(cfg.enabled),
+      mode: cfg.mode === 'custom_chat' ? 'custom_chat' : 'bot_chat',
+      target_chat_id: String(cfg.target_chat_id || '').trim(),
+      message_id: Number(cfg.message_id || 0) || 0,
+      rev: Number(cfg.rev || 0) || 0,
+      last_sync_at: Number(cfg.last_sync_at || 0) || 0,
+      format: cfg.format === 'document' ? 'document' : 'text',
+      ...(typeof cfg.last_state_digest === 'string' && cfg.last_state_digest
+        ? { last_state_digest: cfg.last_state_digest }
+        : {}),
+    };
+    await this.saveEncryptedUserMeta('tp_tg_sync_post_cfg_enc_v1', 'tg-sync-post-cfg', clean);
+    return clean;
+  }
+
+  public async testTelegramSyncPost(
+    mode: 'bot_chat' | 'custom_chat',
+    targetChatId: string
+  ): Promise<{ ok: boolean; chat_type?: string; has_pinned_sync_post?: boolean; error?: string }> {
+    await this.init();
+    const res = await this.keyring.fetchWithKeyringAuth('/api/v1/user/tg-sync-post', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        action: 'test',
+        mode,
+        target_chat_id: String(targetChatId || '').trim(),
+      }),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      chat_type?: string;
+      has_pinned_sync_post?: boolean;
+      error?: string;
+      description?: string;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: String(data?.description || data?.error || `HTTP_${res.status}`) };
+    }
+    return {
+      ok: true,
+      chat_type: data.chat_type,
+      has_pinned_sync_post: Boolean(data.has_pinned_sync_post),
+    };
+  }
+
+  public scheduleTelegramSyncPostPush(): void {
+    if (this.tgSyncDebounceTimer) {
+      clearTimeout(this.tgSyncDebounceTimer);
+    }
+    this.tgSyncDebounceTimer = setTimeout(() => {
+      this.tgSyncDebounceTimer = null;
+      void this.pushTelegramSyncPostNow().catch(() => {});
+    }, 8000);
+  }
+
+  public async pushTelegramSyncPostNow(
+    profileId = 'default',
+    opts: { force?: boolean } = {}
+  ): Promise<{
+    ok: boolean;
+    message_id?: number;
+    edited?: boolean;
+    skippedUnchanged?: boolean;
+    format?: 'text' | 'document';
+    error?: string;
+  }> {
+    if (this.tgSyncPushInFlight) {
+      return this.tgSyncPushInFlight;
+    }
+    const run = (async () => {
+      await this.init();
+      const cfg = await this.getTelegramSyncPostConfig();
+      if (!cfg || !cfg.enabled || !cfg.target_chat_id) {
+        return { ok: false, error: 'TG_SYNC_POST_DISABLED' };
+      }
+      const wlCompact = this.getActiveWatchlist(profileId)
+        .slice(0, 300)
+        .map((w) => ({
+          id: canonicalizeMediaId(w.media_id),
+          t: Number(w.updated_at || 0),
+          mt: w.item?.media_type === 'tv' ? 'tv' : 'm',
+        }));
+      const progCompact = Array.from(this.progressMap.values())
+        .filter((p) => p && (p.profile_id || 'default') === profileId)
+        .sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0))
+        .slice(0, 200)
+        .map((p) => {
+          const pos = Math.round(Number(p.state?.position_sec || 0));
+          const dur = Math.round(Number(p.state?.duration_sec || 0));
+          const pct = dur > 0 ? Math.min(100, Math.max(0, Math.round((pos / dur) * 100))) : p.state?.completed ? 100 : 0;
+          return {
+            id: canonicalizeMediaId(p.media_id),
+            s: Number(p.season || 0),
+            e: Number(p.episode || 0),
+            pos,
+            dur,
+            pct,
+            c: p.state?.completed ? 1 : 0,
+            t: Number(p.updated_at || 0),
+          };
+        });
+      // Deterministic content fingerprint -> skip Worker & Telegram edit calls when state is identical (0 FloodWait risk)
+      let stateDigestHex = '';
+      try {
+        const digestBytes = new Uint8Array(
+          await crypto.subtle.digest(
+            'SHA-256',
+            new TextEncoder().encode(JSON.stringify({ profile_id: profileId, wl: wlCompact, wp: progCompact }))
+          )
+        );
+        stateDigestHex = Array.from(digestBytes)
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('');
+      } catch (_dErr) {}
+      if (
+        !opts.force &&
+        stateDigestHex &&
+        Number(cfg.message_id || 0) > 0 &&
+        cfg.last_state_digest === stateDigestHex
+      ) {
+        const fmt: 'text' | 'document' = cfg.format === 'document' ? 'document' : 'text';
+        return {
+          ok: true,
+          message_id: Number(cfg.message_id || 0),
+          edited: false,
+          skippedUnchanged: true,
+          format: fmt,
+        };
+      }
+
+      const syncKey = await this.deriveLocalConfigKey('teleport:v1:tg-sync-post:v1');
+      try {
+        const nextRev = Math.max(1, Number(cfg.rev || 0) + 1);
+        const nowMs = Date.now();
+        const stateBlob = {
+          v: 1,
+          rev: nextRev,
+          updated_at: nowMs,
+          profile_id: profileId,
+          wl: wlCompact,
+          wp: progCompact,
+        };
+        const uh = String(this.keyring.getMeta().user_hash || 'local');
+        const aad = `v2|tg_sync_post|${uh}|${profileId}`;
+        const encB64u = await encryptGcmJsonV2(syncKey, stateBlob, aad, 1024);
+        const textCandidate = `TP-SYNC-V1:${nextRev}:${nowMs}:${encB64u}`;
+        const useDocument = textCandidate.length > 3850;
+        const bodyPayload = useDocument
+          ? {
+              action: 'upsert',
+              mode: cfg.mode,
+              target_chat_id: cfg.target_chat_id,
+              message_id: cfg.format === 'document' ? Number(cfg.message_id || 0) : 0,
+              ciphertext_doc_b64u: encB64u,
+              pin_message: true,
+            }
+          : {
+              action: 'upsert',
+              mode: cfg.mode,
+              target_chat_id: cfg.target_chat_id,
+              message_id: cfg.format !== 'document' ? Number(cfg.message_id || 0) : 0,
+              ciphertext_text: textCandidate,
+              pin_message: true,
+            };
+        const res = await this.keyring.fetchWithKeyringAuth('/api/v1/user/tg-sync-post', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify(bodyPayload),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          message_id?: number;
+          edited?: boolean;
+          format?: 'text' | 'document';
+          error?: string;
+          description?: string;
+        } | null;
+        if (!res.ok || !data?.ok) {
+          return { ok: false, error: String(data?.description || data?.error || `HTTP_${res.status}`) };
+        }
+        await this.saveTelegramSyncPostConfig({
+          ...cfg,
+          message_id: Number(data.message_id || cfg.message_id || 0),
+          rev: nextRev,
+          last_sync_at: nowMs,
+          format: data.format === 'document' ? 'document' : 'text',
+          ...(stateDigestHex ? { last_state_digest: stateDigestHex } : {}),
+        });
+        return {
+          ok: true,
+          message_id: Number(data.message_id || 0),
+          edited: Boolean(data.edited),
+          format: data.format,
+        };
+      } finally {
+        syncKey.fill(0);
+      }
+    })();
+    this.tgSyncPushInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.tgSyncPushInFlight === run) {
+        this.tgSyncPushInFlight = null;
+      }
+    }
+  }
+
+  public async restoreFromTelegramSyncPost(profileId = 'default'): Promise<{
+    ok: boolean;
+    watchlistRestored: number;
+    progressRestored: number;
+    error?: string;
+  }> {
+    await this.init();
+    const cfg = await this.getTelegramSyncPostConfig();
+    if (!cfg || !cfg.target_chat_id) {
+      return { ok: false, watchlistRestored: 0, progressRestored: 0, error: 'TG_SYNC_POST_NOT_CONFIGURED' };
+    }
+    const res = await this.keyring.fetchWithKeyringAuth('/api/v1/user/tg-sync-post', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        action: 'fetch_pinned',
+        mode: cfg.mode,
+        target_chat_id: cfg.target_chat_id,
+      }),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      found?: boolean;
+      format?: 'text' | 'document';
+      message_id?: number;
+      ciphertext_text?: string;
+      ciphertext_doc_b64u?: string;
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      return { ok: false, watchlistRestored: 0, progressRestored: 0, error: String(data?.error || `HTTP_${res.status}`) };
+    }
+    if (!data.found) {
+      return { ok: false, watchlistRestored: 0, progressRestored: 0, error: 'NO_PINNED_SYNC_POST_FOUND' };
+    }
+    let envB64u = '';
+    if (data.ciphertext_text) {
+      const parts = String(data.ciphertext_text).split(':');
+      envB64u = parts.length >= 4 ? parts.slice(3).join(':') : '';
+    } else if (data.ciphertext_doc_b64u) {
+      envB64u = String(data.ciphertext_doc_b64u).trim();
+    }
+    if (!envB64u) {
+      return { ok: false, watchlistRestored: 0, progressRestored: 0, error: 'EMPTY_CIPHERTEXT' };
+    }
+    const syncKey = await this.deriveLocalConfigKey('teleport:v1:tg-sync-post:v1');
+    try {
+      const uh = String(this.keyring.getMeta().user_hash || 'local');
+      const aad = `v2|tg_sync_post|${uh}|${profileId}`;
+      const decoded = await decryptGcmJsonAuto<{
+        v: number;
+        rev: number;
+        updated_at: number;
+        wl?: Array<{ id: string; t: number; mt?: string }>;
+        wp?: Array<{ id: string; s: number; e: number; pos: number; dur: number; pct: number; c: number; t: number }>;
+      }>({
+        masterKey: syncKey,
+        envelopeB64u: envB64u,
+        aadV2: aad,
+        aadV1: '',
+        bucketSize: 1024,
+        maxInflateBytes: 512 * 1024,
+      });
+
+      let watchlistRestored = 0;
+      for (const w of decoded.wl || []) {
+        if (!w?.id) continue;
+        const cid = canonicalizeMediaId(w.id);
+        const existing = this.resolveWatchlistRecordWithAlias(cid, profileId);
+        if (!existing || Number(w.t || 0) > Number(existing.updated_at || 0)) {
+          await this.setWatchlistItem(
+            {
+              media_id: cid,
+              is_deleted: 0,
+              profile_id: profileId,
+              item: { media_type: w.mt === 'tv' ? 'tv' : 'movie' },
+            },
+            !this.serverStateSyncOptOut
+          );
+          watchlistRestored++;
+        }
+      }
+
+      let progressRestored = 0;
+      for (const p of decoded.wp || []) {
+        if (!p?.id) continue;
+        const cid = canonicalizeMediaId(p.id);
+        const existing = this.getWatchProgress(cid, p.s || 0, p.e || 0, profileId);
+        if (!existing || Number(p.t || 0) > Number(existing.updated_at || 0)) {
+          await this.saveLocalWatchProgress(
+            {
+              media_id: cid,
+              season: Number(p.s || 0),
+              episode: Number(p.e || 0),
+              position_sec: Number(p.pos || 0),
+              duration_sec: Number(p.dur || 0),
+              completed: p.c === 1,
+              profile_id: profileId,
+            },
+            true
+          );
+          progressRestored++;
+        }
+      }
+
+      if (data.message_id) {
+        await this.saveTelegramSyncPostConfig({
+          ...cfg,
+          message_id: Number(data.message_id),
+          rev: Math.max(Number(cfg.rev || 0), Number(decoded.rev || 0)),
+          format: data.format === 'document' ? 'document' : 'text',
+        });
+      }
+      return { ok: true, watchlistRestored, progressRestored };
+    } catch (decErr) {
+      return {
+        ok: false,
+        watchlistRestored: 0,
+        progressRestored: 0,
+        error: decErr instanceof Error ? decErr.message : 'DECRYPT_FAILED',
+      };
+    } finally {
+      syncKey.fill(0);
+    }
   }
 }
 

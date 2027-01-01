@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import { ed25519, x25519 } from '@noble/curves/ed25519';
 import {
   BUCKET_SIZE_CATALOG,
@@ -1759,6 +1760,76 @@ export function ensureAdminEscrowKeypair(vaultDir: string): {
   }
 }
 
+export async function decryptTelegramBackupContainerV2(
+  containerBytes: Uint8Array,
+  adminX25519Priv32: Uint8Array
+): Promise<{
+  aadText: string;
+  compressed: boolean;
+  payload: Record<string, unknown>;
+}> {
+  assertRawKeyBytes32(adminX25519Priv32, 'admin_x25519_private');
+  if (!(containerBytes instanceof Uint8Array) || containerBytes.length < 72) {
+    throw new Error('INVALID_TG_BACKUP_CONTAINER_SIZE');
+  }
+  const magic = Buffer.from(containerBytes.subarray(0, 7)).toString('latin1');
+  if (magic !== 'TPBK2\x00\x01') {
+    throw new Error('INVALID_TG_BACKUP_CONTAINER_MAGIC');
+  }
+  const compFlag = containerBytes[7];
+  if (compFlag !== 0 && compFlag !== 1) {
+    throw new Error('INVALID_TG_BACKUP_COMPRESSION_FLAG');
+  }
+  const ephPubRaw = containerBytes.subarray(8, 40);
+  const iv = containerBytes.subarray(40, 52);
+  const aadLen = new DataView(containerBytes.buffer, containerBytes.byteOffset + 52, 2).getUint16(0, false);
+  if (54 + aadLen + 16 >= containerBytes.length) {
+    throw new Error('INVALID_TG_BACKUP_AAD_BOUNDS');
+  }
+  const aadBytes = containerBytes.subarray(54, 54 + aadLen);
+  const ct = containerBytes.subarray(54 + aadLen);
+
+  const shared = computeX25519SharedSecretStrict(adminX25519Priv32, ephPubRaw);
+  const aesKeyBytes = await hkdfSha256(shared, ephPubRaw, utf8ToBytes('teleport:v2:d1-tg-backup'), 32);
+  try {
+    const aesKey = await crypto.webcrypto.subtle.importKey(
+      'raw',
+      aesKeyBytes,
+      { name: 'AES-GCM' },
+      false,
+      ['decrypt']
+    );
+    const decryptedPadded = new Uint8Array(
+      await crypto.webcrypto.subtle.decrypt(
+        { name: 'AES-GCM', iv, additionalData: aadBytes },
+        aesKey,
+        ct
+      )
+    );
+    if (decryptedPadded.length < 4) {
+      throw new Error('INVALID_TG_BACKUP_FRAME_LENGTH');
+    }
+    const compLen = new DataView(decryptedPadded.buffer, decryptedPadded.byteOffset, 4).getUint32(0, false);
+    if (4 + compLen > decryptedPadded.length) {
+      throw new Error('INVALID_TG_BACKUP_PAYLOAD_BOUNDS');
+    }
+    const frameBytes = decryptedPadded.subarray(4, 4 + compLen);
+    const jsonText =
+      compFlag === 1
+        ? gunzipSync(frameBytes).toString('utf8')
+        : Buffer.from(frameBytes).toString('utf8');
+    const payload = JSON.parse(jsonText) as Record<string, unknown>;
+    return {
+      aadText: Buffer.from(aadBytes).toString('utf8'),
+      compressed: compFlag === 1,
+      payload,
+    };
+  } finally {
+    shared.fill(0);
+    aesKeyBytes.fill(0);
+  }
+}
+
 export function loadAppKeyringBundle(
   vaultDir: string,
   serverCurrentVersion?: number
@@ -3276,9 +3347,14 @@ async function main() {
   let decision = 'approved';
   let standbyUrlsCsv = '';
   let beaconChatId = '';
+  let tgBackupChatId = '';
+  let tgBackupPubkey = '';
+  let tgBackupCron = '';
+  let tgBackupEnabled = '';
   let outFile = '';
   let inFile = '';
   let sharesCount = 3;
+  let tgBackupPrivkey = '';
   let thresholdCount = 2;
   let forceFlag = false;
   let inviteLabel = '';
@@ -3343,6 +3419,11 @@ async function main() {
     else if (a === '--decision') decision = args[++i] ?? 'approved';
     else if (a === '--standby-urls') standbyUrlsCsv = args[++i] ?? '';
     else if (a === '--beacon-chat-id') beaconChatId = args[++i] ?? '';
+    else if (a === '--chat-id') tgBackupChatId = args[++i] ?? '';
+    else if (a === '--pubkey') tgBackupPubkey = args[++i] ?? '';
+    else if (a === '--privkey') tgBackupPrivkey = args[++i] ?? '';
+    else if (a === '--cron') tgBackupCron = args[++i] ?? '';
+    else if (a === '--enabled') tgBackupEnabled = args[++i] ?? '';
     else if (a === '--out') outFile = args[++i] ?? '';
     else if (a === '--in' || a === '--shares-file') inFile = args[++i] ?? '';
     else if (a === '--shares') sharesCount = Number(args[++i] ?? 3) || 3;
@@ -3502,6 +3583,57 @@ async function main() {
         2
       )
     );
+    return;
+  }
+
+  if (sub === 'tg-backup-decrypt') {
+    if (!inFile.trim()) {
+      throw new Error('MISSING_IN_FILE: Pass --in <tp_bk_xxxx.bin>');
+    }
+    const resolvedIn = path.resolve(inFile.trim());
+    const containerBytes = new Uint8Array(fs.readFileSync(resolvedIn));
+    let privBytes: Uint8Array;
+    const rawPrivArg = tgBackupPrivkey.trim();
+    if (rawPrivArg) {
+      if (fs.existsSync(rawPrivArg)) {
+        privBytes = readLocalKey32(path.resolve(rawPrivArg), 'tg_backup_x25519_private');
+      } else {
+        privBytes = base64UrlToBytes(rawPrivArg);
+        assertRawKeyBytes32(privBytes, 'tg_backup_x25519_private');
+      }
+    } else {
+      const escrowInfo = ensureAdminEscrowKeypair(vaultDir);
+      privBytes = readLocalKey32(escrowInfo.privateKeyFile, 'admin_escrow_x25519_private');
+    }
+    try {
+      const decrypted = await decryptTelegramBackupContainerV2(containerBytes, privBytes);
+      const prettyJson = `${JSON.stringify(decrypted.payload, null, 2)}\n`;
+      if (outFile.trim()) {
+        const dest = path.resolve(outFile.trim());
+        writeFileAtomic0600(dest, prettyJson);
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              aad: decrypted.aadText,
+              compressed: decrypted.compressed,
+              schema: decrypted.payload.schema ?? null,
+              tables: decrypted.payload.tables && typeof decrypted.payload.tables === 'object'
+                ? Object.keys(decrypted.payload.tables as Record<string, unknown>)
+                : [],
+              out_file: dest,
+              bytes: Buffer.byteLength(prettyJson, 'utf8'),
+            },
+            null,
+            2
+          )
+        );
+      } else {
+        console.log(prettyJson);
+      }
+    } finally {
+      privBytes.fill(0);
+    }
     return;
   }
 
@@ -4118,6 +4250,56 @@ async function main() {
         method: 'POST',
         apiPath: '/api/v1/admin/beacon-config',
         body: { beacon_chat_id: beaconChatId },
+        adminPrivKey32: adminPriv,
+      });
+      console.log(JSON.stringify(res.data, null, 2));
+      return;
+    }
+
+    if (sub === 'tg-backup-config') {
+      const chatId = tgBackupChatId.trim() || beaconChatId.trim();
+      const explicitPub = tgBackupPubkey.trim();
+      const cronFlag = tgBackupCron.trim();
+      const enabledFlag = tgBackupEnabled.trim();
+      if (!chatId && !explicitPub && !cronFlag && !enabledFlag) {
+        const res = await signedAdminFetch({
+          workerUrl,
+          method: 'GET',
+          apiPath: '/api/v1/admin/backup/telegram-config',
+          adminPrivKey32: adminPriv,
+        });
+        console.log(JSON.stringify(res.data, null, 2));
+        return;
+      }
+      const pubKey = explicitPub || ensureAdminEscrowKeypair(vaultDir).publicKeyB64u;
+      const res = await signedAdminFetch({
+        workerUrl,
+        method: 'POST',
+        apiPath: '/api/v1/admin/backup/telegram-config',
+        body: {
+          enabled: enabledFlag ? enabledFlag !== 'false' && enabledFlag !== '0' : true,
+          cron_enabled: cronFlag === 'true' || cronFlag === '1',
+          ...(chatId ? { backup_chat_id: chatId } : {}),
+          backup_x25519_pub_b64u: pubKey,
+        },
+        adminPrivKey32: adminPriv,
+      });
+      console.log(JSON.stringify(res.data, null, 2));
+      return;
+    }
+
+    if (sub === 'tg-backup-now') {
+      const chatId = tgBackupChatId.trim() || beaconChatId.trim();
+      const explicitPub = tgBackupPubkey.trim();
+      const pubKey = explicitPub || ensureAdminEscrowKeypair(vaultDir).publicKeyB64u;
+      const res = await signedAdminFetch({
+        workerUrl,
+        method: 'POST',
+        apiPath: '/api/v1/admin/backup/telegram-now',
+        body: {
+          ...(chatId ? { backup_chat_id: chatId } : {}),
+          backup_x25519_pub_b64u: pubKey,
+        },
         adminPrivKey32: adminPriv,
       });
       console.log(JSON.stringify(res.data, null, 2));

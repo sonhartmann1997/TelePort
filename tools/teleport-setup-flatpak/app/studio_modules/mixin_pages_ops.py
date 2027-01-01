@@ -832,6 +832,49 @@ class PagesOpsMixin:
         self.d1_last_backup_row.add_suffix(b_d1_open_dir)
         grp_bkp.add(self.d1_last_backup_row)
 
+        self.tg_d1_backup_exp = Adw.ExpanderRow(
+            title=GLib.markup_escape_text("Optional: Zero-Knowledge D1-Backup auf Telegram"),
+            subtitle=GLib.markup_escape_text(
+                "Asymmetrisch (X25519) verschlüsselt, ohne Original-Dateinamen — manuell oder täglich per Cron"
+            ),
+        )
+        self.tg_d1_backup_chat_row = Adw.EntryRow(title="Privater Backup-Kanal (-100...)")
+        self.tg_d1_backup_chat_row.set_text(str(self.cfg.get("tg_d1_backup_chat_id") or ""))
+        self.tg_d1_backup_exp.add_row(self.tg_d1_backup_chat_row)
+
+        self.tg_d1_backup_cron_switch = Adw.SwitchRow(
+            title="Automatisches tägliches Backup per Cron",
+            subtitle=GLib.markup_escape_text(
+                "Nur bei Katalog-Änderung aktiv (0 D1-Reads bei Stillstand)"
+            ),
+        )
+        self.tg_d1_backup_cron_switch.set_active(bool(self.cfg.get("tg_d1_backup_cron")))
+        self.tg_d1_backup_exp.add_row(self.tg_d1_backup_cron_switch)
+
+        r_tg_bk_act = Adw.ActionRow(
+            title="Telegram Backup-Aktionen",
+            subtitle=GLib.markup_escape_text(
+                "Sendet verschlüsselte tp_bk_<hex>.bin Dateien (Worker hat nur Public Key)"
+            ),
+        )
+        tg_bk_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+        b_tg_bk_save = Gtk.Button(label="Konfiguration speichern")
+        b_tg_bk_save.set_tooltip_text("Speichert Backup-Kanal, X25519 Public Key und Cron-Option in KV")
+        b_tg_bk_save.connect("clicked", self._on_save_tg_d1_backup_config)
+        b_tg_bk_now = Gtk.Button(label="Jetzt auf Telegram sichern")
+        b_tg_bk_now.add_css_class("suggested-action")
+        b_tg_bk_now.set_tooltip_text("Erstellt sofort ein Zero-Knowledge verschlüsseltes D1-Backup auf Telegram")
+        b_tg_bk_now.connect("clicked", self._on_run_tg_d1_backup_now)
+        b_tg_bk_dec = Gtk.Button(label="Backup entschlüsseln")
+        b_tg_bk_dec.set_tooltip_text("Entschlüsselt eine heruntergeladene tp_bk_*.bin Datei offline mit dem lokalen Tresor-Schlüssel")
+        b_tg_bk_dec.connect("clicked", self._on_decrypt_tg_d1_backup)
+        tg_bk_box.append(b_tg_bk_save)
+        tg_bk_box.append(b_tg_bk_now)
+        tg_bk_box.append(b_tg_bk_dec)
+        r_tg_bk_act.add_suffix(tg_bk_box)
+        self.tg_d1_backup_exp.add_row(r_tg_bk_act)
+        grp_bkp.add(self.tg_d1_backup_exp)
+
         self.step6_diag_row = Adw.ActionRow(
             title="Diagnose &amp; Live-Server-Protokoll",
             subtitle="Prüft alle Verbindungen oder zeichnet 15 Sekunden Live-Meldungen deines Servers auf",

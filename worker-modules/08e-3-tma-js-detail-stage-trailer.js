@@ -2133,6 +2133,9 @@
             resumeDetailTrailerWithBackdropShieldClient({ restartIfEnded: false });
           }
         }
+        if (typeof syncTelePortBodyUiStateClassesClient === "function") {
+          syncTelePortBodyUiStateClassesClient();
+        }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -2173,6 +2176,9 @@
             if (document.body && document.body.classList.contains("detail-scrolled")) {
               document.body.classList.remove("detail-scrolled");
             }
+            if (typeof syncTelePortBodyUiStateClassesClient === "function") {
+              syncTelePortBodyUiStateClassesClient();
+            }
             return;
           }
           if (detailScrollZeroLockUntil > 0 && Date.now() < detailScrollZeroLockUntil && scrollEl.scrollTop > 0) {
@@ -2185,6 +2191,9 @@
           if (stickyHeader && !stickyHeader._lastVis) {
             stickyHeader._lastVis = true;
             stickyHeader.classList.add("is-visible");
+          }
+          if (typeof syncTelePortBodyUiStateClassesClient === "function") {
+            syncTelePortBodyUiStateClassesClient();
           }
         });
       }
