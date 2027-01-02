@@ -1313,6 +1313,147 @@ function tpV1IsD1WriteQuotaOrTransientError(err) {
   );
 }
 
+// 1-Round-Trip Auth + Read Batcher: batches live D1 auth/revocation check with read-only endpoint SELECTs
+// for non-guest tp1s sessions (cuts D1 round-trips in half with zero revocation staleness).
+async function tpV1ResolveAuthenticatedCallerWithBatch(
+  request,
+  env,
+  rawDb,
+  buildExtraStmts,
+  bodyObj = null
+) {
+  if (rawDb && typeof rawDb.batch === "function" && typeof buildExtraStmts === "function") {
+    const authHeader = String(request.headers.get("Authorization") || "").trim();
+    const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
+      ? authHeader.slice(7).trim()
+      : "";
+    const sessionHeader = String(
+      request.headers.get("X-Teleport-Session") || bearerToken || bodyObj?.session_token || ""
+    ).trim();
+    const reqDeviceId = String(
+      request.headers.get("X-Device-Id") ||
+        request.headers.get("X-TP-Device-Id") ||
+        bodyObj?.device_id ||
+        ""
+    ).trim();
+    if (sessionHeader) {
+      const tok = await tpV1VerifyToken(env, "tp1s", sessionHeader);
+      const isGuestPassToken = Boolean(tok && typeof tok.gp === "string" && tok.gp.trim().length > 0);
+      if (tok && tok.uh && !isGuestPassToken) {
+        const userHash = String(tok.uh);
+        const effectiveDeviceId = String(tok.did || reqDeviceId || "").trim();
+        const extraStmts = buildExtraStmts({ user_hash: userHash, device_id: effectiveDeviceId });
+        if (Array.isArray(extraStmts) && extraStmts.length > 0) {
+          const authSqlFull =
+            "SELECT u.user_hash, u.role, u.status, u.is_vip, u.started_bots_mask, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id, CASE WHEN ?2 != '' THEN EXISTS(SELECT 1 FROM device_revocations dr WHERE dr.device_id = ?2) ELSE 0 END AS device_global_revoked FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1";
+          const authSqlFallback =
+            "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1";
+          let batchRes = null;
+          try {
+            if (typeof countD1Subrequest === "function") countD1Subrequest();
+            batchRes = await rawDb.batch([
+              rawDb.prepare(authSqlFull).bind(userHash, effectiveDeviceId),
+              ...extraStmts,
+            ]);
+          } catch (err) {
+            const msg = String(err?.message || err?.cause?.message || err || "");
+            if (/no such column.*(started_bots_mask|is_vip)|no such table.*device_revocations/i.test(msg)) {
+              try {
+                if (typeof countD1Subrequest === "function") countD1Subrequest();
+                batchRes = await rawDb.batch([
+                  rawDb.prepare(authSqlFallback).bind(userHash, effectiveDeviceId),
+                  ...extraStmts,
+                ]);
+              } catch {
+                batchRes = null;
+              }
+            } else if (/no such column|no such table/i.test(msg)) {
+              batchRes = null;
+            } else {
+              throw err;
+            }
+          }
+          if (Array.isArray(batchRes) && batchRes.length === 1 + extraStmts.length) {
+            const row = Array.isArray(batchRes[0]?.results) ? batchRes[0].results[0] || null : null;
+            const isTmaBootToken = Boolean(tok.tma);
+            const headerDeviceId = String(
+              request.headers.get("X-Device-Id") || request.headers.get("X-TP-Device-Id") || ""
+            ).trim();
+            const isBoundOrHeaderDevice =
+              Boolean(tok.did) || Boolean(headerDeviceId) || !isTmaBootToken;
+            const isRowDeviceRevoked = Boolean(
+              isBoundOrHeaderDevice &&
+                effectiveDeviceId &&
+                row &&
+                row.matched_device_id &&
+                row.device_revoked_at !== null
+            );
+            if (isRowDeviceRevoked) {
+              TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: effectiveDeviceId });
+              return { caller: null, batchResults: null };
+            }
+            const hasInlineRevCheck = Boolean(row && row.device_global_revoked !== undefined);
+            const isDeviceInRevocations = Boolean(
+              effectiveDeviceId &&
+                isBoundOrHeaderDevice &&
+                (hasInlineRevCheck
+                  ? Number(row.device_global_revoked || 0) === 1
+                  : typeof tpV14IsDeviceRevoked === "function" &&
+                    (await tpV14IsDeviceRevoked(rawDb, effectiveDeviceId)))
+            );
+            if (isDeviceInRevocations) {
+              TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: effectiveDeviceId });
+              return { caller: null, batchResults: null };
+            }
+            const deviceStillValid = !row
+              ? false
+              : !tok.did
+                ? isTmaBootToken
+                : row.matched_device_id
+                  ? row.device_revoked_at === null
+                  : isTmaBootToken;
+            if (
+              row &&
+              (row.status === "active" || row.status === "shadow_quarantine") &&
+              deviceStillValid
+            ) {
+              const isVip =
+                row.status !== "shadow_quarantine" &&
+                Boolean(
+                  Number(row.is_vip || 0) === 1 || row.role === "admin" || row.role === "trusted"
+                );
+              const caller = {
+                user_hash: String(row.user_hash),
+                role: String(row.role || "member"),
+                is_vip: isVip,
+                status: String(row.status),
+                shadow_quarantine: row.status === "shadow_quarantine",
+                device_id: effectiveDeviceId,
+                device_revocation_checked: Boolean(effectiveDeviceId && isBoundOrHeaderDevice),
+                device_matched: Boolean(row.matched_device_id && row.device_revoked_at === null),
+                device_last_seen_at: Number(row.device_last_seen_at || 0),
+                delivery_tg_hash: effectiveDeviceId ? String(row.delivery_tg_hash ?? "") : undefined,
+                started_bots_mask:
+                  row.started_bots_mask !== undefined && row.started_bots_mask !== null
+                    ? row.started_bots_mask
+                    : undefined,
+                current_key_version: Number(row.current_key_version || 1),
+                min_write_key_version: Number(row.min_write_key_version || 1),
+                db_epoch_id: String(row.db_epoch_id || ""),
+                catalog_revision_id: Number(row.catalog_revision_id || 0),
+              };
+              return { caller, batchResults: batchRes.slice(1) };
+            }
+            return { caller: null, batchResults: null };
+          }
+        }
+      }
+    }
+  }
+  const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj);
+  return { caller, batchResults: null };
+}
+
 async function tpV1ResolveStatelessTp1sCaller(request, env, bodyObj = null) {
   const authHeader = String(request.headers.get("Authorization") || "").trim();
   const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
@@ -1360,7 +1501,7 @@ async function tpV1ResolveStatelessTp1sCaller(request, env, bodyObj = null) {
   };
 }
 
-async function tpV1PublishCatalogHeadToKv(env, patch = {}) {
+async function tpV1PublishCatalogHeadToKv(env, patch = {}, url = null, ctx = null) {
   try {
     const kvBinding =
       env?.MOVIE_SAVED && typeof env.MOVIE_SAVED.put === "function" ? env.MOVIE_SAVED : null;
@@ -1423,13 +1564,26 @@ async function tpV1PublishCatalogHeadToKv(env, patch = {}) {
         (globalThis.__tpV1KvHeadRamCache = new WeakMap());
       ramMap.set(kvBinding, { head: headObj, expiresAt: now + 30_000 });
     }
+    if (
+      url &&
+      typeof caches !== "undefined" &&
+      caches?.default &&
+      typeof tpV1BuildEdgeCacheKey === "function"
+    ) {
+      try {
+        const headEdgeKey = tpV1BuildEdgeCacheKey(url, "/kv-head/v1");
+        const delPromise = caches.default.delete(headEdgeKey).catch(() => false);
+        if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(delPromise);
+        else await delPromise;
+      } catch {}
+    }
     return headObj;
   } catch {
     return null;
   }
 }
 
-async function tpV1ReadCatalogHeadZeroD1(env, rawDb = null) {
+async function tpV1ReadCatalogHeadZeroD1(env, rawDb = null, url = null, ctx = null) {
   const now = Date.now();
   const kvBinding =
     env?.MOVIE_SAVED && typeof env.MOVIE_SAVED.get === "function" ? env.MOVIE_SAVED : null;
@@ -1442,6 +1596,24 @@ async function tpV1ReadCatalogHeadZeroD1(env, rawDb = null) {
     const cached = ramMap.get(kvBinding);
     if (cached && cached.expiresAt > now && cached.head) {
       return { ...cached.head, source: "ram_kv_head", d1_reads: 0 };
+    }
+    // 1b. Cloudflare Edge Cache (0 D1 reads, 0 KV reads across fresh isolates on Custom Domain)
+    const headEdgeCache =
+      url && typeof caches !== "undefined" && caches?.default && typeof tpV1BuildEdgeCacheKey === "function"
+        ? caches.default
+        : null;
+    const headEdgeKey = headEdgeCache ? tpV1BuildEdgeCacheKey(url, "/kv-head/v1") : "";
+    if (headEdgeCache && headEdgeKey) {
+      try {
+        const edgeHit = await headEdgeCache.match(headEdgeKey);
+        if (edgeHit) {
+          const edgeObj = JSON.parse(await edgeHit.text());
+          if (edgeObj && typeof edgeObj === "object") {
+            ramMap.set(kvBinding, { head: edgeObj, expiresAt: now + 30_000 });
+            return { ...edgeObj, source: "edge_kv_head", d1_reads: 0 };
+          }
+        }
+      } catch {}
     }
     // 2. Single KV read on tp_catalog_head_v1 first (50% fewer KV reads on cold isolates!)
     //    Only read tp_catalog_snapshot_v1:manifest if head key is absent; merge warm RAM manifest if available.
@@ -1484,6 +1656,23 @@ async function tpV1ReadCatalogHeadZeroD1(env, rawDb = null) {
           updated_at: Number(headObj?.updated_at || now),
         };
         ramMap.set(kvBinding, { head: merged, expiresAt: now + 30_000 });
+        if (headEdgeCache && headEdgeKey) {
+          try {
+            const putPromise = headEdgeCache
+              .put(
+                headEdgeKey,
+                new Response(JSON.stringify(merged), {
+                  status: 200,
+                  headers: {
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Cache-Control": "public, max-age=30",
+                  },
+                })
+              )
+              .catch(() => {});
+            if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(putPromise);
+          } catch {}
+        }
         return { ...merged, source: headObj ? "kv_head" : "kv_snapshot", d1_reads: 0 };
       }
     } catch {}

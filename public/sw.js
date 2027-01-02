@@ -1643,7 +1643,33 @@ self.addEventListener("fetch", (event) => {
     }
 
     // Content-gehashte immutable Build- & TMA-Assets (/assets/*): Cache-First mit strikter Content-Type-Prüfung
+    // + sofortigem Entfernen veralteter Hash-Versionen desselben Bundles (verhindert FIFO-Verdrängung aktiver Assets)
     if (url.pathname.startsWith("/assets/")) {
+      const pruneSupersededHashedAsset = async (assetUrl) => {
+        try {
+          const match = String(assetUrl?.pathname || "").match(/^(\/assets\/[a-zA-Z0-9_-]+)[.-][a-f0-9]{6,32}(\.(?:js|css|mjs))$/i);
+          if (!match) return;
+          const bundlePrefix = match[1];
+          const bundleExt = match[2].toLowerCase();
+          const currentPath = assetUrl.pathname;
+          const cache = await getSwCache(ASSET_CACHE);
+          const keys = await cache.keys();
+          const staleDeletes = [];
+          for (const k of keys) {
+            try {
+              const kUrl = new URL(k.url);
+              if (kUrl.pathname === currentPath) continue;
+              const km = kUrl.pathname.match(/^(\/assets\/[a-zA-Z0-9_-]+)[.-][a-f0-9]{6,32}(\.(?:js|css|mjs))$/i);
+              if (km && km[1] === bundlePrefix && km[2].toLowerCase() === bundleExt) {
+                staleDeletes.push(cache.delete(k).catch(() => false));
+              }
+            } catch (_uErr) {}
+          }
+          if (staleDeletes.length > 0) {
+            await Promise.all(staleDeletes);
+          }
+        } catch (_pErr) {}
+      };
       event.respondWith(
         getSwCache(ASSET_CACHE).then((cache) =>
           cache.match(req).then((cached) => {
@@ -1655,7 +1681,11 @@ self.addEventListener("fetch", (event) => {
                 isValidStaticAssetContentType(networkRes) &&
                 !parseSwCacheControl(networkRes).noStore
               ) {
-                event.waitUntil(putCapped(ASSET_CACHE, req, networkRes.clone(), MAX_ASSETS));
+                event.waitUntil(
+                  putCapped(ASSET_CACHE, req, networkRes.clone(), MAX_ASSETS).then(() =>
+                    pruneSupersededHashedAsset(url)
+                  )
+                );
               }
               return networkRes;
             }).catch(() => Response.error());

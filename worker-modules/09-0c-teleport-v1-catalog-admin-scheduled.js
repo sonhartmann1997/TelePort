@@ -26,7 +26,7 @@
     }
     const head =
       typeof tpV1ReadCatalogHeadZeroD1 === "function"
-        ? await tpV1ReadCatalogHeadZeroD1(env, rawDbForHead)
+        ? await tpV1ReadCatalogHeadZeroD1(env, rawDbForHead, url, ctx)
         : {
             db_epoch_id: String(caller.db_epoch_id || ""),
             catalog_head_rev: Number(caller.catalog_revision_id || 0),
@@ -38,12 +38,12 @@
             source: "fallback",
             d1_reads: 0,
           };
-    // Only touch D1 as cold-start prime if KV/RAM had zero revision info AND D1 is available
+    // Only touch D1 as cold-start prime if KV/RAM/Edge had zero revision info AND D1 is available
     let effectiveHead = head;
     if (effectiveHead.catalog_head_rev === 0 && effectiveHead.snapshot_rev === 0 && !rawDbForHead) {
       const coldDb = await tpV1GetReadyDb(env).catch(() => null);
       if (coldDb && typeof tpV1ReadCatalogHeadZeroD1 === "function") {
-        effectiveHead = await tpV1ReadCatalogHeadZeroD1(env, coldDb);
+        effectiveHead = await tpV1ReadCatalogHeadZeroD1(env, coldDb, url, ctx);
       }
     }
     const headRev = Math.max(
@@ -195,13 +195,11 @@
       return m;
     };
 
-    const loadKvManifestCached = async () => {
-      const nowMs = Date.now();
-      const cached = tpV1KvManifestCache.get(kvBinding);
-      if (cached && cached.expiresAt > nowMs) {
-        return cached;
-      }
-      const manifestRaw = await kvBinding.get("tp_catalog_snapshot_v1:manifest");
+    const manifestEdgeCacheKey = snapEdgeCache
+      ? tpV1BuildEdgeCacheKey(url, "/kv-snap/v1/manifest")
+      : "";
+
+    const buildManifestEntry = (manifestRaw, nowMs) => {
       if (!manifestRaw) return null;
       let manifestObj = null;
       try {
@@ -227,6 +225,47 @@
       return entry;
     };
 
+    const loadKvManifestCached = async () => {
+      const nowMs = Date.now();
+      const cached = tpV1KvManifestCache.get(kvBinding);
+      if (cached && cached.expiresAt > nowMs) {
+        return cached;
+      }
+      if (snapEdgeCache && manifestEdgeCacheKey) {
+        try {
+          const edgeManifestHit = await snapEdgeCache.match(manifestEdgeCacheKey);
+          if (edgeManifestHit) {
+            const edgeRaw = await edgeManifestHit.text();
+            const edgeEntry = buildManifestEntry(edgeRaw, nowMs);
+            if (edgeEntry) return edgeEntry;
+          }
+        } catch {}
+      }
+      const manifestRaw = await kvBinding.get("tp_catalog_snapshot_v1:manifest");
+      if (!manifestRaw) return null;
+      const entry = buildManifestEntry(manifestRaw, nowMs);
+      if (!entry) return null;
+      if (snapEdgeCache && manifestEdgeCacheKey) {
+        const putManifestPromise = snapEdgeCache
+          .put(
+            manifestEdgeCacheKey,
+            new Response(manifestRaw, {
+              status: 200,
+              headers: {
+                "Content-Type": "application/json; charset=utf-8",
+                "Cache-Control": "public, max-age=120",
+                "ETag": entry.manifestEtag,
+              },
+            })
+          )
+          .catch(() => {});
+        if (ctx && typeof ctx.waitUntil === "function") {
+          ctx.waitUntil(putManifestPromise);
+        }
+      }
+      return entry;
+    };
+
     if (partName) {
       if (!SNAP_PART_RE.test(partName)) {
         return tpV1JsonResponse(
@@ -237,23 +276,29 @@
           400
         );
       }
-      const manifestEntry = await loadKvManifestCached().catch(() => null);
-      const partRamKey =
-        manifestEntry && manifestEntry.manifestRev > 0
-          ? `${manifestEntry.manifestEpochToken}:${manifestEntry.manifestRev}:${partName}`
-          : "";
-      const partCacheKey =
-        snapEdgeCache && manifestEntry && manifestEntry.manifestRev > 0
+
+      // Optional validated rev/epoch hint from manifest-aware clients allows 0-KV-read RAM/Edge lookup
+      // even if the 120s manifest edge cache expired (misses fall through cleanly to loadKvManifestCached).
+      const rawHintRev = Number(url.searchParams.get("rev") || 0);
+      const rawHintEpoch = String(url.searchParams.get("epoch") || "").trim();
+      const hintEpochToken =
+        rawHintEpoch && /^[A-Za-z0-9_.-]{1,64}$/.test(rawHintEpoch) ? rawHintEpoch : "";
+      const hasValidPartHint =
+        Number.isSafeInteger(rawHintRev) && rawHintRev > 0 && Boolean(hintEpochToken);
+
+      const tryServePartFromCaches = async (epochToken, revNum) => {
+        if (!(revNum > 0) || !epochToken) return null;
+        const ramKey = `${epochToken}:${revNum}:${partName}`;
+        const edgeKey = snapEdgeCache
           ? tpV1BuildEdgeCacheKey(
               url,
-              `/kv-snap/v1/${encodeURIComponent(manifestEntry.manifestEpochToken)}/${manifestEntry.manifestRev}/${encodeURIComponent(partName)}`
+              `/kv-snap/v1/${encodeURIComponent(epochToken)}/${revNum}/${encodeURIComponent(partName)}`
             )
           : "";
 
-      // 1. Isolate-RAM Cache for encrypted snapshot parts (0 KV reads even on workers.dev!)
-      if (partRamKey) {
+        // 1. Isolate-RAM Cache for encrypted snapshot parts (0 KV reads even on workers.dev!)
         const partRamMap = getKvPartRamMap();
-        const ramPart = partRamMap.get(partRamKey);
+        const ramPart = partRamMap.get(ramKey);
         if (ramPart && ramPart.expiresAt > Date.now()) {
           if (ifNoneMatch && ramPart.etag && ifNoneMatch === ramPart.etag) {
             return new Response(null, {
@@ -273,38 +318,71 @@
             }),
           });
         }
-        if (ramPart) partRamMap.delete(partRamKey);
-      }
+        if (ramPart) partRamMap.delete(ramKey);
 
-      // 2. Cloudflare Edge Cache (caches.default — active on Custom Domains, zone-scoped URL)
-      if (snapEdgeCache && partCacheKey) {
-        try {
-          const edgeHit = await snapEdgeCache.match(partCacheKey);
-          if (edgeHit) {
-            const cachedEtag = String(edgeHit.headers.get("ETag") || "").trim();
-            if (ifNoneMatch && cachedEtag && ifNoneMatch === cachedEtag) {
-              try {
-                await edgeHit.body?.cancel();
-              } catch {}
-              return new Response(null, {
-                status: 304,
+        // 2. Cloudflare Edge Cache (caches.default — active on Custom Domains, zone-scoped URL)
+        if (snapEdgeCache && edgeKey) {
+          try {
+            const edgeHit = await snapEdgeCache.match(edgeKey);
+            if (edgeHit) {
+              const cachedEtag = String(edgeHit.headers.get("ETag") || "").trim();
+              if (ifNoneMatch && cachedEtag && ifNoneMatch === cachedEtag) {
+                try {
+                  await edgeHit.body?.cancel();
+                } catch {}
+                return new Response(null, {
+                  status: 304,
+                  headers: tpV1BuildHeaders(request, url, env, {
+                    "Cache-Control": "private, no-store",
+                    "ETag": cachedEtag,
+                  }),
+                });
+              }
+              return new Response(edgeHit.body, {
+                status: 200,
                 headers: tpV1BuildHeaders(request, url, env, {
+                  "Content-Type": "text/plain; charset=utf-8",
                   "Cache-Control": "private, no-store",
-                  "ETag": cachedEtag,
+                  ...(cachedEtag ? { "ETag": cachedEtag } : {}),
                 }),
               });
             }
-            return new Response(edgeHit.body, {
-              status: 200,
-              headers: tpV1BuildHeaders(request, url, env, {
-                "Content-Type": "text/plain; charset=utf-8",
-                "Cache-Control": "private, no-store",
-                ...(cachedEtag ? { "ETag": cachedEtag } : {}),
-              }),
-            });
-          }
-        } catch {}
+          } catch {}
+        }
+        return null;
+      };
+
+      if (hasValidPartHint) {
+        const hintHit = await tryServePartFromCaches(hintEpochToken, rawHintRev);
+        if (hintHit) return hintHit;
       }
+
+      const manifestEntry = await loadKvManifestCached().catch(() => null);
+      if (
+        manifestEntry &&
+        manifestEntry.manifestRev > 0 &&
+        (!hasValidPartHint ||
+          manifestEntry.manifestRev !== rawHintRev ||
+          manifestEntry.manifestEpochToken !== hintEpochToken)
+      ) {
+        const manifestCacheHit = await tryServePartFromCaches(
+          manifestEntry.manifestEpochToken,
+          manifestEntry.manifestRev
+        );
+        if (manifestCacheHit) return manifestCacheHit;
+      }
+
+      const partRamKey =
+        manifestEntry && manifestEntry.manifestRev > 0
+          ? `${manifestEntry.manifestEpochToken}:${manifestEntry.manifestRev}:${partName}`
+          : "";
+      const partCacheKey =
+        snapEdgeCache && manifestEntry && manifestEntry.manifestRev > 0
+          ? tpV1BuildEdgeCacheKey(
+              url,
+              `/kv-snap/v1/${encodeURIComponent(manifestEntry.manifestEpochToken)}/${manifestEntry.manifestRev}/${encodeURIComponent(partName)}`
+            )
+          : "";
 
       // 3. Fallback to KV read (only on double-miss)
       const partBody = await kvBinding.get(`tp_catalog_snapshot_v1:part:${partName}`);
@@ -410,20 +488,6 @@
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
-    if (!caller) {
-      return tpV1AuthRejectedResponse(request, url, env);
-    }
-    if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: "SHADOW_QUARANTINE" },
-        403
-      );
-    }
-
     const sinceRevision = tpV1ParseNonNegInt(url.searchParams.get("since_revision"), 0) ?? 0;
     const cursorRevParam =
       url.searchParams.get("cursor_rev") ??
@@ -452,6 +516,119 @@
       ? Math.min(250, Math.max(1, Math.floor(parsedLimit)))
       : 250;
 
+    const clientEpochParam = String(url.searchParams.get("db_epoch_id") || "").trim();
+    const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
+
+    const boundRev =
+      rawCursorRev > 0
+        ? Math.max(sinceRevision, rawCursorRev)
+        : sinceRevision;
+    const boundId =
+      rawCursorRev > 0 || rawCursorId
+        ? rawCursorId
+        : sinceRevision > 0
+          ? "\uffff"
+          : "";
+    const isFirstCatalogPage = sinceRevision === 0 && rawCursorRev === 0 && !rawCursorId;
+
+    // Speculatively batch [auth, catalogPage, (optional page-1 count)] into 1 D1 round-trip
+    // ONLY on true cold misses (no If-None-Match, not already at warm head, no warm RAM hit).
+    const warmHead =
+      typeof tpV1CatalogHeadCache === "object" &&
+      tpV1CatalogHeadCache &&
+      tpV1CatalogHeadCache.db_epoch_id
+        ? tpV1CatalogHeadCache
+        : null;
+    const warmRev = warmHead ? Number(warmHead.catalog_head_rev || 0) : 0;
+    const warmEpoch = warmHead ? String(warmHead.db_epoch_id || "") : "";
+    const warmCacheKey =
+      warmEpoch && warmRev > 0
+        ? tpV1BuildEdgeCacheKey(
+            url,
+            `/snap/${encodeURIComponent(warmEpoch)}/${warmRev}/${sinceRevision}/${rawCursorRev}/${encodeURIComponent(rawCursorId || "_")}/${effectiveLimit}`
+          )
+        : "";
+    const hasWarmRamHit = Boolean(warmCacheKey && tpV1GetCatalogSnapRam(warmCacheKey));
+    const warmClientOnHead = Boolean(
+      warmRev > 0 &&
+        (!clientEpochParam || clientEpochParam === warmEpoch) &&
+        ((sinceRevision >= warmRev && !rawCursorId) || rawCursorRev > warmRev)
+    );
+    const hasWarmTotalForHead = Boolean(
+      warmHead &&
+        warmHead.catalog_total > 0 &&
+        warmHead.catalog_total_rev === warmRev &&
+        warmHead.catalog_total_epoch === warmEpoch
+    );
+    const speculatePage1Count = isFirstCatalogPage && !hasWarmTotalForHead;
+
+    const edgeCache = typeof caches !== "undefined" && caches?.default ? caches.default : null;
+    const isCustomDomainEdgeCapable = Boolean(
+      edgeCache && url && url.hostname && !/\.workers\.dev$/i.test(url.hostname)
+    );
+    let preMatchedEdgeHit = null;
+    if (isCustomDomainEdgeCapable && warmCacheKey && !ifNoneMatch && !hasWarmRamHit && !warmClientOnHead) {
+      try {
+        preMatchedEdgeHit = await edgeCache.match(warmCacheKey);
+      } catch {}
+    }
+
+    let caller = null;
+    let batchedCatalogRes = null;
+    let batchedCatalogCountRow = null;
+    const canSpeculateCatalogBatch =
+      !ifNoneMatch &&
+      !hasWarmRamHit &&
+      !warmClientOnHead &&
+      !preMatchedEdgeHit &&
+      (!isCustomDomainEdgeCapable || Boolean(warmCacheKey)) &&
+      typeof tpV1ResolveAuthenticatedCallerWithBatch === "function";
+
+    if (canSpeculateCatalogBatch) {
+      const resolved = await tpV1ResolveAuthenticatedCallerWithBatch(
+        request,
+        env,
+        rawDb,
+        () => {
+          const stmts = [
+            rawDb
+              .prepare(
+                "SELECT revision_id, media_id, tmdb_id, media_type, key_version, is_deleted, deleted_at, encrypted_meta_b64u, updated_at FROM media_catalog WHERE (revision_id, media_id) > (?1, ?2) AND revision_id <= COALESCE((SELECT CASE WHEN catalog_revision_id > 0 THEN catalog_revision_id ELSE 9223372036854775807 END FROM system_meta WHERE id = 1), 9223372036854775807) ORDER BY revision_id ASC, media_id ASC LIMIT ?3"
+              )
+              .bind(boundRev, boundId, effectiveLimit),
+          ];
+          if (speculatePage1Count) {
+            stmts.push(rawDb.prepare("SELECT COUNT(1) AS c FROM media_catalog WHERE is_deleted = 0"));
+          }
+          return stmts;
+        }
+      );
+      caller = resolved.caller;
+      if (Array.isArray(resolved.batchResults) && resolved.batchResults.length >= 1) {
+        batchedCatalogRes = resolved.batchResults[0] || null;
+        if (speculatePage1Count && resolved.batchResults.length >= 2) {
+          batchedCatalogCountRow = Array.isArray(resolved.batchResults[1]?.results)
+            ? resolved.batchResults[1].results[0] || null
+            : null;
+        }
+      }
+    } else {
+      caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    }
+
+    if (!caller) {
+      return tpV1AuthRejectedResponse(request, url, env);
+    }
+    if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "SHADOW_QUARANTINE" },
+        403
+      );
+    }
+
     const headMeta = await tpV1GetCatalogHeadMeta(rawDb, caller);
     const dbEpochId = headMeta.db_epoch_id || caller.db_epoch_id || "ep_default";
     const catalogHeadRev = Number(headMeta.catalog_head_rev || 0);
@@ -465,8 +642,6 @@
     );
     const canonicalEtag = `W/"tp1-${dbEpochId}-${catalogHeadRev}-${sinceRevision}-${rawCursorRev}-${rawCursorId || "_"}-${effectiveLimit}"`;
 
-    const clientEpochParam = String(url.searchParams.get("db_epoch_id") || "").trim();
-    const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
     const normIfNoneMatch = ifNoneMatch.replace(/^W\//, "");
     const epochMismatchFromParam = Boolean(clientEpochParam && clientEpochParam !== dbEpochId);
     const epochMismatchFromEtag = Boolean(
@@ -513,10 +688,12 @@
     }
 
     // 2. Check Cloudflare Edge Cache (caches.default)
-    const edgeCache = typeof caches !== "undefined" && caches?.default ? caches.default : null;
-    if (edgeCache) {
+    if (edgeCache && !batchedCatalogRes) {
       try {
-        const edgeHit = await edgeCache.match(cacheKey);
+        const edgeHit =
+          preMatchedEdgeHit && cacheKey === warmCacheKey
+            ? preMatchedEdgeHit
+            : await edgeCache.match(cacheKey);
         if (edgeHit) {
           const cachedText = await edgeHit.text();
           const edgeEtag = edgeHit.headers.get("ETag") || canonicalEtag;
@@ -534,32 +711,47 @@
     }
 
     // 3. Covering-Index Query on idx_media_catalog_revision (revision_id, media_id, ...)
-    const boundRev =
-      rawCursorRev > 0
-        ? Math.max(sinceRevision, rawCursorRev)
-        : sinceRevision;
-    const boundId =
-      rawCursorRev > 0 || rawCursorId
-        ? rawCursorId
-        : sinceRevision > 0
-          ? "\uffff"
-          : "";
+    const hasCachedTotalForHead = Boolean(
+      typeof tpV1CatalogHeadCache === "object" &&
+        tpV1CatalogHeadCache &&
+        tpV1CatalogHeadCache.catalog_total > 0 &&
+        tpV1CatalogHeadCache.catalog_total_rev === catalogHeadRev &&
+        tpV1CatalogHeadCache.catalog_total_epoch === dbEpochId
+    );
+    const shouldBatchCountOnPage1 =
+      isFirstCatalogPage && !hasCachedTotalForHead && typeof rawDb.batch === "function";
 
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const res =
-      catalogHeadRev > 0
-        ? await rawDb
-            .prepare(
-              "SELECT revision_id, media_id, tmdb_id, media_type, key_version, is_deleted, deleted_at, encrypted_meta_b64u, updated_at FROM media_catalog WHERE (revision_id, media_id) > (?1, ?2) AND revision_id <= ?4 ORDER BY revision_id ASC, media_id ASC LIMIT ?3"
-            )
-            .bind(boundRev, boundId, effectiveLimit, catalogHeadRev)
-            .all()
-        : await rawDb
-            .prepare(
-              "SELECT revision_id, media_id, tmdb_id, media_type, key_version, is_deleted, deleted_at, encrypted_meta_b64u, updated_at FROM media_catalog WHERE (revision_id, media_id) > (?1, ?2) ORDER BY revision_id ASC, media_id ASC LIMIT ?3"
-            )
-            .bind(boundRev, boundId, effectiveLimit)
-            .all();
+    let res = batchedCatalogRes;
+    let batchedCountRow = batchedCatalogCountRow;
+    if (!res) {
+      const pageStmt =
+        catalogHeadRev > 0
+          ? rawDb
+              .prepare(
+                "SELECT revision_id, media_id, tmdb_id, media_type, key_version, is_deleted, deleted_at, encrypted_meta_b64u, updated_at FROM media_catalog WHERE (revision_id, media_id) > (?1, ?2) AND revision_id <= ?4 ORDER BY revision_id ASC, media_id ASC LIMIT ?3"
+              )
+              .bind(boundRev, boundId, effectiveLimit, catalogHeadRev)
+          : rawDb
+              .prepare(
+                "SELECT revision_id, media_id, tmdb_id, media_type, key_version, is_deleted, deleted_at, encrypted_meta_b64u, updated_at FROM media_catalog WHERE (revision_id, media_id) > (?1, ?2) ORDER BY revision_id ASC, media_id ASC LIMIT ?3"
+              )
+              .bind(boundRev, boundId, effectiveLimit);
+
+      if (shouldBatchCountOnPage1) {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const batchOut = await rawDb.batch([
+          pageStmt,
+          rawDb.prepare("SELECT COUNT(1) AS c FROM media_catalog WHERE is_deleted = 0"),
+        ]);
+        res = batchOut?.[0] || { results: [] };
+        batchedCountRow = Array.isArray(batchOut?.[1]?.results)
+          ? batchOut[1].results[0] || null
+          : null;
+      } else {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        res = await pageStmt.all();
+      }
+    }
 
     const rows = (res?.results || []).map((r) => ({
       media_id: String(r.media_id),
@@ -595,19 +787,30 @@
         };
 
     const responseEtag = hasMore ? canonicalEtag : headEtag;
-    const isFirstCatalogPage = sinceRevision === 0 && rawCursorRev === 0 && !rawCursorId;
-    const catalogTotalCount =
-      isFirstCatalogPage && typeof tpV1GetCatalogTotalCountCached === "function"
-        ? await tpV1GetCatalogTotalCountCached(rawDb, { db_epoch_id: dbEpochId, catalog_head_rev: effectiveHeadRev })
-        : Math.max(
-            0,
-            typeof tpV1CatalogHeadCache === "object" &&
-              tpV1CatalogHeadCache &&
-              tpV1CatalogHeadCache.catalog_total_rev === effectiveHeadRev &&
-              tpV1CatalogHeadCache.catalog_total_epoch === dbEpochId
-              ? Number(tpV1CatalogHeadCache.catalog_total || 0)
-              : 0
-          );
+    let catalogTotalCount = 0;
+    if (batchedCountRow && batchedCountRow.c !== undefined) {
+      catalogTotalCount = Math.max(0, Number(batchedCountRow.c || 0));
+      if (typeof tpV1CatalogHeadCache === "object" && tpV1CatalogHeadCache) {
+        tpV1CatalogHeadCache.catalog_total = catalogTotalCount;
+        tpV1CatalogHeadCache.catalog_total_rev = effectiveHeadRev;
+        tpV1CatalogHeadCache.catalog_total_epoch = dbEpochId;
+      }
+    } else if (isFirstCatalogPage && typeof tpV1GetCatalogTotalCountCached === "function") {
+      catalogTotalCount = await tpV1GetCatalogTotalCountCached(rawDb, {
+        db_epoch_id: dbEpochId,
+        catalog_head_rev: effectiveHeadRev,
+      });
+    } else {
+      catalogTotalCount = Math.max(
+        0,
+        typeof tpV1CatalogHeadCache === "object" &&
+          tpV1CatalogHeadCache &&
+          tpV1CatalogHeadCache.catalog_total_rev === effectiveHeadRev &&
+          tpV1CatalogHeadCache.catalog_total_epoch === dbEpochId
+          ? Number(tpV1CatalogHeadCache.catalog_total || 0)
+          : 0
+      );
+    }
     const snapshotPayload = {
       ok: true,
       db_epoch_id: dbEpochId,
@@ -671,16 +874,152 @@
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    // Pure in-memory parameter parsing (400 errors are still emitted only after auth succeeds)
+    const match = pathname.match(/^\/api(?:\/v1)?\/media\/([^/]+)\/sources$/);
+    let mediaId = "";
+    let mediaIdDecodeError = false;
+    try {
+      mediaId = decodeURIComponent(String(match?.[1] || "")).trim();
+    } catch {
+      mediaIdDecodeError = true;
+    }
+    const mediaIdValid = Boolean(!mediaIdDecodeError && mediaId && tpV1IsValidSafeId(mediaId));
+    const hasSeason = url.searchParams.has("season");
+    const parsedSeason = hasSeason ? tpV1ParseNonNegInt(url.searchParams.get("season"), -1) : -1;
+    const parsedEpisode = url.searchParams.has("episode")
+      ? tpV1ParseNonNegInt(url.searchParams.get("episode"), 0)
+      : 0;
+    const seasonEpisodeValid = parsedSeason !== null && parsedEpisode !== null;
+    const seasonParam = seasonEpisodeValid ? parsedSeason : -1;
+    const episodeParam = seasonEpisodeValid ? parsedEpisode : 0;
+
+    const altMediaId = mediaIdValid
+      ? mediaId.startsWith("tv_")
+        ? `s_${mediaId.slice(3)}`
+        : mediaId.startsWith("s_")
+          ? `tv_${mediaId.slice(2)}`
+          : mediaId
+      : "";
+
+    const buildSourcesStmt = () => {
+      const hasAltMediaId = Boolean(altMediaId && altMediaId !== mediaId);
+      return hasAltMediaId
+        ? rawDb
+            .prepare(
+              "SELECT media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, encrypted_sources_b64u, updated_at FROM media_sources WHERE media_id IN (?1, ?4) AND (?2 < 0 OR (season = ?2 AND (episode = ?3 OR episode = 0))) AND is_deleted = 0 ORDER BY season ASC, episode ASC"
+            )
+            .bind(mediaId, seasonParam, episodeParam, altMediaId)
+        : seasonParam >= 0 && episodeParam === 0
+          ? rawDb
+              .prepare(
+                "SELECT media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, encrypted_sources_b64u, updated_at FROM media_sources WHERE media_id = ?1 AND season = ?2 AND episode = 0 AND is_deleted = 0"
+              )
+              .bind(mediaId, seasonParam)
+          : seasonParam >= 0
+            ? rawDb
+                .prepare(
+                  "SELECT media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, encrypted_sources_b64u, updated_at FROM media_sources WHERE media_id = ?1 AND season = ?2 AND episode IN (?3, 0) AND is_deleted = 0 ORDER BY season ASC, episode ASC"
+                )
+                .bind(mediaId, seasonParam, episodeParam)
+            : rawDb
+                .prepare(
+                  "SELECT media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, encrypted_sources_b64u, updated_at FROM media_sources WHERE media_id = ?1 AND is_deleted = 0 ORDER BY season ASC, episode ASC"
+                )
+                .bind(mediaId);
+    };
+
+    const sourcesIfNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
+    const warmSourcesHead =
+      typeof tpV1CatalogHeadCache === "object" &&
+      tpV1CatalogHeadCache &&
+      tpV1CatalogHeadCache.db_epoch_id
+        ? tpV1CatalogHeadCache
+        : null;
+    const warmSourcesEpoch = warmSourcesHead ? String(warmSourcesHead.db_epoch_id || "") : "";
+    const warmSourcesRev = warmSourcesHead ? Number(warmSourcesHead.catalog_head_rev || 0) : 0;
+    const warmSourcesCacheKey =
+      mediaIdValid && seasonEpisodeValid && warmSourcesEpoch && warmSourcesRev > 0
+        ? tpV1BuildEdgeCacheKey(
+            url,
+            `/sources/v1/${encodeURIComponent(warmSourcesEpoch)}/${warmSourcesRev}/${encodeURIComponent(mediaId)}/${seasonParam}/${episodeParam}`
+          )
+        : "";
+    const hasWarmSourcesRamHit = Boolean(
+      warmSourcesCacheKey &&
+        typeof tpV1GetCatalogSnapRam === "function" &&
+        tpV1GetCatalogSnapRam(warmSourcesCacheKey)
+    );
+    const cachedStorageEmptyPre =
+      typeof tpV1GetCachedStorageChannelsEmpty === "function"
+        ? tpV1GetCachedStorageChannelsEmpty(rawDb)
+        : null;
+    const speculateStorageCheck = cachedStorageEmptyPre === null;
+
+    const sourcesEdgeCachePre =
+      typeof caches !== "undefined" && caches?.default ? caches.default : null;
+    const isSourcesEdgeCapable = Boolean(
+      sourcesEdgeCachePre && url && url.hostname && !/\.workers\.dev$/i.test(url.hostname)
+    );
+    let preMatchedSourcesEdgeHit = null;
+    if (
+      isSourcesEdgeCapable &&
+      warmSourcesCacheKey &&
+      !sourcesIfNoneMatch &&
+      !hasWarmSourcesRamHit
+    ) {
+      try {
+        preMatchedSourcesEdgeHit = await sourcesEdgeCachePre.match(warmSourcesCacheKey);
+      } catch {}
+    }
+
+    let caller = null;
+    let batchedSourcesRes = null;
+    let batchedStorageCheckRow = null;
+    let hasBatchedStorageCheck = false;
+    if (
+      mediaIdValid &&
+      seasonEpisodeValid &&
+      !sourcesIfNoneMatch &&
+      !hasWarmSourcesRamHit &&
+      !preMatchedSourcesEdgeHit &&
+      (!isSourcesEdgeCapable || Boolean(warmSourcesCacheKey)) &&
+      typeof tpV1ResolveAuthenticatedCallerWithBatch === "function"
+    ) {
+      const resolved = await tpV1ResolveAuthenticatedCallerWithBatch(
+        request,
+        env,
+        rawDb,
+        () => {
+          const stmts = [buildSourcesStmt()];
+          if (speculateStorageCheck) {
+            stmts.push(
+              rawDb.prepare(
+                "SELECT EXISTS(SELECT 1 FROM storage_channels WHERE role = 'storage' AND is_active = 1) AS has_storage"
+              )
+            );
+          }
+          return stmts;
+        }
+      );
+      caller = resolved.caller;
+      if (Array.isArray(resolved.batchResults) && resolved.batchResults.length >= 1) {
+        batchedSourcesRes = resolved.batchResults[0] || null;
+        if (speculateStorageCheck && resolved.batchResults.length >= 2) {
+          hasBatchedStorageCheck = true;
+          batchedStorageCheckRow = Array.isArray(resolved.batchResults[1]?.results)
+            ? resolved.batchResults[1].results[0] || null
+            : null;
+        }
+      }
+    } else {
+      caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    }
+
     if (!caller) {
       return tpV1AuthRejectedResponse(request, url, env);
     }
 
-    const match = pathname.match(/^\/api(?:\/v1)?\/media\/([^/]+)\/sources$/);
-    let mediaId = "";
-    try {
-      mediaId = decodeURIComponent(String(match?.[1] || "")).trim();
-    } catch {
+    if (mediaIdDecodeError) {
       return tpV1JsonResponse(
         request,
         url,
@@ -727,12 +1066,7 @@
       );
     }
 
-    const hasSeason = url.searchParams.has("season");
-    const parsedSeason = hasSeason ? tpV1ParseNonNegInt(url.searchParams.get("season"), -1) : -1;
-    const parsedEpisode = url.searchParams.has("episode")
-      ? tpV1ParseNonNegInt(url.searchParams.get("episode"), 0)
-      : 0;
-    if (parsedSeason === null || parsedEpisode === null) {
+    if (!seasonEpisodeValid) {
       return tpV1JsonResponse(
         request,
         url,
@@ -741,8 +1075,6 @@
         400
       );
     }
-    const seasonParam = parsedSeason;
-    const episodeParam = parsedEpisode;
 
     if (caller.shadow_quarantine) {
       return tpV1JsonResponse(request, url, env, {
@@ -755,12 +1087,6 @@
       });
     }
 
-    const altMediaId = mediaId.startsWith("tv_")
-      ? `s_${mediaId.slice(3)}`
-      : mediaId.startsWith("s_")
-        ? `tv_${mediaId.slice(2)}`
-        : mediaId;
-
     const sourcesEdgeCache =
       typeof caches !== "undefined" && caches?.default ? caches.default : null;
     const sourcesEpoch = String(caller.db_epoch_id || "ep_default");
@@ -769,7 +1095,6 @@
       sourcesCatalogRev > 0
         ? `W/"tp1-msrc-${sourcesEpoch}-${sourcesCatalogRev}-${mediaId}-${seasonParam}-${episodeParam}"`
         : "";
-    const sourcesIfNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
     const sourcesNormInm = sourcesIfNoneMatch.replace(/^W\//, "");
     if (
       sourcesEtag &&
@@ -794,6 +1119,15 @@
         : "";
 
     const resolveCachedStorageEmpty = async () => {
+      if (hasBatchedStorageCheck) {
+        const emptyFromBatch = Boolean(
+          batchedStorageCheckRow && Number(batchedStorageCheckRow.has_storage || 0) === 0
+        );
+        if (typeof tpV1SetCachedStorageChannelsEmpty === "function") {
+          tpV1SetCachedStorageChannelsEmpty(rawDb, emptyFromBatch);
+        }
+        return emptyFromBatch;
+      }
       let cachedEmpty =
         typeof tpV1GetCachedStorageChannelsEmpty === "function"
           ? tpV1GetCachedStorageChannelsEmpty(rawDb)
@@ -842,9 +1176,12 @@
     }
 
     // 2. Cloudflare Edge Cache (caches.default)
-    if (sourcesEdgeCache && sourcesCacheKey) {
+    if (sourcesEdgeCache && sourcesCacheKey && !batchedSourcesRes) {
       try {
-        const edgeHit = await sourcesEdgeCache.match(sourcesCacheKey);
+        const edgeHit =
+          preMatchedSourcesEdgeHit && sourcesCacheKey === warmSourcesCacheKey
+            ? preMatchedSourcesEdgeHit
+            : await sourcesEdgeCache.match(sourcesCacheKey);
         if (edgeHit) {
           const rawText = await edgeHit.text().catch(() => "");
           const cachedPayload = rawText ? JSON.parse(rawText) : null;
@@ -871,60 +1208,49 @@
       } catch {}
     }
 
-    const hasAltMediaId = Boolean(altMediaId && altMediaId !== mediaId);
-    const sourcesStmt = hasAltMediaId
-      ? rawDb
-          .prepare(
-            "SELECT media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, encrypted_sources_b64u, updated_at FROM media_sources WHERE media_id IN (?1, ?4) AND (?2 < 0 OR (season = ?2 AND (episode = ?3 OR episode = 0))) AND is_deleted = 0 ORDER BY season ASC, episode ASC"
-          )
-          .bind(mediaId, seasonParam, episodeParam, altMediaId)
-      : seasonParam >= 0 && episodeParam === 0
-        ? rawDb
-            .prepare(
-              "SELECT media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, encrypted_sources_b64u, updated_at FROM media_sources WHERE media_id = ?1 AND season = ?2 AND episode = 0 AND is_deleted = 0"
-            )
-            .bind(mediaId, seasonParam)
-        : seasonParam >= 0
-          ? rawDb
-              .prepare(
-                "SELECT media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, encrypted_sources_b64u, updated_at FROM media_sources WHERE media_id = ?1 AND season = ?2 AND episode IN (?3, 0) AND is_deleted = 0 ORDER BY season ASC, episode ASC"
-              )
-              .bind(mediaId, seasonParam, episodeParam)
-          : rawDb
-              .prepare(
-                "SELECT media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, encrypted_sources_b64u, updated_at FROM media_sources WHERE media_id = ?1 AND is_deleted = 0 ORDER BY season ASC, episode ASC"
-              )
-              .bind(mediaId);
-
     const cachedStorageEmpty =
       typeof tpV1GetCachedStorageChannelsEmpty === "function"
         ? tpV1GetCachedStorageChannelsEmpty(rawDb)
         : null;
-    let res = null;
+    let res = batchedSourcesRes;
     let storageChannelsEmpty = cachedStorageEmpty === true;
 
-    if (cachedStorageEmpty === null) {
-      try {
-        if (typeof countD1Subrequest === "function") countD1Subrequest();
-        const storageStmt = rawDb.prepare(
-          "SELECT EXISTS(SELECT 1 FROM storage_channels WHERE role = 'storage' AND is_active = 1) AS has_storage"
+    if (res) {
+      if (hasBatchedStorageCheck) {
+        storageChannelsEmpty = Boolean(
+          batchedStorageCheckRow && Number(batchedStorageCheckRow.has_storage || 0) === 0
         );
-        const batchRes = await rawDb.batch([sourcesStmt, storageStmt]);
-        res = batchRes?.[0] || { results: [] };
-        const chRow = Array.isArray(batchRes?.[1]?.results) ? batchRes[1].results[0] || null : null;
-        storageChannelsEmpty = Boolean(chRow && Number(chRow.has_storage || 0) === 0);
         if (typeof tpV1SetCachedStorageChannelsEmpty === "function") {
           tpV1SetCachedStorageChannelsEmpty(rawDb, storageChannelsEmpty);
         }
-      } catch (_batchErr) {
-        // Legacy D1 schemas without storage_channels table fall back cleanly to single sources query
-        if (typeof countD1Subrequest === "function") countD1Subrequest();
-        res = await sourcesStmt.all();
-        storageChannelsEmpty = false;
+      } else if (cachedStorageEmpty === null) {
+        storageChannelsEmpty = await resolveCachedStorageEmpty();
       }
     } else {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      res = await sourcesStmt.all();
+      const sourcesStmt = buildSourcesStmt();
+      if (cachedStorageEmpty === null) {
+        try {
+          if (typeof countD1Subrequest === "function") countD1Subrequest();
+          const storageStmt = rawDb.prepare(
+            "SELECT EXISTS(SELECT 1 FROM storage_channels WHERE role = 'storage' AND is_active = 1) AS has_storage"
+          );
+          const batchRes = await rawDb.batch([sourcesStmt, storageStmt]);
+          res = batchRes?.[0] || { results: [] };
+          const chRow = Array.isArray(batchRes?.[1]?.results) ? batchRes[1].results[0] || null : null;
+          storageChannelsEmpty = Boolean(chRow && Number(chRow.has_storage || 0) === 0);
+          if (typeof tpV1SetCachedStorageChannelsEmpty === "function") {
+            tpV1SetCachedStorageChannelsEmpty(rawDb, storageChannelsEmpty);
+          }
+        } catch (_batchErr) {
+          // Legacy D1 schemas without storage_channels table fall back cleanly to single sources query
+          if (typeof countD1Subrequest === "function") countD1Subrequest();
+          res = await sourcesStmt.all();
+          storageChannelsEmpty = false;
+        }
+      } else {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        res = await sourcesStmt.all();
+      }
     }
 
     const rows = (res?.results || []).map((r) => ({
@@ -1522,18 +1848,13 @@
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
-    if (!caller) {
-      return tpV1AuthRejectedResponse(request, url, env);
-    }
 
     const rawProfileParam = url.searchParams.get("profile_id");
-    const profileId = caller.is_guest
-      ? "guest"
-      : rawProfileParam === null || String(rawProfileParam).trim() === ""
+    const requestedProfileId =
+      rawProfileParam === null || String(rawProfileParam).trim() === ""
         ? "default"
         : String(rawProfileParam).trim();
-    if (!tpV1IsValidSafeId(profileId)) {
+    if (!tpV1IsValidSafeId(requestedProfileId)) {
       return tpV1JsonResponse(
         request,
         url,
@@ -1655,9 +1976,51 @@
       boundWlRev = sinceRevision + 1;
     }
 
-    // Beide User-State-Tabellen + profilweite head_revision_id in einem einzigen konsistenten D1-Batch-Snapshot lesen
     const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
     const normIfNoneMatch = ifNoneMatch.replace(/^W\//i, "");
+    const looksLikeUserStateEtag =
+      !hasProgCompositeCursor &&
+      !hasWlCompositeCursor &&
+      normIfNoneMatch.startsWith('"tp1-us-') &&
+      normIfNoneMatch.endsWith('"');
+
+    const headRevSql =
+      "SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2 LIMIT 1";
+    const progressSql =
+      "SELECT profile_id, media_id, season, episode, revision_id, key_version, encrypted_state_b64u, updated_at FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2 AND (revision_id, media_id, season, episode) > (?3, ?4, ?5, ?6) ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT ?7";
+    const watchlistSql =
+      "SELECT profile_id, media_id, revision_id, key_version, is_deleted, encrypted_item_b64u, updated_at FROM watchlist WHERE user_hash = ?1 AND profile_id = ?2 AND (revision_id, media_id) > (?3, ?4) ORDER BY revision_id ASC, media_id ASC LIMIT ?5";
+
+    // 1-Round-Trip Auth + User-State Batch (cuts D1 round-trips in half for both 200 & 304!)
+    const { caller, batchResults } =
+      typeof tpV1ResolveAuthenticatedCallerWithBatch === "function"
+        ? await tpV1ResolveAuthenticatedCallerWithBatch(request, env, rawDb, ({ user_hash }) =>
+            looksLikeUserStateEtag
+              ? [rawDb.prepare(headRevSql).bind(user_hash, requestedProfileId)]
+              : [
+                  rawDb
+                    .prepare(progressSql)
+                    .bind(
+                      user_hash,
+                      requestedProfileId,
+                      boundProgRev,
+                      boundProgMediaId,
+                      boundProgSeason,
+                      boundProgEpisode,
+                      queryLimit
+                    ),
+                  rawDb
+                    .prepare(watchlistSql)
+                    .bind(user_hash, requestedProfileId, boundWlRev, boundWlMediaId, queryLimit),
+                  rawDb.prepare(headRevSql).bind(user_hash, requestedProfileId),
+                ]
+          )
+        : { caller: await tpV1ResolveAuthenticatedCaller(request, env, rawDb), batchResults: null };
+    if (!caller) {
+      return tpV1AuthRejectedResponse(request, url, env);
+    }
+
+    const profileId = caller.is_guest ? "guest" : requestedProfileId;
     const userStateEtagPrefix = `"tp1-us-${caller.db_epoch_id || "ep_default"}-${profileId}-`;
     let clientEtagRev = -1;
     if (
@@ -1673,13 +2036,20 @@
     }
 
     if (clientEtagRev >= 0 && !hasProgCompositeCursor && !hasWlCompositeCursor) {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      const quickHeadRow = await rawDb
-        .prepare(
-          "SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2 LIMIT 1"
-        )
-        .bind(caller.user_hash, profileId)
-        .first();
+      let quickHeadRow = null;
+      if (
+        !caller.is_guest &&
+        looksLikeUserStateEtag &&
+        Array.isArray(batchResults) &&
+        batchResults.length === 1
+      ) {
+        quickHeadRow = Array.isArray(batchResults[0]?.results)
+          ? batchResults[0].results[0] || null
+          : null;
+      } else {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        quickHeadRow = await rawDb.prepare(headRevSql).bind(caller.user_hash, profileId).first();
+      }
       const quickHeadRev = Number(quickHeadRow?.head_revision_id || 0);
       if (quickHeadRev === clientEtagRev) {
         const fastEtag = `W/"tp1-us-${caller.db_epoch_id || "ep_default"}-${profileId}-${quickHeadRev}"`;
@@ -1693,32 +2063,33 @@
       }
     }
 
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const [progressRes, watchlistRes, headRevRes] = await rawDb.batch([
-      rawDb
-        .prepare(
-          "SELECT profile_id, media_id, season, episode, revision_id, key_version, encrypted_state_b64u, updated_at FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2 AND (revision_id, media_id, season, episode) > (?3, ?4, ?5, ?6) ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT ?7"
-        )
-        .bind(
-          caller.user_hash,
-          profileId,
-          boundProgRev,
-          boundProgMediaId,
-          boundProgSeason,
-          boundProgEpisode,
-          queryLimit
-        ),
-      rawDb
-        .prepare(
-          "SELECT profile_id, media_id, revision_id, key_version, is_deleted, encrypted_item_b64u, updated_at FROM watchlist WHERE user_hash = ?1 AND profile_id = ?2 AND (revision_id, media_id) > (?3, ?4) ORDER BY revision_id ASC, media_id ASC LIMIT ?5"
-        )
-        .bind(caller.user_hash, profileId, boundWlRev, boundWlMediaId, queryLimit),
-      rawDb
-        .prepare(
-          "SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2 LIMIT 1"
-        )
-        .bind(caller.user_hash, profileId),
-    ]);
+    const [progressRes, watchlistRes, headRevRes] =
+      !caller.is_guest &&
+      !looksLikeUserStateEtag &&
+      Array.isArray(batchResults) &&
+      batchResults.length === 3
+        ? batchResults
+        : await (async () => {
+            if (typeof countD1Subrequest === "function") countD1Subrequest();
+            const [progressRes, watchlistRes, headRevRes] = await rawDb.batch([
+              rawDb
+                .prepare(progressSql)
+                .bind(
+                  caller.user_hash,
+                  profileId,
+                  boundProgRev,
+                  boundProgMediaId,
+                  boundProgSeason,
+                  boundProgEpisode,
+                  queryLimit
+                ),
+              rawDb
+                .prepare(watchlistSql)
+                .bind(caller.user_hash, profileId, boundWlRev, boundWlMediaId, queryLimit),
+              rawDb.prepare(headRevSql).bind(caller.user_hash, profileId),
+            ]);
+            return [progressRes, watchlistRes, headRevRes];
+          })();
 
     const allProgressRows = (progressRes?.results || []).map((r) => ({
       profile_id: String(r.profile_id || "default"),
@@ -4686,10 +5057,14 @@ async function runTeleportV1ScheduledTick(event, env, ctx, prefetchedReplProbe =
     }
   }
 
-  // 1b. Budgeted VIP Availability Bot Alerts (Free-Tier safe: 1-row EXISTS probe when idle, max 6 DMs/tick with retry backoff)
+  // 1b. Budgeted VIP Availability Bot Alerts (Free-Tier safe: reuses prefetched cron probe -> 0 extra D1 reads when idle)
   if (typeof tpV20DrainDueBotVipAlerts === "function") {
     try {
-      await tpV20DrainDueBotVipAlerts(env, rawDb, replNow, 6);
+      const prefetchedHasDueAlerts =
+        prefetchedReplProbe && typeof prefetchedReplProbe.hasDueVipAlerts === "boolean"
+          ? prefetchedReplProbe.hasDueVipAlerts
+          : null;
+      await tpV20DrainDueBotVipAlerts(env, rawDb, replNow, 6, prefetchedHasDueAlerts);
     } catch (alertCronErr) {
       console.warn(
         "[tpV1Scheduled] VIP watch alerts drain skipped:",

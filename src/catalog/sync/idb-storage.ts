@@ -352,6 +352,87 @@ export class CatalogIdbStorage {
   }
 
   /**
+   * Batches watch_progress & watchlist upserts/deletes into 1 single multi-store
+   * IndexedDB transaction instead of N individual readwrite transactions per sync page.
+   */
+  public async applyUserStateBatch(
+    progressUpserts: WatchProgressRecord[],
+    progressDeletes: string[],
+    watchlistUpserts: WatchlistRecord[],
+    watchlistDeletes: string[]
+  ): Promise<void> {
+    if (
+      progressUpserts.length === 0 &&
+      progressDeletes.length === 0 &&
+      watchlistUpserts.length === 0 &&
+      watchlistDeletes.length === 0
+    ) {
+      return;
+    }
+    const db = await this.open();
+    if (!db) {
+      for (const rec of progressUpserts) {
+        this.ramProgress.set(rec.progress_key, rec);
+      }
+      for (const key of progressDeletes) {
+        this.ramProgress.delete(key);
+      }
+      for (const rec of watchlistUpserts) {
+        this.ramWatchlist.set(rec.watchlist_key, rec);
+      }
+      for (const key of watchlistDeletes) {
+        this.ramWatchlist.delete(key);
+      }
+      return;
+    }
+    const storeNames: string[] = [];
+    if (progressUpserts.length > 0 || progressDeletes.length > 0) {
+      storeNames.push(CATALOG_IDB_STORES.WATCH_PROGRESS);
+    }
+    if (watchlistUpserts.length > 0 || watchlistDeletes.length > 0) {
+      storeNames.push(CATALOG_IDB_STORES.WATCHLIST);
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = (cause?: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(new CatalogIdbError('applyUserStateBatch', cause));
+      };
+      try {
+        const tx = db.transaction(storeNames, 'readwrite');
+        if (progressUpserts.length > 0 || progressDeletes.length > 0) {
+          const pStore = tx.objectStore(CATALOG_IDB_STORES.WATCH_PROGRESS);
+          for (const rec of progressUpserts) {
+            pStore.put(rec);
+          }
+          for (const key of progressDeletes) {
+            pStore.delete(key);
+          }
+        }
+        if (watchlistUpserts.length > 0 || watchlistDeletes.length > 0) {
+          const wStore = tx.objectStore(CATALOG_IDB_STORES.WATCHLIST);
+          for (const rec of watchlistUpserts) {
+            wStore.put(rec);
+          }
+          for (const key of watchlistDeletes) {
+            wStore.delete(key);
+          }
+        }
+        tx.oncomplete = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        tx.onerror = () => fail(tx.error);
+        tx.onabort = () => fail(tx.error || new Error('TransactionAborted'));
+      } catch (err) {
+        fail(err);
+      }
+    });
+  }
+
+  /**
    * Epoch Protection: Clears ONLY the specified store (used exclusively for `media_catalog`).
    * Never touches `watch_progress` or `watchlist`.
    */

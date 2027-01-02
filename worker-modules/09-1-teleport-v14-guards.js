@@ -679,21 +679,45 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
     const needsOnboardedKvBackfill =
       tableSqlMap.has("user_devices") && !tpV14TableHasCol("user_devices", "onboarded_key_version");
 
+    const missingAlters = [];
     for (const [tbl, col, sql] of additiveAlters) {
       if (!tableSqlMap.has(tbl) || tpV14TableHasCol(tbl, col)) continue;
-      try {
-        if (typeof countD1Subrequest === "function") countD1Subrequest();
-        await rawDb.prepare(sql).run();
-      } catch (alterErr) {
-        const errMsg = String(alterErr?.message || alterErr?.cause?.message || alterErr || "");
-        if (!/duplicate column name/i.test(errMsg)) throw alterErr;
-      }
+      missingAlters.push([tbl, col, sql]);
+    }
+    const markAlterAdded = (tbl, col) => {
       let addedSet = tableColsMap.get(tbl);
       if (!addedSet) {
         addedSet = new Set();
         tableColsMap.set(tbl, addedSet);
       }
       addedSet.add(col.toLowerCase());
+    };
+    if (missingAlters.length > 0) {
+      let batchApplied = false;
+      if (typeof rawDb.batch === "function") {
+        try {
+          await tpV1RunD1BatchWithRetry(
+            rawDb,
+            missingAlters.map(([, , sql]) => rawDb.prepare(sql))
+          );
+          for (const [tbl, col] of missingAlters) markAlterAdded(tbl, col);
+          batchApplied = true;
+        } catch (_batchAlterErr) {
+          batchApplied = false;
+        }
+      }
+      if (!batchApplied) {
+        for (const [tbl, col, sql] of missingAlters) {
+          try {
+            if (typeof countD1Subrequest === "function") countD1Subrequest();
+            await rawDb.prepare(sql).run();
+          } catch (alterErr) {
+            const errMsg = String(alterErr?.message || alterErr?.cause?.message || alterErr || "");
+            if (!/duplicate column name/i.test(errMsg)) throw alterErr;
+          }
+          markAlterAdded(tbl, col);
+        }
+      }
     }
 
     if (needsOnboardedKvBackfill && tpV14TableHasCol("user_devices", "onboarded_key_version")) {
@@ -770,73 +794,46 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         }
       }
     }
+    const tailSchemaStmts = [];
     if (existingObjects.has("club_cards") && (needsCcBurnedRebuild || !existingObjects.has("idx_club_cards_paired"))) {
-      try {
-        if (typeof countD1Subrequest === "function") countD1Subrequest();
-        await rawDb
-          .prepare(
-            "UPDATE club_cards SET paired_card_id = card_id || '_fb' WHERE (paired_card_id IS NULL OR paired_card_id = '') AND card_id NOT LIKE '%\\_fb' ESCAPE '\\' AND EXISTS (SELECT 1 FROM club_cards fb WHERE fb.card_id = club_cards.card_id || '_fb' AND fb.user_hash = club_cards.user_hash)"
-          )
-          .run();
-        if (typeof countD1Subrequest === "function") countD1Subrequest();
-        await rawDb
-          .prepare(
-            "UPDATE club_cards SET paired_card_id = substr(card_id, 1, length(card_id) - 3) WHERE (paired_card_id IS NULL OR paired_card_id = '') AND card_id LIKE '%\\_fb' ESCAPE '\\' AND EXISTS (SELECT 1 FROM club_cards pr WHERE pr.card_id = substr(club_cards.card_id, 1, length(club_cards.card_id) - 3) AND pr.user_hash = club_cards.user_hash)"
-          )
-          .run();
-      } catch {}
+      tailSchemaStmts.push(
+        rawDb.prepare(
+          "UPDATE club_cards SET paired_card_id = card_id || '_fb' WHERE (paired_card_id IS NULL OR paired_card_id = '') AND card_id NOT LIKE '%\\_fb' ESCAPE '\\' AND EXISTS (SELECT 1 FROM club_cards fb WHERE fb.card_id = club_cards.card_id || '_fb' AND fb.user_hash = club_cards.user_hash)"
+        ),
+        rawDb.prepare(
+          "UPDATE club_cards SET paired_card_id = substr(card_id, 1, length(card_id) - 3) WHERE (paired_card_id IS NULL OR paired_card_id = '') AND card_id LIKE '%\\_fb' ESCAPE '\\' AND EXISTS (SELECT 1 FROM club_cards pr WHERE pr.card_id = substr(club_cards.card_id, 1, length(club_cards.card_id) - 3) AND pr.user_hash = club_cards.user_hash)"
+        )
+      );
     }
     if (existingObjects.has("club_cards") && !existingObjects.has("idx_club_cards_paired")) {
-      try {
-        if (typeof countD1Subrequest === "function") countD1Subrequest();
-        await rawDb
-          .prepare("CREATE INDEX IF NOT EXISTS idx_club_cards_paired ON club_cards (paired_card_id, user_hash)")
-          .run();
-      } catch {}
+      tailSchemaStmts.push(
+        rawDb.prepare("CREATE INDEX IF NOT EXISTS idx_club_cards_paired ON club_cards (paired_card_id, user_hash)")
+      );
     }
-
     if (!existingObjects.has("referral_invites")) {
-      try {
-        if (typeof countD1Subrequest === "function") countD1Subrequest();
-        await rawDb
-          .prepare(
-            "CREATE TABLE IF NOT EXISTS referral_invites (invite_id TEXT PRIMARY KEY,sponsor_user_hash TEXT NOT NULL,claim_token_hash_b64u TEXT NOT NULL,envelope_b64u TEXT NOT NULL,key_version INTEGER NOT NULL DEFAULT 1,label_hint TEXT NOT NULL DEFAULT '',claimed_by_user_hash TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','completed','revoked','burned')),failed_attempts INTEGER NOT NULL DEFAULT 0,expires_at_ms INTEGER NOT NULL,created_at_ms INTEGER NOT NULL,FOREIGN KEY (sponsor_user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)"
-          )
-          .run();
-      } catch {}
+      tailSchemaStmts.push(
+        rawDb.prepare(
+          "CREATE TABLE IF NOT EXISTS referral_invites (invite_id TEXT PRIMARY KEY,sponsor_user_hash TEXT NOT NULL,claim_token_hash_b64u TEXT NOT NULL,envelope_b64u TEXT NOT NULL,key_version INTEGER NOT NULL DEFAULT 1,label_hint TEXT NOT NULL DEFAULT '',claimed_by_user_hash TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','completed','revoked','burned')),failed_attempts INTEGER NOT NULL DEFAULT 0,expires_at_ms INTEGER NOT NULL,created_at_ms INTEGER NOT NULL,FOREIGN KEY (sponsor_user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)"
+        )
+      );
     }
-    const missingRefIndexStmts = [];
     if (!existingObjects.has("idx_referral_invites_sponsor")) {
-      missingRefIndexStmts.push(
+      tailSchemaStmts.push(
         rawDb.prepare(
           "CREATE INDEX IF NOT EXISTS idx_referral_invites_sponsor ON referral_invites (sponsor_user_hash, status, created_at_ms DESC)"
         )
       );
     }
     if (existingObjects.has("allowed_users") && !existingObjects.has("idx_allowed_users_invited_by")) {
-      missingRefIndexStmts.push(
+      tailSchemaStmts.push(
         rawDb.prepare(
           "CREATE INDEX IF NOT EXISTS idx_allowed_users_invited_by ON allowed_users (invited_by_user_hash)"
         )
       );
     }
-    if (missingRefIndexStmts.length > 0) {
-      try {
-        if (typeof rawDb.batch === "function") {
-          await tpV1RunD1BatchWithRetry(rawDb, missingRefIndexStmts);
-        } else {
-          for (const stmt of missingRefIndexStmts) {
-            if (typeof countD1Subrequest === "function") countD1Subrequest();
-            await stmt.run();
-          }
-        }
-      } catch {}
-    }
-
     if (existingObjects.has("schema_migrations")) {
-      try {
-        if (typeof countD1Subrequest === "function") countD1Subrequest();
-        await rawDb
+      tailSchemaStmts.push(
+        rawDb
           .prepare(
             "INSERT INTO schema_migrations (version, name, applied_at, checksum_sha256) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(version) DO UPDATE SET name = excluded.name, applied_at = excluded.applied_at, checksum_sha256 = excluded.checksum_sha256"
           )
@@ -846,8 +843,26 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
             Date.now(),
             TP_V14_ADDITIVE_SCHEMA_CHECKSUM
           )
-          .run();
-      } catch {}
+      );
+    }
+    if (tailSchemaStmts.length > 0) {
+      let tailBatchOk = false;
+      if (typeof rawDb.batch === "function") {
+        try {
+          await tpV1RunD1BatchWithRetry(rawDb, tailSchemaStmts);
+          tailBatchOk = true;
+        } catch {
+          tailBatchOk = false;
+        }
+      }
+      if (!tailBatchOk) {
+        for (const stmt of tailSchemaStmts) {
+          try {
+            if (typeof countD1Subrequest === "function") countD1Subrequest();
+            await stmt.run();
+          } catch {}
+        }
+      }
     }
 
     return { hasSlabDeliveryPk, ready: true };
@@ -2009,12 +2024,16 @@ async function tpV14HandleAdminBatchCas(request, url, env) {
 
   tpV1InvalidateCatalogHeadCache();
   if (typeof tpV1PublishCatalogHeadToKv === "function") {
-    void tpV1PublishCatalogHeadToKv(env, {
-      db_epoch_id: dbEpochId,
-      catalog_head_rev: nextRev,
-      current_key_version: Number(meta?.current_key_version || 1),
-      min_write_key_version: Number(meta?.min_write_key_version || 1),
-    }).catch(() => {});
+    void tpV1PublishCatalogHeadToKv(
+      env,
+      {
+        db_epoch_id: dbEpochId,
+        catalog_head_rev: nextRev,
+        current_key_version: Number(meta?.current_key_version || 1),
+        min_write_key_version: Number(meta?.min_write_key_version || 1),
+      },
+      url
+    ).catch(() => {});
   }
   if (slabItems.length > 0 && env?.MOVIE_SAVED && typeof env.MOVIE_SAVED.put === "function") {
     // Mirror opaque slab routing (slab_id -> channel_id + bot_api_message_id, ZERO titles/filenames)
@@ -2101,7 +2120,154 @@ async function tpV14HandleSourcesSync(request, url, env, ctx) {
   if (!rawDb) {
     return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
   }
-  const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+
+  // Parse query parameters purely in-memory first (400 errors are still emitted only after auth succeeds)
+  const sinceRevision = tpV1ParseNonNegInt(url.searchParams.get("since_revision"), 0);
+  const cursorRevParam =
+    url.searchParams.get("cursor_rev") ??
+    url.searchParams.get("cursor_revision_id") ??
+    url.searchParams.get("after_revision_id");
+  const cursorMediaIdParam =
+    url.searchParams.get("cursor_media_id") ??
+    url.searchParams.get("cursor_id") ??
+    url.searchParams.get("after_media_id");
+  const cursorSeasonParam = url.searchParams.get("cursor_season");
+  const cursorEpisodeParam = url.searchParams.get("cursor_episode");
+
+  const hasCompositeCursor =
+    (cursorRevParam !== null && String(cursorRevParam).trim() !== "") ||
+    (cursorMediaIdParam !== null && String(cursorMediaIdParam).trim() !== "");
+
+  let cursorValid = true;
+  let boundRev = 0;
+  let boundMediaId = "";
+  let boundSeason = -1;
+  let boundEpisode = -1;
+
+  if (sinceRevision !== null) {
+    if (hasCompositeCursor) {
+      const parsedCursorRev = tpV1ParseNonNegInt(cursorRevParam, 0);
+      const parsedMediaId = String(cursorMediaIdParam || "").trim();
+      const parsedSeason =
+        cursorSeasonParam !== null && String(cursorSeasonParam).trim() !== ""
+          ? tpV1ParseNonNegInt(cursorSeasonParam, 0)
+          : 0;
+      const parsedEpisode =
+        cursorEpisodeParam !== null && String(cursorEpisodeParam).trim() !== ""
+          ? tpV1ParseNonNegInt(cursorEpisodeParam, 0)
+          : 0;
+      if (
+        parsedCursorRev === null ||
+        parsedSeason === null ||
+        parsedEpisode === null ||
+        (parsedMediaId && !tpV14IsValidSafeId(parsedMediaId))
+      ) {
+        cursorValid = false;
+      } else {
+        boundRev = Math.max(sinceRevision, parsedCursorRev);
+        boundMediaId = parsedMediaId;
+        boundSeason = parsedMediaId ? parsedSeason : -1;
+        boundEpisode = parsedMediaId ? parsedEpisode : -1;
+      }
+    } else if (sinceRevision > 0) {
+      // Strictly > sinceRevision starting at (sinceRevision + 1, '', -1, -1)
+      boundRev = sinceRevision + 1;
+      boundMediaId = "";
+      boundSeason = -1;
+      boundEpisode = -1;
+    }
+  }
+
+  const rawLimitParam = url.searchParams.get("limit");
+  const parsedLimit =
+    rawLimitParam !== null && String(rawLimitParam).trim() !== "" ? Number(rawLimitParam) : 250;
+  const effectiveLimit = Number.isFinite(parsedLimit)
+    ? Math.min(250, Math.max(1, Math.floor(parsedLimit)))
+    : 250;
+  const queryLimit = effectiveLimit + 1;
+  const clientEpochParam = String(url.searchParams.get("db_epoch_id") || "").trim();
+  const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
+
+  // Speculatively batch [auth, sourcesKeysetSeek] into 1 D1 round-trip ONLY on true cold misses
+  const warmHead =
+    typeof tpV1CatalogHeadCache === "object" &&
+    tpV1CatalogHeadCache &&
+    tpV1CatalogHeadCache.db_epoch_id
+      ? tpV1CatalogHeadCache
+      : null;
+  const warmRev = warmHead ? Number(warmHead.catalog_head_rev || 0) : 0;
+  const warmEpoch = warmHead ? String(warmHead.db_epoch_id || "") : "";
+  const warmCacheKey =
+    warmEpoch && warmRev > 0
+      ? tpV1BuildEdgeCacheKey(
+          url,
+          `/srcsnap/${encodeURIComponent(warmEpoch)}/${warmRev}/${boundRev}/${encodeURIComponent(boundMediaId || "_")}/${boundSeason}/${boundEpisode}/${effectiveLimit}`
+        )
+      : "";
+  const hasWarmRamHit = Boolean(
+    warmCacheKey &&
+      typeof tpV1GetCatalogSnapRam === "function" &&
+      tpV1GetCatalogSnapRam(warmCacheKey)
+  );
+  const warmClientOnHead = Boolean(
+    warmRev > 0 &&
+      (!clientEpochParam || clientEpochParam === warmEpoch) &&
+      !hasCompositeCursor &&
+      sinceRevision !== null &&
+      sinceRevision >= warmRev
+  );
+
+  const edgeCachePre =
+    typeof caches !== "undefined" && caches?.default ? caches.default : null;
+  const isSourcesSyncEdgeCapable = Boolean(
+    edgeCachePre && url && url.hostname && !/\.workers\.dev$/i.test(url.hostname)
+  );
+  let preMatchedSourcesSyncEdgeHit = null;
+  if (
+    isSourcesSyncEdgeCapable &&
+    warmCacheKey &&
+    !ifNoneMatch &&
+    !hasWarmRamHit &&
+    !warmClientOnHead
+  ) {
+    try {
+      preMatchedSourcesSyncEdgeHit = await edgeCachePre.match(warmCacheKey);
+    } catch {}
+  }
+
+  let caller = null;
+  let batchedSourcesRes = null;
+  const canSpeculateBatch =
+    sinceRevision !== null &&
+    cursorValid &&
+    !ifNoneMatch &&
+    !hasWarmRamHit &&
+    !warmClientOnHead &&
+    !preMatchedSourcesSyncEdgeHit &&
+    (!isSourcesSyncEdgeCapable || Boolean(warmCacheKey)) &&
+    typeof tpV1ResolveAuthenticatedCallerWithBatch === "function";
+
+  if (canSpeculateBatch) {
+    const resolved = await tpV1ResolveAuthenticatedCallerWithBatch(
+      request,
+      env,
+      rawDb,
+      () => [
+        rawDb
+          .prepare(
+            "SELECT revision_id, media_id, tmdb_id, season, episode, key_version, is_deleted, deleted_at, encrypted_sources_b64u, updated_at FROM media_sources WHERE (revision_id, media_id, season, episode) > (?1, ?2, ?3, ?4) AND revision_id <= COALESCE((SELECT CASE WHEN catalog_revision_id > 0 THEN catalog_revision_id ELSE 9223372036854775807 END FROM system_meta WHERE id = 1), 9223372036854775807) ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT ?5"
+          )
+          .bind(boundRev, boundMediaId, boundSeason, boundEpisode, queryLimit),
+      ]
+    );
+    caller = resolved.caller;
+    if (Array.isArray(resolved.batchResults) && resolved.batchResults.length >= 1) {
+      batchedSourcesRes = resolved.batchResults[0] || null;
+    }
+  } else {
+    caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+  }
+
   if (!caller) {
     return tpV1AuthRejectedResponse(request, url, env);
   }
@@ -2122,76 +2288,12 @@ async function tpV14HandleSourcesSync(request, url, env, ctx) {
       items: [],
     });
   }
-
-  await tpV14EnsureAdditiveSchema(rawDb);
-
-  const sinceRevision = tpV1ParseNonNegInt(url.searchParams.get("since_revision"), 0);
   if (sinceRevision === null) {
     return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_SINCE_REVISION" }, 400);
   }
-
-  const cursorRevParam =
-    url.searchParams.get("cursor_rev") ??
-    url.searchParams.get("cursor_revision_id") ??
-    url.searchParams.get("after_revision_id");
-  const cursorMediaIdParam =
-    url.searchParams.get("cursor_media_id") ??
-    url.searchParams.get("cursor_id") ??
-    url.searchParams.get("after_media_id");
-  const cursorSeasonParam = url.searchParams.get("cursor_season");
-  const cursorEpisodeParam = url.searchParams.get("cursor_episode");
-
-  const hasCompositeCursor =
-    (cursorRevParam !== null && String(cursorRevParam).trim() !== "") ||
-    (cursorMediaIdParam !== null && String(cursorMediaIdParam).trim() !== "");
-
-  let boundRev = 0;
-  let boundMediaId = "";
-  let boundSeason = -1;
-  let boundEpisode = -1;
-
-  if (hasCompositeCursor) {
-    const parsedCursorRev = tpV1ParseNonNegInt(cursorRevParam, 0);
-    const parsedMediaId = String(cursorMediaIdParam || "").trim();
-    const parsedSeason =
-      cursorSeasonParam !== null && String(cursorSeasonParam).trim() !== ""
-        ? tpV1ParseNonNegInt(cursorSeasonParam, 0)
-        : 0;
-    const parsedEpisode =
-      cursorEpisodeParam !== null && String(cursorEpisodeParam).trim() !== ""
-        ? tpV1ParseNonNegInt(cursorEpisodeParam, 0)
-        : 0;
-    if (
-      parsedCursorRev === null ||
-      parsedSeason === null ||
-      parsedEpisode === null ||
-      (parsedMediaId && !tpV14IsValidSafeId(parsedMediaId))
-    ) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_CURSOR" }, 400);
-    }
-    boundRev = Math.max(sinceRevision, parsedCursorRev);
-    boundMediaId = parsedMediaId;
-    boundSeason = parsedMediaId ? parsedSeason : -1;
-    boundEpisode = parsedMediaId ? parsedEpisode : -1;
-  } else if (sinceRevision > 0) {
-    // Strictly > sinceRevision starting at (sinceRevision + 1, '', -1, -1)
-    boundRev = sinceRevision + 1;
-    boundMediaId = "";
-    boundSeason = -1;
-    boundEpisode = -1;
-  } else {
-    boundRev = 0;
-    boundMediaId = "";
-    boundSeason = -1;
-    boundEpisode = -1;
+  if (!cursorValid) {
+    return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_CURSOR" }, 400);
   }
-
-  const rawLimitParam = url.searchParams.get("limit");
-  const parsedLimit =
-    rawLimitParam !== null && String(rawLimitParam).trim() !== "" ? Number(rawLimitParam) : 250;
-  const effectiveLimit = Number.isFinite(parsedLimit)
-    ? Math.min(250, Math.max(1, Math.floor(parsedLimit)))
-    : 250;
 
   const headMeta = await tpV1GetCatalogHeadMeta(rawDb, caller);
   const dbEpochId = headMeta.db_epoch_id || caller.db_epoch_id || "ep_default";
@@ -2207,8 +2309,6 @@ async function tpV14HandleSourcesSync(request, url, env, ctx) {
     url,
     `/srcsnap/${encodeURIComponent(dbEpochId)}/${catalogHeadRev}/${boundRev}/${encodeURIComponent(boundMediaId || "_")}/${boundSeason}/${boundEpisode}/${effectiveLimit}`
   );
-  const clientEpochParam = String(url.searchParams.get("db_epoch_id") || "").trim();
-  const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
   const normIfNoneMatch = ifNoneMatch.replace(/^W\//, "");
   const epochMatchesClient =
     (!clientEpochParam || clientEpochParam === dbEpochId) &&
@@ -2258,9 +2358,12 @@ async function tpV14HandleSourcesSync(request, url, env, ctx) {
   // 2. Check Cloudflare Edge Cache (caches.default — 0 D1 reads across users/devices!)
   const edgeCache =
     catalogHeadRev > 0 && typeof caches !== "undefined" && caches?.default ? caches.default : null;
-  if (edgeCache) {
+  if (edgeCache && !batchedSourcesRes) {
     try {
-      const edgeHit = await edgeCache.match(sourcesCacheKey);
+      const edgeHit =
+        preMatchedSourcesSyncEdgeHit && sourcesCacheKey === warmCacheKey
+          ? preMatchedSourcesSyncEdgeHit
+          : await edgeCache.match(sourcesCacheKey);
       if (edgeHit) {
         const cachedText = await edgeHit.text();
         const edgeEtag = edgeHit.headers.get("ETag") || canonicalEtag;
@@ -2281,22 +2384,39 @@ async function tpV14HandleSourcesSync(request, url, env, ctx) {
   }
 
   // 3. Exact LIMIT + 1 SQLite Row-Value Keyset Seek on idx_media_sources_revision (0 Temp B-Tree, ~200x fewer D1 reads!)
-  const queryLimit = effectiveLimit + 1;
-  if (typeof countD1Subrequest === "function") countD1Subrequest();
-  const res =
+  // media_sources & idx_media_sources_revision are already created by ensureD1Schema; only fall back to
+  // tpV14EnsureAdditiveSchema on legacy pre-v1.4 databases if a column/table is missing.
+  const runSourcesSyncQuery = () =>
     catalogHeadRev > 0
-      ? await rawDb
+      ? rawDb
           .prepare(
             "SELECT revision_id, media_id, tmdb_id, season, episode, key_version, is_deleted, deleted_at, encrypted_sources_b64u, updated_at FROM media_sources WHERE (revision_id, media_id, season, episode) > (?1, ?2, ?3, ?4) AND revision_id <= ?5 ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT ?6"
           )
           .bind(boundRev, boundMediaId, boundSeason, boundEpisode, catalogHeadRev, queryLimit)
           .all()
-      : await rawDb
+      : rawDb
           .prepare(
             "SELECT revision_id, media_id, tmdb_id, season, episode, key_version, is_deleted, deleted_at, encrypted_sources_b64u, updated_at FROM media_sources WHERE (revision_id, media_id, season, episode) > (?1, ?2, ?3, ?4) ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT ?5"
           )
           .bind(boundRev, boundMediaId, boundSeason, boundEpisode, queryLimit)
           .all();
+
+  let res = batchedSourcesRes;
+  if (!res) {
+    try {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      res = await runSourcesSyncQuery();
+    } catch (srcQueryErr) {
+      const msg = String(srcQueryErr?.message || srcQueryErr?.cause?.message || srcQueryErr || "");
+      if (/no such column|no such table/i.test(msg)) {
+        await tpV14EnsureAdditiveSchema(rawDb);
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        res = await runSourcesSyncQuery();
+      } else {
+        throw srcQueryErr;
+      }
+    }
+  }
 
   const allRows = (res?.results || []).map((r) => ({
     media_id: String(r.media_id),

@@ -669,6 +669,7 @@ export async function testPhase1AuthAndSessionHardening(): Promise<void> {
         prepare(sql: string) {
           if (/FROM\s+device_revocations/i.test(sql)) {
             const failingStmt = {
+              _isRevocationFault: true,
               bind() {
                 return failingStmt;
               },
@@ -686,7 +687,10 @@ export async function testPhase1AuthAndSessionHardening(): Promise<void> {
           }
           return baseDb.prepare(sql);
         },
-        batch(stmts: unknown[]) {
+        async batch(stmts: Array<{ _isRevocationFault?: boolean }>) {
+          if (Array.isArray(stmts) && stmts.some((st) => st && st._isRevocationFault)) {
+            throw new Error(errMsg);
+          }
           return baseDb.batch(stmts);
         },
       });

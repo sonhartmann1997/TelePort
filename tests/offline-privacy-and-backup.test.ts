@@ -11,6 +11,8 @@ import {
   encryptGcmV2Envelope,
 } from '../src/crypto/teleport-crypto-v2';
 import { decryptTelegramBackupContainerV2 } from '../scripts/admin-ops';
+import { CatalogIdbStorage } from '../src/catalog/sync/idb-storage';
+import { CATALOG_IDB_STORES } from '../src/catalog/sync/types-and-helpers';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,9 +25,12 @@ function sha256Hex(input: string): string {
 function createSqliteD1Shim(sqlite: DatabaseSync) {
   let readCount = 0;
   let writeCount = 0;
+  let subrequestCount = 0;
   let failWrites = false;
+  let sqlLog: string[] = [];
 
   function classify(sql: string) {
+    sqlLog.push(sql);
     if (/^\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP)\b/i.test(sql)) {
       writeCount++;
       if (failWrites && !/^\s*CREATE\b/i.test(sql)) {
@@ -44,16 +49,19 @@ function createSqliteD1Shim(sqlite: DatabaseSync) {
         return makeStmt(sql, args);
       },
       async first<T = Record<string, unknown>>() {
+        subrequestCount++;
         classify(sql);
         const row = sqlite.prepare(sql).get(...(params as any[]));
         return (row ?? null) as T | null;
       },
       async all<T = Record<string, unknown>>() {
+        subrequestCount++;
         classify(sql);
         const results = sqlite.prepare(sql).all(...(params as any[])) as T[];
         return { success: true, results, meta: { changes: 0 } };
       },
       async run() {
+        subrequestCount++;
         classify(sql);
         const info = sqlite.prepare(sql).run(...(params as any[]));
         return { success: true, meta: { changes: Number(info.changes ?? 0) } };
@@ -63,11 +71,16 @@ function createSqliteD1Shim(sqlite: DatabaseSync) {
 
   return {
     getCounts() {
-      return { reads: readCount, writes: writeCount };
+      return { reads: readCount, writes: writeCount, subrequests: subrequestCount };
+    },
+    getSqlLog() {
+      return sqlLog.slice();
     },
     resetCounts() {
       readCount = 0;
       writeCount = 0;
+      subrequestCount = 0;
+      sqlLog = [];
     },
     setFailWrites(v: boolean) {
       failWrites = v;
@@ -76,6 +89,7 @@ function createSqliteD1Shim(sqlite: DatabaseSync) {
       return makeStmt(sql, []);
     },
     async batch(stmts: Array<{ _sql: string; _params: unknown[] }>) {
+      subrequestCount++;
       const out: Array<{ success: boolean; results?: unknown[]; meta?: { changes: number } }> = [];
       sqlite.exec('BEGIN IMMEDIATE');
       try {
@@ -97,6 +111,7 @@ function createSqliteD1Shim(sqlite: DatabaseSync) {
       }
     },
     async exec(sql: string) {
+      subrequestCount++;
       classify(sql);
       sqlite.exec(sql);
       return { count: 1 };
@@ -106,9 +121,17 @@ function createSqliteD1Shim(sqlite: DatabaseSync) {
 
 function createMemoryKv() {
   const store = new Map<string, string>();
+  let getCount = 0;
   return {
     store,
+    getReadCount() {
+      return getCount;
+    },
+    resetReadCount() {
+      getCount = 0;
+    },
     async get(key: string, type?: string) {
+      getCount++;
       const v = store.get(key);
       if (v === undefined) return null;
       if (type === 'json') return JSON.parse(v);
@@ -828,7 +851,520 @@ async function runSuite() {
       'CatalogSync must persist lazy sources LRU for D1-outage playback and deduplicate unchanged Telegram sync pushes'
     );
     console.log('[PASS] 6. Frontend scroll-lock, lower-zone sidebars, zero-!important, zero-reflow CW & offline LRU invariants verified');
-    console.log('ALL_OFFLINE_PRIVACY_AND_BACKUP_TESTS_PASSED (6/6)');
+
+    // -------------------------------------------------------------------------
+    // 7. Edge Cache 0-KV Snapshot Parts, Metadata-Only Profiles 304, Sync Envelopes ETag & SW Pruning
+    // -------------------------------------------------------------------------
+    const prevCaches = (globalThis as any).caches;
+    const edgeStore = new Map<string, Response>();
+    let edgeDeleteCalls = 0;
+    const mockDefaultCache = {
+      async match(req: Request | string) {
+        const k = typeof req === 'string' ? req : req.url;
+        const hit = edgeStore.get(k);
+        return hit ? hit.clone() : undefined;
+      },
+      async put(req: Request | string, res: Response) {
+        const k = typeof req === 'string' ? req : req.url;
+        edgeStore.set(k, res.clone());
+      },
+      async delete(req: Request | string) {
+        const k = typeof req === 'string' ? req : req.url;
+        edgeDeleteCalls++;
+        return edgeStore.delete(k);
+      },
+    };
+    (globalThis as any).caches = { default: mockDefaultCache };
+    try {
+      // 7a. Seed KV snapshot manifest + part, prime Edge Cache, wipe isolate RAM caches,
+      //     and prove a fresh isolate serves BOTH manifest & ?rev=&epoch= part with 0 KV reads!
+      const snapEpoch = String(
+        (sqlite.prepare('SELECT db_epoch_id FROM system_meta WHERE id = 1').get() as any)?.db_epoch_id || 'epoch_test_1'
+      );
+      const snapPartPayload = JSON.stringify({
+        schema: 1,
+        items: [{ media_id: 'm_550', envelope_b64u: 'dummy_enc_env_550' }],
+      });
+      const snapPartHash = sha256Hex(snapPartPayload);
+      const snapManifestPayload = {
+        schema: 1,
+        version: 1,
+        envelope_version: '0x02',
+        generated_at: new Date().toISOString(),
+        key_version: 1,
+        snapshot_rev: 42,
+        snapshot_revision_id: 42,
+        chunk_prefix: 'tp-snap-',
+        db_epoch_id: snapEpoch,
+        total_items: 1,
+        parts: [{ file: 'tp-snap-0001.bin', sha256: snapPartHash, items_count: 1 }],
+        chunks: [{ file: 'tp-snap-0001.bin', sha256: snapPartHash, items_count: 1 }],
+        admin_sig_b64u: await adminKp.sign(`tp_snap_v1|${snapEpoch}|42|1|tp-snap-0001.bin:${snapPartHash}`),
+      };
+      await kv.put('tp_catalog_snapshot_v1:part:tp-snap-0001.bin', snapPartPayload);
+      await kv.put('tp_catalog_snapshot_v1:manifest', JSON.stringify(snapManifestPayload));
+      (globalThis as any).__tpV1KvSnapManifestCache?.delete(kv);
+      (globalThis as any).__tpV1KvSnapPartCache?.delete(kv);
+
+      // Cold fetch primes Edge Cache (manifest + part)
+      const coldManifest = await callWorker('GET', '/api/v1/catalog/snapshot', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      assert.equal(coldManifest.status, 200, `Cold manifest failed: ${coldManifest.text}`);
+      const coldPart = await callWorker(
+        'GET',
+        `/api/v1/catalog/snapshot/tp-snap-0001.bin?rev=42&epoch=${encodeURIComponent(snapEpoch)}`,
+        { headers: { Authorization: `Bearer ${sessionToken}` } }
+      );
+      assert.equal(coldPart.status, 200, `Cold part failed: ${coldPart.text}`);
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Simulate fresh isolate: clear isolate RAM caches, reset KV read counter
+      (globalThis as any).__tpV1KvSnapManifestCache?.delete(kv);
+      (globalThis as any).__tpV1KvSnapPartCache?.delete(kv);
+      kv.resetReadCount();
+
+      const freshManifest = await callWorker('GET', '/api/v1/catalog/snapshot', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      assert.equal(freshManifest.status, 200);
+      assert.equal(kv.getReadCount(), 0, 'Fresh isolate manifest fetch must hit Edge Cache with 0 KV reads');
+
+      const freshPart = await callWorker(
+        'GET',
+        `/api/v1/catalog/snapshot/tp-snap-0001.bin?rev=42&epoch=${encodeURIComponent(snapEpoch)}`,
+        { headers: { Authorization: `Bearer ${sessionToken}` } }
+      );
+      assert.equal(freshPart.status, 200);
+      assert.equal(kv.getReadCount(), 0, 'Fresh isolate ?rev=&epoch= part fetch must hit Edge Cache with 0 KV reads');
+
+      // 7a-2. Fresh-isolate GET /api/v1/catalog/head hits Cloudflare Edge Cache (/kv-head/v1) with 0 KV reads & 0 D1 reads!
+      await kv.put(
+        'tp_catalog_head_v1',
+        JSON.stringify({
+          schema: 1,
+          db_epoch_id: snapEpoch,
+          catalog_head_rev: 42,
+          snapshot_rev: 42,
+          current_key_version: 1,
+          min_write_key_version: 1,
+          catalog_total: 1,
+          kv_snapshot_available: true,
+          updated_at: Date.now(),
+        })
+      );
+      (globalThis as any).__tpV1KvHeadRamCache?.delete(kv);
+      const coldHead = await callWorker('GET', '/api/v1/catalog/head', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      assert.equal(coldHead.status, 200, `Cold catalog head failed: ${coldHead.text}`);
+      await new Promise((r) => setTimeout(r, 10));
+      (globalThis as any).__tpV1KvHeadRamCache?.delete(kv);
+      kv.resetReadCount();
+      dbShim.resetCounts();
+      const freshHead = await callWorker('GET', '/api/v1/catalog/head', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      assert.equal(freshHead.status, 200);
+      assert.equal(freshHead.json.source, 'edge_kv_head', 'Fresh isolate /api/v1/catalog/head must hit Edge Cache');
+      assert.equal(kv.getReadCount(), 0, 'Fresh isolate /api/v1/catalog/head must execute 0 KV reads');
+      assert.equal(dbShim.getCounts().subrequests, 0, 'Fresh isolate /api/v1/catalog/head must execute 0 D1 subrequests');
+
+      // Admin delete purges /kv-snap/v1/manifest AND /kv-head/v1 from Edge Cache immediately
+      const deletesBefore = edgeDeleteCalls;
+      const snapDel = await callWorker('POST', '/api/v1/admin/catalog/snapshot', {
+        adminSign: true,
+        body: { kind: 'delete' },
+      });
+      assert.equal(snapDel.status, 200, `Admin snapshot delete failed: ${snapDel.text}`);
+      assert.ok(edgeDeleteCalls >= deletesBefore + 2, 'Admin snapshot delete must purge both manifest & head Edge Cache keys');
+
+      // 7b. GET /api/user/profiles 1-round-trip batch + metadata-only 304 vs full 200
+      sqlite.prepare(
+        `CREATE TABLE IF NOT EXISTS user_profiles (
+          user_hash TEXT NOT NULL,
+          profile_id TEXT NOT NULL,
+          key_version INTEGER NOT NULL DEFAULT 1,
+          encrypted_profile_b64u TEXT NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (user_hash, profile_id)
+        )`
+      ).run();
+      sqlite.prepare(
+        `INSERT OR REPLACE INTO user_profiles (user_hash, profile_id, key_version, encrypted_profile_b64u, updated_at)
+         VALUES (?, ?, ?, ?, ?)`
+      ).run(callerUserHash, 'kids_1', 1, 'enc_blob_payload_secret_123', 1700000100000);
+
+      dbShim.resetCounts();
+      const prof200 = await callWorker('GET', '/api/user/profiles', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      assert.equal(prof200.status, 200, `Profiles 200 failed: ${prof200.text}`);
+      assert.equal(dbShim.getCounts().subrequests, 1, 'GET /api/user/profiles 200 must use 1 batched D1 round-trip');
+      const profEtag = prof200.headers.get('etag');
+      assert.ok(profEtag && profEtag.includes('tp1-prof-'), `Expected profile ETag, got ${profEtag}`);
+      assert.equal(prof200.json.profiles.length, 1);
+      assert.equal(prof200.json.profiles[0].encrypted_profile_b64u, 'enc_blob_payload_secret_123');
+
+      dbShim.resetCounts();
+      const prof304 = await callWorker('GET', '/api/user/profiles', {
+        headers: {
+          Authorization: `Bearer ${sessionToken}`,
+          'If-None-Match': profEtag!,
+        },
+      });
+      assert.equal(prof304.status, 304, 'Matching If-None-Match on /api/user/profiles must return 304');
+      assert.equal(dbShim.getCounts().subrequests, 1, 'GET /api/user/profiles 304 must use 1 batched D1 round-trip');
+      const profileQueriesOn304 = dbShim
+        .getSqlLog()
+        .filter((q) => /FROM\s+user_profiles/i.test(q));
+      assert.ok(profileQueriesOn304.length >= 1, 'Expected metadata query on user_profiles');
+      assert.ok(
+        profileQueriesOn304.every((q) => !/encrypted_profile_b64u/i.test(q)),
+        `304 path must NOT select encrypted_profile_b64u blob: ${profileQueriesOn304.join(' | ')}`
+      );
+
+      // 7c. GET /api/v1/envelopes/self 1-round-trip batch + synchronous ETag + 304
+      dbShim.resetCounts();
+      const env200 = await callWorker('GET', '/api/v1/envelopes/self', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      assert.equal(env200.status, 200, `Envelopes self 200 failed: ${env200.text}`);
+      assert.equal(dbShim.getCounts().subrequests, 1, 'GET /api/v1/envelopes/self 200 must use 1 batched D1 round-trip');
+      const envEtag = env200.headers.get('etag');
+      assert.ok(envEtag && envEtag.startsWith('"tp-env-'), `Expected envelopes ETag, got ${envEtag}`);
+      dbShim.resetCounts();
+      const env304 = await callWorker('GET', '/api/v1/envelopes/self', {
+        headers: {
+          Authorization: `Bearer ${sessionToken}`,
+          'If-None-Match': envEtag!,
+        },
+      });
+      assert.equal(env304.status, 304, 'Matching If-None-Match on /api/v1/envelopes/self must return 304');
+      assert.equal(dbShim.getCounts().subrequests, 1, 'GET /api/v1/envelopes/self 304 must use 1 batched D1 round-trip');
+
+      // 7d. GET /api/v1/devices 1-round-trip batch + metadata-only 304 (no pubkeys selected)
+      dbShim.resetCounts();
+      const dev200 = await callWorker('GET', '/api/v1/devices', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      assert.equal(dev200.status, 200, `Devices 200 failed: ${dev200.text}`);
+      assert.equal(dbShim.getCounts().subrequests, 1, 'GET /api/v1/devices 200 must use 1 batched D1 round-trip');
+      const devEtag = dev200.headers.get('etag');
+      assert.ok(devEtag && devEtag.includes('tp1-dev-'), `Expected devices ETag, got ${devEtag}`);
+      dbShim.resetCounts();
+      const dev304 = await callWorker('GET', '/api/v1/devices', {
+        headers: {
+          Authorization: `Bearer ${sessionToken}`,
+          'If-None-Match': devEtag!,
+        },
+      });
+      assert.equal(dev304.status, 304, 'Matching If-None-Match on /api/v1/devices must return 304');
+      assert.equal(dbShim.getCounts().subrequests, 1, 'GET /api/v1/devices 304 must use 1 batched D1 round-trip');
+      const devQueriesOn304 = dbShim.getSqlLog().filter((q) => /FROM\s+user_devices\s+WHERE/i.test(q));
+      assert.ok(devQueriesOn304.length >= 1, 'Expected metadata query on user_devices');
+      assert.ok(
+        devQueriesOn304.every((q) => !/device_pubkey_b64u|enc_pub_key|enc_key_sig_b64u/i.test(q)),
+        `Devices 304 path must NOT select public-key blobs: ${devQueriesOn304.join(' | ')}`
+      );
+
+      // 7e. GET /api/user/state 1-round-trip batch (both initial 200 & ETag 304)
+      dbShim.resetCounts();
+      const st200 = await callWorker('GET', '/api/user/state?profile_id=default&since_revision=0', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      assert.equal(st200.status, 200, `User state 200 failed: ${st200.text}`);
+      assert.equal(dbShim.getCounts().subrequests, 1, 'GET /api/user/state 200 must use 1 batched D1 round-trip');
+      const stEtag = st200.headers.get('etag');
+      assert.ok(stEtag && stEtag.includes('tp1-us-'), `Expected user state ETag, got ${stEtag}`);
+      dbShim.resetCounts();
+      const st304 = await callWorker('GET', '/api/user/state?profile_id=default&since_revision=0', {
+        headers: {
+          Authorization: `Bearer ${sessionToken}`,
+          'If-None-Match': stEtag!,
+        },
+      });
+      assert.equal(st304.status, 304, 'Matching If-None-Match on /api/user/state must return 304');
+      assert.equal(dbShim.getCounts().subrequests, 1, 'GET /api/user/state 304 must use 1 batched D1 round-trip');
+
+      // 7f. Static guards for batched schema alters, combined cron VIP alert probe, ?rev=&epoch= client hint & SW hash pruning
+      const d1Src = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules/04-d1-database.js'), 'utf8');
+      const guardsSrc = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules/09-1-teleport-v14-guards.js'), 'utf8');
+      const commSrc = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules/09-2-teleport-v20-community.js'), 'utf8');
+      const swSrc = fs.readFileSync(path.join(REPO_ROOT, 'public/sw.js'), 'utf8');
+      assert.ok(
+        d1Src.includes('hasDueVipAlerts') && d1Src.includes('FROM vip_watch_alerts'),
+        'Combined cron fast probe must fold vip_watch_alerts existence check into 1 D1 query'
+      );
+      assert.ok(
+        commSrc.includes('prefetchedHasDue = null') && commSrc.includes('prefetchedHasDue === false'),
+        'VIP alert drain must respect prefetchedHasDue to save D1 subrequests on idle cron ticks'
+      );
+      assert.ok(
+        guardsSrc.includes('missingAlters.map(([, , sql]) => rawDb.prepare(sql))') &&
+          guardsSrc.includes('tailSchemaStmts'),
+        'Additive schema migration must batch missing ALTER TABLE & trailing schema statements'
+      );
+      assert.ok(
+        syncTs.includes('?rev=${encodeURIComponent(String(snapRev))}&epoch=${encodeURIComponent(snapEpochId)}'),
+        'CatalogSync must pass ?rev=&epoch= hint on KV snapshot part requests for 0-KV-read Edge hits'
+      );
+      assert.ok(
+        swSrc.includes('pruneSupersededHashedAsset') &&
+          swSrc.includes('TP_REHYDRATE_STREAM') &&
+          swSrc.includes('no-store'),
+        'Service Worker must prune superseded content-hashed assets while preserving stream rehydration & no-store shell guards'
+      );
+      console.log('[PASS] 7. 0-KV Edge Snapshot & Head, 1-Round-Trip Auth+Read Batching (State/Profiles/Devices/Envelopes), Cron VIP Probe & SW Pruning verified');
+
+      // -------------------------------------------------------------------------
+      // 8. Round 3: 1-Round-Trip Cold Batching (Catalog/Sources/LazySources/Wishes/Alerts)
+      //    + Parallel Client Decryption & Single-Transaction UserState IDB Batching
+      // -------------------------------------------------------------------------
+      sqlite.prepare('UPDATE system_meta SET catalog_revision_id = 42 WHERE id = 1').run();
+      // 8a. Cold GET /api/wishes -> 1 D1 round-trip; warm RAM hit -> 1 D1 round-trip with 0 media_wishes queries
+      sqlite.prepare(
+        `CREATE TABLE IF NOT EXISTS media_wishes (
+          wish_id TEXT PRIMARY KEY,
+          user_hash TEXT NOT NULL,
+          key_version INTEGER NOT NULL DEFAULT 1,
+          status TEXT NOT NULL DEFAULT 'open',
+          encrypted_wish_b64u TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        )`
+      ).run();
+      sqlite.prepare(
+        `INSERT OR REPLACE INTO media_wishes (wish_id, user_hash, key_version, status, encrypted_wish_b64u, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run('wish_r3_1', callerUserHash, 1, 'open', 'enc_wish_payload_1', Date.now(), Date.now());
+
+      dbShim.resetCounts();
+      const wishCold = await callWorker('GET', '/api/wishes?status=open', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      assert.equal(wishCold.status, 200, `Wishes cold failed: ${wishCold.text}`);
+      assert.equal(dbShim.getCounts().subrequests, 1, 'Cold GET /api/wishes must use 1 batched D1 round-trip');
+      assert.equal(wishCold.json.wishes.length, 1);
+
+      dbShim.resetCounts();
+      const wishWarm = await callWorker('GET', '/api/wishes?status=open', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      assert.equal(wishWarm.status, 200);
+      assert.equal(dbShim.getCounts().subrequests, 1, 'Warm GET /api/wishes must use 1 D1 round-trip');
+      assert.equal(
+        dbShim.getSqlLog().filter((q) => /FROM\s+media_wishes/i.test(q)).length,
+        0,
+        'Warm RAM hit on GET /api/wishes must execute 0 media_wishes queries'
+      );
+
+      // 8b. Cold GET /api/media/:media_id/sources -> 1 D1 round-trip; warm RAM & 304 -> 0 media_sources queries
+      sqlite.prepare(
+        `INSERT OR REPLACE INTO media_sources (media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, deleted_at, encrypted_sources_b64u, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`
+      ).run('m_550', 550, 0, 0, 42, 1, 'enc_sources_payload_550', Date.now());
+      dbShim.resetCounts();
+      const lazyCold = await callWorker('GET', '/api/media/m_550/sources?season=0&episode=0', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      assert.equal(lazyCold.status, 200, `Lazy sources cold failed: ${lazyCold.text}`);
+      assert.equal(
+        dbShim.getCounts().subrequests,
+        1,
+        'Cold GET /api/media/:id/sources must use 1 batched D1 round-trip'
+      );
+      const lazyEtag = lazyCold.headers.get('etag');
+      assert.ok(lazyEtag && lazyEtag.includes('tp1-msrc-'), `Expected lazy sources ETag, got ${lazyEtag}`);
+
+      dbShim.resetCounts();
+      const lazy304 = await callWorker('GET', '/api/media/m_550/sources?season=0&episode=0', {
+        headers: {
+          Authorization: `Bearer ${sessionToken}`,
+          'If-None-Match': lazyEtag!,
+        },
+      });
+      assert.equal(lazy304.status, 304, 'Matching If-None-Match on lazy sources must return 304');
+      assert.equal(dbShim.getCounts().subrequests, 1, '304 lazy sources must use 1 D1 round-trip');
+      assert.equal(
+        dbShim.getSqlLog().filter((q) => /FROM\s+media_sources/i.test(q)).length,
+        0,
+        '304 lazy sources must execute 0 media_sources queries'
+      );
+
+      // 8c. Cold GET /api/v1/sources/sync -> 1 D1 round-trip and 0 D1 writes (no unconditional DDL!)
+      dbShim.resetCounts();
+      const srcSyncCold = await callWorker('GET', '/api/v1/sources/sync?since_revision=0&limit=50', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      assert.equal(srcSyncCold.status, 200, `Sources sync cold failed: ${srcSyncCold.text}`);
+      assert.equal(
+        dbShim.getCounts().subrequests,
+        1,
+        'Cold GET /api/v1/sources/sync must use 1 batched D1 round-trip'
+      );
+      assert.equal(
+        dbShim.getCounts().writes,
+        0,
+        'Cold GET /api/v1/sources/sync must execute 0 D1 writes (no unconditional additive DDL)'
+      );
+      const srcSyncEtag = srcSyncCold.headers.get('etag');
+      assert.ok(srcSyncEtag && srcSyncEtag.includes('tp1-src-'), `Expected sources sync ETag, got ${srcSyncEtag}`);
+      dbShim.resetCounts();
+      const srcSync304 = await callWorker('GET', '/api/v1/sources/sync?since_revision=0&limit=50', {
+        headers: {
+          Authorization: `Bearer ${sessionToken}`,
+          'If-None-Match': srcSyncEtag!,
+        },
+      });
+      assert.equal(srcSync304.status, 304, 'Matching If-None-Match on /api/v1/sources/sync must return 304');
+      assert.equal(
+        dbShim.getSqlLog().filter((q) => /FROM\s+media_sources/i.test(q)).length,
+        0,
+        '304 /api/v1/sources/sync must execute 0 media_sources queries'
+      );
+
+      // 8d. Cold GET /api/v1/catalog/sync -> 1 D1 round-trip; 304 -> 0 media_catalog queries
+      dbShim.resetCounts();
+      const catSyncCold = await callWorker('GET', '/api/v1/catalog/sync?since_revision=0&limit=25', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      assert.equal(catSyncCold.status, 200, `Catalog sync cold failed: ${catSyncCold.text}`);
+      assert.equal(
+        dbShim.getCounts().subrequests,
+        1,
+        'Cold GET /api/v1/catalog/sync must use 1 batched D1 round-trip'
+      );
+      const catSyncEtag = catSyncCold.headers.get('etag');
+      assert.ok(catSyncEtag && catSyncEtag.includes('tp1-'), `Expected catalog sync ETag, got ${catSyncEtag}`);
+      dbShim.resetCounts();
+      const catSync304 = await callWorker('GET', '/api/v1/catalog/sync?since_revision=0&limit=25', {
+        headers: {
+          Authorization: `Bearer ${sessionToken}`,
+          'If-None-Match': catSyncEtag!,
+        },
+      });
+      assert.equal(catSync304.status, 304, 'Matching If-None-Match on /api/v1/catalog/sync must return 304');
+      assert.equal(
+        dbShim.getSqlLog().filter((q) => /FROM\s+media_catalog/i.test(q)).length,
+        0,
+        '304 /api/v1/catalog/sync must execute 0 media_catalog queries'
+      );
+
+      // 8e. Cold GET /api/v1/alerts -> 1 D1 round-trip; 304 -> 1 D1 round-trip with 0 vip_watch_alerts queries
+      sqlite.prepare(
+        `CREATE TABLE IF NOT EXISTS vip_watch_alerts (
+          user_hash TEXT NOT NULL,
+          media_id TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'watching',
+          notify_bot INTEGER NOT NULL DEFAULT 1,
+          notify_app INTEGER NOT NULL DEFAULT 1,
+          created_at INTEGER NOT NULL,
+          available_at INTEGER NOT NULL DEFAULT 0,
+          bot_notified_at INTEGER NOT NULL DEFAULT 0,
+          app_acked_at INTEGER NOT NULL DEFAULT 0,
+          next_attempt_at INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (user_hash, media_id)
+        )`
+      ).run();
+      sqlite.prepare(
+        `INSERT OR REPLACE INTO vip_watch_alerts (user_hash, media_id, status, notify_bot, notify_app, created_at)
+         VALUES (?, ?, ?, 1, 1, ?)`
+      ).run(callerUserHash, 'm_550', 'watching', Date.now());
+
+      dbShim.resetCounts();
+      const alertsCold = await callWorker('GET', '/api/v1/alerts', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      assert.equal(alertsCold.status, 200, `Alerts cold failed: ${alertsCold.text}`);
+      assert.equal(
+        dbShim.getCounts().subrequests,
+        1,
+        'Cold GET /api/v1/alerts must use 1 batched D1 round-trip'
+      );
+      const alertsEtag = alertsCold.headers.get('etag');
+      assert.ok(alertsEtag && alertsEtag.includes('tp1-alerts-'), `Expected alerts ETag, got ${alertsEtag}`);
+      dbShim.resetCounts();
+      const alerts304 = await callWorker('GET', '/api/v1/alerts', {
+        headers: {
+          Authorization: `Bearer ${sessionToken}`,
+          'If-None-Match': alertsEtag!,
+        },
+      });
+      assert.equal(alerts304.status, 304, 'Matching If-None-Match on /api/v1/alerts must return 304');
+      assert.equal(dbShim.getCounts().subrequests, 1, 'Warm 304 GET /api/v1/alerts must use 1 D1 round-trip');
+      assert.equal(
+        dbShim.getSqlLog().filter((q) => /FROM\s+vip_watch_alerts/i.test(q)).length,
+        0,
+        'Warm RAM hit on GET /api/v1/alerts must execute 0 vip_watch_alerts queries'
+      );
+
+      // 8f. CatalogIdbStorage.applyUserStateBatch atomic batching & parallel decryption chunk guards
+      const idbStorage = new CatalogIdbStorage();
+      await idbStorage.applyUserStateBatch(
+        [
+          {
+            progress_key: 'default:m_550:0:0',
+            profile_id: 'default',
+            media_id: 'm_550',
+            season: 0,
+            episode: 0,
+            revision_id: 2,
+            key_version: 1,
+            updated_at: 1700000002000,
+            state: { position_sec: 120, duration_sec: 6000, completed: false, updated_at: 1700000002000 },
+            dirty: false,
+            idempotency_key: '',
+          },
+          {
+            progress_key: 'default:s_999:1:1',
+            profile_id: 'default',
+            media_id: 's_999',
+            season: 1,
+            episode: 1,
+            revision_id: 1,
+            key_version: 1,
+            updated_at: 1700000001000,
+            state: { position_sec: 50, duration_sec: 2400, completed: false, updated_at: 1700000001000 },
+            dirty: false,
+            idempotency_key: '',
+          },
+        ],
+        [],
+        [
+          {
+            watchlist_key: 'default:m_550',
+            profile_id: 'default',
+            media_id: 'm_550',
+            revision_id: 2,
+            key_version: 1,
+            is_deleted: 0,
+            updated_at: 1700000002000,
+            item: { title: 'Fight Club', media_type: 'movie', added_at: 1700000002000, updated_at: 1700000002000 },
+            dirty: false,
+            idempotency_key: '',
+          },
+        ],
+        []
+      );
+      await idbStorage.applyUserStateBatch([], ['default:s_999:1:1'], [], []);
+      const allProg = await idbStorage.getAll<any>(CATALOG_IDB_STORES.WATCH_PROGRESS);
+      const allWl = await idbStorage.getAll<any>(CATALOG_IDB_STORES.WATCHLIST);
+      assert.equal(allProg.length, 1);
+      assert.equal(allProg[0].progress_key, 'default:m_550:0:0');
+      assert.equal(allWl.length, 1);
+      assert.equal(allWl[0].watchlist_key, 'default:m_550');
+      assert.ok(
+        syncTs.includes('CATALOG_DECRYPT_CHUNK_SIZE = 16') &&
+          syncTs.includes('USER_STATE_DECRYPT_CHUNK_SIZE = 16') &&
+          syncTs.includes('applyUserStateBatch('),
+        'CatalogSync must use bounded parallel micro-batch decryption and single-transaction applyUserStateBatch'
+      );
+      console.log('[PASS] 8. 1-Round-Trip Cold Batching (Catalog/Sources/LazySources/Wishes/Alerts), 0-DDL Sources Sync & Parallel Client Decrypt/IDB Batching verified');
+      console.log('ALL_OFFLINE_PRIVACY_AND_BACKUP_TESTS_PASSED (8/8)');
+    } finally {
+      (globalThis as any).caches = prevCaches;
+    }
   } finally {
     globalThis.fetch = originalFetch;
     base64UrlToBytes('AA'); // keep import live

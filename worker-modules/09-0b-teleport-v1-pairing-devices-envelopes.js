@@ -304,45 +304,81 @@
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
+    const normIfNoneMatch = ifNoneMatch.replace(/^W\//i, "");
+    const devicesMetaSql =
+      "SELECT device_id, platform, device_name, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at FROM user_devices WHERE user_hash = ?1";
+    const devicesFullSql =
+      "SELECT device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at FROM user_devices WHERE user_hash = ?1";
+    const { caller, batchResults } =
+      typeof tpV1ResolveAuthenticatedCallerWithBatch === "function"
+        ? await tpV1ResolveAuthenticatedCallerWithBatch(request, env, rawDb, ({ user_hash }) => [
+            rawDb.prepare(ifNoneMatch ? devicesMetaSql : devicesFullSql).bind(user_hash),
+          ])
+        : { caller: await tpV1ResolveAuthenticatedCaller(request, env, rawDb), batchResults: null };
     if (!caller) {
       return tpV1AuthRejectedResponse(request, url, env);
     }
     if (caller.is_guest) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_ACCESS_FORBIDDEN" }, 403);
     }
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const res = await rawDb
-      .prepare(
-        "SELECT device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at FROM user_devices WHERE user_hash = ?1"
-      )
-      .bind(caller.user_hash)
-      .all();
-    const devices = (Array.isArray(res?.results) ? res.results : []).slice().sort(
-      (a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0)
-    );
-    const thirtyDaysAgo = Date.now() - TP_V1_THIRTY_DAYS_MS;
-    const recentRevocations = devices.filter(
-      (d) =>
-        d.revoked_at !== null &&
-        Number(d.revoked_at) > thirtyDaysAgo &&
-        Number(d.revoked_by_admin || 0) === 0
-    ).length;
-    const devSig = devices
-      .map(
+    const computeDevicesMeta = (rows) => {
+      const sorted = (Array.isArray(rows) ? rows : []).slice().sort(
+        (a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0)
+      );
+      const thirtyDaysAgo = Date.now() - TP_V1_THIRTY_DAYS_MS;
+      const recentRevocations = sorted.filter(
         (d) =>
-          `${d.device_id}:${d.platform}:${d.device_name}:${d.device_tier}:${d.revoked_at ?? ""}:${d.revoked_by_admin ?? 0}:${d.last_seen_at ?? 0}`
-      )
-      .join("|");
-    const devHash =
-      typeof computeLightweightEtag === "function"
-        ? computeLightweightEtag(`${caller.user_hash}|${recentRevocations}|${devSig}`)
-            .replace(/^W\//i, "")
-            .replace(/^"|"$/g, "")
-        : `${devices.length}-${recentRevocations}`;
-    const devEtag = `W/"tp1-dev-${devHash}"`;
-    const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
-    const normIfNoneMatch = ifNoneMatch.replace(/^W\//i, "");
+          d.revoked_at !== null &&
+          Number(d.revoked_at) > thirtyDaysAgo &&
+          Number(d.revoked_by_admin || 0) === 0
+      ).length;
+      const devSig = sorted
+        .map(
+          (d) =>
+            `${d.device_id}:${d.platform}:${d.device_name}:${d.device_tier}:${d.revoked_at ?? ""}:${d.revoked_by_admin ?? 0}:${d.last_seen_at ?? 0}`
+        )
+        .join("|");
+      const devHash =
+        typeof computeLightweightEtag === "function"
+          ? computeLightweightEtag(`${caller.user_hash}|${recentRevocations}|${devSig}`)
+              .replace(/^W\//i, "")
+              .replace(/^"|"$/g, "")
+          : `${sorted.length}-${recentRevocations}`;
+      return {
+        devices: sorted,
+        recentRevocations,
+        devEtag: `W/"tp1-dev-${devHash}"`,
+      };
+    };
+
+    if (ifNoneMatch) {
+      let metaRows = Array.isArray(batchResults?.[0]?.results) ? batchResults[0].results : null;
+      if (!metaRows) {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const metaRes = await rawDb.prepare(devicesMetaSql).bind(caller.user_hash).all();
+        metaRows = Array.isArray(metaRes?.results) ? metaRes.results : [];
+      }
+      const { devEtag: metaEtag } = computeDevicesMeta(metaRows);
+      if (ifNoneMatch === metaEtag || normIfNoneMatch === metaEtag.replace(/^W\//i, "")) {
+        return new Response(null, {
+          status: 304,
+          headers: tpV1BuildHeaders(request, url, env, {
+            "Cache-Control": "private, no-store",
+            "ETag": metaEtag,
+          }),
+        });
+      }
+    }
+
+    let fullRows =
+      !ifNoneMatch && Array.isArray(batchResults?.[0]?.results) ? batchResults[0].results : null;
+    if (!fullRows) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const res = await rawDb.prepare(devicesFullSql).bind(caller.user_hash).all();
+      fullRows = Array.isArray(res?.results) ? res.results : [];
+    }
+    const { devices, recentRevocations, devEtag } = computeDevicesMeta(fullRows);
     if (
       ifNoneMatch &&
       (ifNoneMatch === devEtag || normIfNoneMatch === devEtag.replace(/^W\//i, ""))
@@ -566,7 +602,32 @@
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    const hintDeviceId = String(
+      request.headers.get("X-Device-Id") ||
+        request.headers.get("X-TP-Device-Id") ||
+        url.searchParams.get("device_id") ||
+        ""
+    ).trim();
+    const envSql =
+      "SELECT device_id, key_version, status, wrapped_app_key_b64u, updated_at FROM key_envelopes WHERE user_hash = ?1 AND (device_id = ?2 OR device_id = '*') AND status = 'active'";
+    const devSql =
+      "SELECT wrapped_user_key_b64u, reg_mac_b64u, revoked_at FROM user_devices WHERE user_hash = ?1 AND device_id = ?2";
+    const { caller, batchResults } =
+      typeof tpV1ResolveAuthenticatedCallerWithBatch === "function"
+        ? await tpV1ResolveAuthenticatedCallerWithBatch(
+            request,
+            env,
+            rawDb,
+            ({ user_hash, device_id }) => {
+              const effDid = String(device_id || hintDeviceId || "*").trim();
+              const stmts = [rawDb.prepare(envSql).bind(user_hash, effDid)];
+              if (effDid && effDid !== "*") {
+                stmts.push(rawDb.prepare(devSql).bind(user_hash, effDid));
+              }
+              return stmts;
+            }
+          )
+        : { caller: await tpV1ResolveAuthenticatedCaller(request, env, rawDb), batchResults: null };
     if (!caller) {
       return tpV1AuthRejectedResponse(request, url, env);
     }
@@ -602,50 +663,81 @@
       );
     }
 
-    const envStmt = rawDb
-      .prepare(
-        "SELECT device_id, key_version, status, wrapped_app_key_b64u, updated_at FROM key_envelopes WHERE user_hash = ?1 AND (device_id = ?2 OR device_id = '*') AND status = 'active'"
-      )
-      .bind(caller.user_hash, deviceId);
-
     let rawEnvRows = [];
     let wrappedUserKey = "";
     let deviceRegistered = false;
     let deviceHasRegMac = false;
-    if (deviceId && deviceId !== "*") {
-      if (typeof tpV14EnsureAdditiveSchema === "function") {
-        await tpV14EnsureAdditiveSchema(rawDb);
+    const expectedBatchLen = deviceId && deviceId !== "*" ? 2 : 1;
+    if (Array.isArray(batchResults) && batchResults.length === expectedBatchLen) {
+      rawEnvRows = Array.isArray(batchResults[0]?.results) ? batchResults[0].results : [];
+      if (expectedBatchLen === 2) {
+        const devRow = Array.isArray(batchResults[1]?.results)
+          ? batchResults[1].results[0] || null
+          : null;
+        if (devRow && devRow.revoked_at !== null) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            {
+              ok: false,
+              error: "DEVICE_REVOKED",
+              device_revoked: true,
+              detail: "Dieses Gerät wurde abgemeldet.",
+            },
+            403
+          );
+        }
+        deviceRegistered = Boolean(devRow);
+        wrappedUserKey = String(devRow?.wrapped_user_key_b64u || "");
+        deviceHasRegMac = Boolean(String(devRow?.reg_mac_b64u || "").trim());
       }
-      const devStmt = rawDb
-        .prepare(
-          "SELECT wrapped_user_key_b64u, reg_mac_b64u, revoked_at FROM user_devices WHERE user_hash = ?1 AND device_id = ?2"
-        )
-        .bind(caller.user_hash, deviceId);
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      const batchRes = await rawDb.batch([envStmt, devStmt]);
-      rawEnvRows = Array.isArray(batchRes?.[0]?.results) ? batchRes[0].results : [];
-      const devRow = Array.isArray(batchRes?.[1]?.results) ? batchRes[1].results[0] || null : null;
-      if (devRow && devRow.revoked_at !== null) {
-        return tpV1JsonResponse(
-          request,
-          url,
-          env,
-          {
-            ok: false,
-            error: "DEVICE_REVOKED",
-            device_revoked: true,
-            detail: "Dieses Gerät wurde abgemeldet.",
-          },
-          403
-        );
-      }
-      deviceRegistered = Boolean(devRow);
-      wrappedUserKey = String(devRow?.wrapped_user_key_b64u || "");
-      deviceHasRegMac = Boolean(String(devRow?.reg_mac_b64u || "").trim());
     } else {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      const envRes = await envStmt.all();
-      rawEnvRows = Array.isArray(envRes?.results) ? envRes.results : [];
+      const envStmt = rawDb.prepare(envSql).bind(caller.user_hash, deviceId);
+      if (deviceId && deviceId !== "*") {
+        const devStmt = rawDb.prepare(devSql).bind(caller.user_hash, deviceId);
+        let fallbackBatchRes = null;
+        try {
+          if (typeof countD1Subrequest === "function") countD1Subrequest();
+          const batchRes = await rawDb.batch([envStmt, devStmt]);
+          fallbackBatchRes = batchRes;
+        } catch (colErr) {
+          const msg = String(colErr?.message || colErr || "");
+          if (!/no such column/i.test(msg) || typeof tpV14EnsureAdditiveSchema !== "function") {
+            throw colErr;
+          }
+          await tpV14EnsureAdditiveSchema(rawDb);
+          if (typeof countD1Subrequest === "function") countD1Subrequest();
+          fallbackBatchRes = await rawDb.batch([envStmt, devStmt]);
+        }
+        rawEnvRows = Array.isArray(fallbackBatchRes?.[0]?.results)
+          ? fallbackBatchRes[0].results
+          : [];
+        const devRow = Array.isArray(fallbackBatchRes?.[1]?.results)
+          ? fallbackBatchRes[1].results[0] || null
+          : null;
+        if (devRow && devRow.revoked_at !== null) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            {
+              ok: false,
+              error: "DEVICE_REVOKED",
+              device_revoked: true,
+              detail: "Dieses Gerät wurde abgemeldet.",
+            },
+            403
+          );
+        }
+        deviceRegistered = Boolean(devRow);
+        wrappedUserKey = String(devRow?.wrapped_user_key_b64u || "");
+        deviceHasRegMac = Boolean(String(devRow?.reg_mac_b64u || "").trim());
+      } else {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const envRes = await envStmt.all();
+        rawEnvRows = Array.isArray(envRes?.results) ? envRes.results : [];
+      }
     }
 
     // Deduplicate keyring versions v1..vN, preferring exact device_id envelope over wildcard '*'
@@ -686,7 +778,13 @@
           `${String(r?.device_id || "")}:${Number(r?.key_version || 0)}:${Number(r?.updated_at || 0)}:${String(r?.wrapped_app_key_b64u || "")}`
       ),
     ].join("|");
-    const etag = `"tp-env-${(await tpV1Sha256Hex(etagMaterial)).slice(0, 24)}"`;
+    const envEtagHash =
+      typeof computeLightweightEtag === "function"
+        ? computeLightweightEtag(etagMaterial)
+            .replace(/^W\//i, "")
+            .replace(/^"|"$/g, "")
+        : (await tpV1Sha256Hex(etagMaterial)).slice(0, 24);
+    const etag = `"tp-env-${envEtagHash}"`;
     const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
     if (
       ifNoneMatch &&
@@ -2841,6 +2939,12 @@
         try {
           globalThis.__tpV1KvSnapManifestCache?.delete(kvBinding);
           globalThis.__tpV1KvSnapPartCache?.delete(kvBinding);
+          if (typeof caches !== "undefined" && caches?.default && typeof tpV1BuildEdgeCacheKey === "function") {
+            const manifestEdgeKey = tpV1BuildEdgeCacheKey(url, "/kv-snap/v1/manifest");
+            const delPromise = caches.default.delete(manifestEdgeKey).catch(() => false);
+            if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(delPromise);
+            else await delPromise;
+          }
         } catch {}
         if (typeof kvBinding.delete === "function") {
           for (const oldFile of prevPartFiles) {
@@ -2857,13 +2961,18 @@
           tpV1InvalidateCatalogHeadCache();
         }
         if (typeof tpV1PublishCatalogHeadToKv === "function") {
-          await tpV1PublishCatalogHeadToKv(env, {
-            db_epoch_id: dbEpochId,
-            snapshot_rev: snapshotRevisionId,
-            catalog_head_rev: snapshotRevisionId,
-            current_key_version: keyVersion,
-            ...(hasTotalItems ? { catalog_total: Math.max(0, Math.floor(totalItems)) } : {}),
-          });
+          await tpV1PublishCatalogHeadToKv(
+            env,
+            {
+              db_epoch_id: dbEpochId,
+              snapshot_rev: snapshotRevisionId,
+              catalog_head_rev: snapshotRevisionId,
+              current_key_version: keyVersion,
+              ...(hasTotalItems ? { catalog_total: Math.max(0, Math.floor(totalItems)) } : {}),
+            },
+            url,
+            ctx
+          );
         }
         return tpV1JsonResponse(request, url, env, {
           ok: true,
@@ -2911,6 +3020,17 @@
         try {
           globalThis.__tpV1KvSnapManifestCache?.delete(kvBinding);
           globalThis.__tpV1KvSnapPartCache?.delete(kvBinding);
+          globalThis.__tpV1KvHeadRamCache?.delete(kvBinding);
+          if (typeof caches !== "undefined" && caches?.default && typeof tpV1BuildEdgeCacheKey === "function") {
+            const manifestEdgeKey = tpV1BuildEdgeCacheKey(url, "/kv-snap/v1/manifest");
+            const headEdgeKey = tpV1BuildEdgeCacheKey(url, "/kv-head/v1");
+            const delPromise = Promise.all([
+              caches.default.delete(manifestEdgeKey).catch(() => false),
+              caches.default.delete(headEdgeKey).catch(() => false),
+            ]);
+            if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(delPromise);
+            else await delPromise;
+          }
         } catch {}
         if (typeof tpV1InvalidateCatalogHeadCache === "function") {
           tpV1InvalidateCatalogHeadCache();

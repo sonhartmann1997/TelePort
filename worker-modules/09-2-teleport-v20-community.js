@@ -260,7 +260,7 @@ async function tpV20ToggleBotWatchAlert(env, chatId, typeCode, itemId) {
   return { ok: true, active: true, media_id: normMid };
 }
 
-async function tpV20DrainDueBotVipAlerts(env, rawDb, nowMs = Date.now(), maxPerTick = 6) {
+async function tpV20DrainDueBotVipAlerts(env, rawDb, nowMs = Date.now(), maxPerTick = 6, prefetchedHasDue = null) {
   if (!rawDb) return { sent: 0, deferred: 0, skipped: true };
   const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
   if (!botToken) return { sent: 0, deferred: 0, skipped: true };
@@ -271,23 +271,29 @@ async function tpV20DrainDueBotVipAlerts(env, rawDb, nowMs = Date.now(), maxPerT
   if (idleUntil > nowMs) {
     return { sent: 0, deferred: 0, skipped: true };
   }
-
-  // 1-row indexed EXISTS probe (cost: 1 cheap index seek when idle, then 10 min RAM cooldown = 0 D1 reads)
-  let dueProbe = null;
-  try {
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    dueProbe = await rawDb
-      .prepare(
-        "SELECT EXISTS(SELECT 1 FROM vip_watch_alerts WHERE status = 'available' AND notify_bot = 1 AND bot_notified_at = 0 AND attempt_count < 5 AND next_attempt_at <= ?1) AS has_due"
-      )
-      .bind(nowMs)
-      .first();
-  } catch {
-    return { sent: 0, deferred: 0, skipped: true };
-  }
-  if (!dueProbe || Number(dueProbe.has_due || 0) !== 1) {
+  if (prefetchedHasDue === false) {
     tpV20AlertsIdleUntilByDb.set(rawDb, nowMs + TP_V20_ALERTS_CRON_IDLE_COOLDOWN_MS);
     return { sent: 0, deferred: 0, skipped: false };
+  }
+
+  // 1-row indexed EXISTS probe (skipped when already prefetched in combined cron probe)
+  if (prefetchedHasDue !== true) {
+    let dueProbe = null;
+    try {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      dueProbe = await rawDb
+        .prepare(
+          "SELECT EXISTS(SELECT 1 FROM vip_watch_alerts WHERE status = 'available' AND notify_bot = 1 AND bot_notified_at = 0 AND attempt_count < 5 AND next_attempt_at <= ?1) AS has_due"
+        )
+        .bind(nowMs)
+        .first();
+    } catch {
+      return { sent: 0, deferred: 0, skipped: true };
+    }
+    if (!dueProbe || Number(dueProbe.has_due || 0) !== 1) {
+      tpV20AlertsIdleUntilByDb.set(rawDb, nowMs + TP_V20_ALERTS_CRON_IDLE_COOLDOWN_MS);
+      return { sent: 0, deferred: 0, skipped: false };
+    }
   }
 
   const limit = Math.max(1, Math.min(8, Number(maxPerTick || 6)));
@@ -562,35 +568,87 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
+    const profMetaSql =
+      "SELECT profile_id, key_version, updated_at FROM user_profiles WHERE user_hash = ?1 AND is_deleted = 0 ORDER BY profile_id ASC LIMIT 10";
+    const profFullSql =
+      "SELECT profile_id, key_version, is_deleted, encrypted_profile_b64u, updated_at FROM user_profiles WHERE user_hash = ?1 AND is_deleted = 0 ORDER BY profile_id ASC LIMIT 10";
+    const { caller, batchResults } =
+      typeof tpV1ResolveAuthenticatedCallerWithBatch === "function"
+        ? await tpV1ResolveAuthenticatedCallerWithBatch(request, env, rawDb, ({ user_hash }) => [
+            rawDb.prepare(ifNoneMatch ? profMetaSql : profFullSql).bind(user_hash),
+          ])
+        : { caller: await tpV1ResolveAuthenticatedCaller(request, env, rawDb), batchResults: null };
     if (!caller) {
       return tpV1AuthRejectedResponse(request, url, env);
     }
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const profRes = caller.is_guest
-      ? await rawDb
-          .prepare(
-            "SELECT profile_id, key_version, is_deleted, encrypted_profile_b64u, updated_at FROM user_profiles WHERE user_hash = ?1 AND profile_id = 'guest' AND is_deleted = 0"
-          )
-          .bind(caller.user_hash)
-          .all()
-      : await rawDb
-          .prepare(
-            "SELECT profile_id, key_version, is_deleted, encrypted_profile_b64u, updated_at FROM user_profiles WHERE user_hash = ?1 AND is_deleted = 0 ORDER BY profile_id ASC LIMIT 10"
-          )
-          .bind(caller.user_hash)
-          .all();
-    const profRows = (Array.isArray(profRes?.results) ? profRes.results : [])
-      .slice()
-      .sort((a, b) => Number(a?.updated_at || 0) - Number(b?.updated_at || 0));
-    const profSig = profRows
-      .map(
-        (r) =>
-          `${String(r?.profile_id || "")}:${Number(r?.key_version || 1)}:${Number(r?.updated_at || 0)}`
-      )
-      .join(",");
-    const profEtag = `W/"tp1-prof-${caller.db_epoch_id || "ep_default"}-${caller.is_guest ? "g" : "u"}-${profRows.length}-${profSig || "empty"}"`;
-    const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
+    const buildProfEtag = (rows) => {
+      const sorted = (Array.isArray(rows) ? rows : [])
+        .slice()
+        .sort((a, b) => Number(a?.updated_at || 0) - Number(b?.updated_at || 0));
+      const sig = sorted
+        .map(
+          (r) =>
+            `${String(r?.profile_id || "")}:${Number(r?.key_version || 1)}:${Number(r?.updated_at || 0)}`
+        )
+        .join(",");
+      return {
+        sorted,
+        etag: `W/"tp1-prof-${caller.db_epoch_id || "ep_default"}-${caller.is_guest ? "g" : "u"}-${sorted.length}-${sig || "empty"}"`,
+      };
+    };
+
+    // Fast 304 path: when If-None-Match is supplied, read only lightweight metadata columns
+    // (skip transferring multi-KB encrypted_profile_b64u blobs over D1 wire when unchanged).
+    if (ifNoneMatch) {
+      let metaRows =
+        !caller.is_guest && Array.isArray(batchResults?.[0]?.results)
+          ? batchResults[0].results
+          : null;
+      if (!metaRows) {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const metaRes = caller.is_guest
+          ? await rawDb
+              .prepare(
+                "SELECT profile_id, key_version, updated_at FROM user_profiles WHERE user_hash = ?1 AND profile_id = 'guest' AND is_deleted = 0"
+              )
+              .bind(caller.user_hash)
+              .all()
+          : await rawDb.prepare(profMetaSql).bind(caller.user_hash).all();
+        metaRows = Array.isArray(metaRes?.results) ? metaRes.results : [];
+      }
+      const { etag: metaEtag } = buildProfEtag(metaRows);
+      if (
+        ifNoneMatch === metaEtag ||
+        ifNoneMatch.replace(/^W\//, "") === metaEtag.replace(/^W\//, "")
+      ) {
+        return new Response(null, {
+          status: 304,
+          headers: tpV1BuildHeaders(request, url, env, {
+            "Cache-Control": "private, no-store",
+            ETag: metaEtag,
+          }),
+        });
+      }
+    }
+
+    let profRowsRaw =
+      !ifNoneMatch && !caller.is_guest && Array.isArray(batchResults?.[0]?.results)
+        ? batchResults[0].results
+        : null;
+    if (!profRowsRaw) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const profRes = caller.is_guest
+        ? await rawDb
+            .prepare(
+              "SELECT profile_id, key_version, is_deleted, encrypted_profile_b64u, updated_at FROM user_profiles WHERE user_hash = ?1 AND profile_id = 'guest' AND is_deleted = 0"
+            )
+            .bind(caller.user_hash)
+            .all()
+        : await rawDb.prepare(profFullSql).bind(caller.user_hash).all();
+      profRowsRaw = Array.isArray(profRes?.results) ? profRes.results : [];
+    }
+    const { sorted: profRows, etag: profEtag } = buildProfEtag(profRowsRaw);
     if (
       ifNoneMatch &&
       (ifNoneMatch === profEtag ||
@@ -1105,7 +1163,45 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
     if (method === "GET") {
-      const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+      const rawFilterStatus = String(url.searchParams.get("status") || "open").trim();
+      const cacheKey =
+        rawFilterStatus === "all"
+          ? "all"
+          : rawFilterStatus === "fulfilled" || rawFilterStatus === "dismissed"
+            ? rawFilterStatus
+            : "open";
+      const nowMs = Date.now();
+      const wishesMap = tpV20GetWishesCacheMap(rawDb);
+      const cachedWishesEntry = wishesMap ? wishesMap.get(cacheKey) : null;
+      const hasWarmWishesCache = Boolean(cachedWishesEntry && cachedWishesEntry.expiresAt > nowMs);
+
+      const buildWishesStmt = () =>
+        cacheKey === "all"
+          ? rawDb.prepare(
+              "SELECT wish_id, user_hash, key_version, status, encrypted_wish_b64u, created_at, updated_at FROM media_wishes ORDER BY created_at DESC LIMIT 100"
+            )
+          : rawDb
+              .prepare(
+                "SELECT wish_id, user_hash, key_version, status, encrypted_wish_b64u, created_at, updated_at FROM media_wishes WHERE status = ?1 ORDER BY created_at DESC LIMIT 100"
+              )
+              .bind(cacheKey);
+
+      let caller = null;
+      let batchedWishesRes = null;
+      if (!hasWarmWishesCache && typeof tpV1ResolveAuthenticatedCallerWithBatch === "function") {
+        const resolved = await tpV1ResolveAuthenticatedCallerWithBatch(
+          request,
+          env,
+          rawDb,
+          () => [buildWishesStmt()]
+        );
+        caller = resolved.caller;
+        if (Array.isArray(resolved.batchResults) && resolved.batchResults.length >= 1) {
+          batchedWishesRes = resolved.batchResults[0] || null;
+        }
+      } else {
+        caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+      }
       if (!caller) {
         return tpV1AuthRejectedResponse(request, url, env);
       }
@@ -1122,34 +1218,15 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
           { "Cache-Control": "private, no-store" }
         );
       }
-      const rawFilterStatus = String(url.searchParams.get("status") || "open").trim();
-      const cacheKey =
-        rawFilterStatus === "all"
-          ? "all"
-          : rawFilterStatus === "fulfilled" || rawFilterStatus === "dismissed"
-            ? rawFilterStatus
-            : "open";
-      const nowMs = Date.now();
-      const wishesMap = tpV20GetWishesCacheMap(rawDb);
-      const cachedWishesEntry = wishesMap ? wishesMap.get(cacheKey) : null;
       let rawWishes;
-      if (cachedWishesEntry && cachedWishesEntry.expiresAt > nowMs) {
+      if (hasWarmWishesCache) {
         rawWishes = cachedWishesEntry.rows;
       } else {
-        if (typeof countD1Subrequest === "function") countD1Subrequest();
-        const wishesRes =
-          cacheKey === "all"
-            ? await rawDb
-                .prepare(
-                  "SELECT wish_id, user_hash, key_version, status, encrypted_wish_b64u, created_at, updated_at FROM media_wishes ORDER BY created_at DESC LIMIT 100"
-                )
-                .all()
-            : await rawDb
-                .prepare(
-                  "SELECT wish_id, user_hash, key_version, status, encrypted_wish_b64u, created_at, updated_at FROM media_wishes WHERE status = ?1 ORDER BY created_at DESC LIMIT 100"
-                )
-                .bind(cacheKey)
-                .all();
+        let wishesRes = batchedWishesRes;
+        if (!wishesRes) {
+          if (typeof countD1Subrequest === "function") countD1Subrequest();
+          wishesRes = await buildWishesStmt().all();
+        }
         rawWishes = Array.isArray(wishesRes?.results) ? wishesRes.results : [];
         if (wishesMap) {
           wishesMap.set(cacheKey, { rows: rawWishes, expiresAt: nowMs + TP_V20_WISHES_RAM_TTL_MS });
@@ -1317,7 +1394,37 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     }
 
     if (method === "GET") {
-      const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+      const now = Date.now();
+      const cacheMap = tpV20GetUserAlertsCacheMap(rawDb);
+      const buildAlertsStmt = (uh) =>
+        rawDb
+          .prepare(
+            "SELECT media_id, status, notify_bot, notify_app, created_at, available_at, bot_notified_at, app_acked_at FROM vip_watch_alerts WHERE user_hash = ?1 AND status != 'dismissed' ORDER BY available_at DESC, created_at DESC LIMIT 120"
+          )
+          .bind(uh);
+
+      let caller = null;
+      let batchedAlertsRes = null;
+      if (typeof tpV1ResolveAuthenticatedCallerWithBatch === "function") {
+        const resolved = await tpV1ResolveAuthenticatedCallerWithBatch(
+          request,
+          env,
+          rawDb,
+          ({ user_hash }) => {
+            const cachedForUser = cacheMap ? cacheMap.get(user_hash) : null;
+            if (cachedForUser && cachedForUser.expiresAt > now) {
+              return [];
+            }
+            return [buildAlertsStmt(user_hash)];
+          }
+        );
+        caller = resolved.caller;
+        if (Array.isArray(resolved.batchResults) && resolved.batchResults.length >= 1) {
+          batchedAlertsRes = resolved.batchResults[0] || null;
+        }
+      } else {
+        caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+      }
       if (!caller) {
         return tpV1AuthRejectedResponse(request, url, env);
       }
@@ -1328,20 +1435,16 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
         return tpV1JsonResponse(request, url, env, { ok: false, error: "SHADOW_QUARANTINE" }, 403);
       }
 
-      const now = Date.now();
-      const cacheMap = tpV20GetUserAlertsCacheMap(rawDb);
       const cached = cacheMap ? cacheMap.get(caller.user_hash) : null;
       let rows;
       if (cached && cached.expiresAt > now) {
         rows = cached.rows;
       } else {
-        if (typeof countD1Subrequest === "function") countD1Subrequest();
-        const res = await rawDb
-          .prepare(
-            "SELECT media_id, status, notify_bot, notify_app, created_at, available_at, bot_notified_at, app_acked_at FROM vip_watch_alerts WHERE user_hash = ?1 AND status != 'dismissed' ORDER BY available_at DESC, created_at DESC LIMIT 120"
-          )
-          .bind(caller.user_hash)
-          .all();
+        let res = batchedAlertsRes;
+        if (!res) {
+          if (typeof countD1Subrequest === "function") countD1Subrequest();
+          res = await buildAlertsStmt(caller.user_hash).all();
+        }
         rows = (Array.isArray(res?.results) ? res.results : []).map((r) => ({
           media_id: String(r.media_id || ""),
           status: String(r.status || "watching"),
@@ -1361,7 +1464,12 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
       const sig = rows
         .map((r) => `${r.media_id}:${r.status}:${r.available_at}:${r.app_acked_at}:${r.notify_bot ? 1 : 0}`)
         .join(",");
-      const etag = `W/"tp1-alerts-${caller.db_epoch_id || "ep"}-${rows.length}-${sig ? await tpV1Sha256Hex(sig).then((h) => h.slice(0, 16)) : "empty"}"`;
+      const sigHash = !sig
+        ? "empty"
+        : typeof computeLightweightEtag === "function"
+          ? String(computeLightweightEtag(sig)).replace(/^W\/"|"$|"/g, "")
+          : (await tpV1Sha256Hex(sig)).slice(0, 16);
+      const etag = `W/"tp1-alerts-${caller.db_epoch_id || "ep"}-${rows.length}-${sigHash}"`;
       const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
       if (
         ifNoneMatch &&
