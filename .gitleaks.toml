@@ -30,6 +30,7 @@ regexes = [
   '''record\.encrypted_key_b64u\s*=\s*enc\.cipherB64u;''',
   '''nextStored\.encrypted_custom_bot_token_b64u\s*=\s*enc\.cipherB64u;''',
   '''TP_DELIVERY_PREFS_STORAGE_KEY\s*=\s*"tma_delivery_prefs_v1"''',
+  '''TP_CW_COLLAPSED_STORAGE_KEY\s*=\s*"tp_cw_collapsed_v1"''',
   '''wrapped_app_keys:\s*wrappedAppKeysForD1''',
 ]
 
