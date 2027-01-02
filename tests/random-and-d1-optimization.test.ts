@@ -1265,6 +1265,39 @@ test('Zero-Knowledge Diagnostics Report, Hero/Detail Lite/TV/Save-Data Trailer P
   );
 });
 
+test('True AMOLED Sidebars, Lite Mode AMOLED Fix, Scroll Containment & Right Sidebar Thumbnail/Paging Optimization', () => {
+  const polishCss = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08b-3-tma-css-polish-body-shell.js'), 'utf8');
+  const rightMenuJs = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08c-4-tma-js-account-2fa-pairing.js'), 'utf8');
+
+  // 1. True AMOLED pure-black surfaces (#000000 drawer/header/rail, #050608 subpanel, unified #0a0c10 buttons across both sidebars, 0 wasted backdrop-filter on opaque #000000)
+  assert.ok(
+    polishCss.includes('/* ===== TRUE AMOLED SIDEBARS (Left & Right Drawer, Compact Rail, Subpanels & Controls) ===== */') &&
+      polishCss.includes('overscroll-behavior: contain;') &&
+      polishCss.includes('body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.sidebar-drawer, .tv-quick-jump-elevator) {\n        background: #000000;\n        backdrop-filter: none;') &&
+      polishCss.includes('body:not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.sidebar-right-subpanel, .tv-elevator-subpanel) {\n        background: #050608;') &&
+      polishCss.includes('/* Einheitliche AMOLED-Button-Fläche (#0a0c10) für ALLE neutralen Buttons, Reihen, Chips & Karten in beiden Sidebars */') &&
+      polishCss.includes('.sidebar-drawer #adminHeaderBtn {\n        background: #0a0c10;'),
+    '08b-3 must style Left & Right Sidebars with true AMOLED #000000/#050608 surfaces, unified #0a0c10 buttons, zero opaque backdrop-filter, and overscroll containment'
+  );
+
+  // 2. Lite Mode keeps true AMOLED #000000/#050608 on dark sidebars, fixes dead .rm-entry-row typo -> .rm-entry-card, and disables sidebar transitions/animations
+  assert.ok(
+    polishCss.includes('body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.sidebar-drawer, .tv-quick-jump-elevator) {\n        background: #000000;') &&
+      !polishCss.includes('.rm-entry-row') &&
+      polishCss.includes('body[data-perf="lite"]:not([data-device="tv"]) .rm-entry-card {\n        content-visibility: auto;') &&
+      polishCss.includes('body[data-perf="lite"]:not([data-device="tv"]) :is(.sidebar-menu-row, .tv-elevator-btn, .rm-entry-card, .rm-pl-chip) {\n        transition: none !important;'),
+    '08b-3 Lite Mode must keep true AMOLED #000000 sidebars, fix .rm-entry-row -> .rm-entry-card, and snap sidebar rows without animations'
+  );
+
+  // 3. Right Sidebar downscales 40x58 posters (w92 in TV/Lite/Save-Data, w154 otherwise), sets explicit width/height, and tightens Lite/Save-Data batch size to 20
+  assert.ok(
+    rightMenuJs.includes('if ((typeof window.isTeleportLitePerfClient === "function" && window.isTeleportLitePerfClient()) || (rmConn && rmConn.saveData)) return 20;') &&
+      rightMenuJs.includes('const thumbUrl = resolvePosterUrlClient(it.poster, isLiteOrSaveData ? "w92" : "w154", "");') &&
+      rightMenuJs.includes('<img class="rm-entry-poster" src="\' + esc(thumbUrl) + \'" width="40" height="58" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />'),
+    '08c-4 Right Sidebar must use w92/w154 posters with explicit 40x58 dimensions and Lite/Save-Data batch size of 20'
+  );
+});
+
 
 
 

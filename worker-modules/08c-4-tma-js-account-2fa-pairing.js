@@ -1910,7 +1910,8 @@
       function getRightMenuPageSizeClient() {
         if (document.body && document.body.getAttribute("data-tv-profile") === "firetv") return 14;
         if (isRightMenuTvModeClient()) return 18;
-        if (typeof window.isTeleportLitePerfClient === "function" && window.isTeleportLitePerfClient()) return 28;
+        const rmConn = (typeof navigator !== "undefined" && (navigator.connection || navigator.mozConnection || navigator.webkitConnection)) || null;
+        if ((typeof window.isTeleportLitePerfClient === "function" && window.isTeleportLitePerfClient()) || (rmConn && rmConn.saveData)) return 20;
         return 40;
       }
 
@@ -3288,7 +3289,14 @@
       }
 
       function buildRightMenuSingleEntryHtmlClient(it, tabMode, isTvMode) {
-        const thumbUrl = resolvePosterUrlClient(it.poster, isTvMode ? "w92" : "w185", "");
+        const rmConn = (typeof navigator !== "undefined" && (navigator.connection || navigator.mozConnection || navigator.webkitConnection)) || null;
+        const isLiteOrSaveData = Boolean(
+          isTvMode ||
+          (typeof window.isTeleportLitePerfClient === "function" && window.isTeleportLitePerfClient()) ||
+          (document.body && document.body.getAttribute("data-perf") === "lite") ||
+          (rmConn && rmConn.saveData)
+        );
+        const thumbUrl = resolvePosterUrlClient(it.poster, isLiteOrSaveData ? "w92" : "w154", "");
         const typeLabel = it.tc === "s" ? "Serie" : "Film";
         const metaParts = ['<span>' + typeLabel + '</span>'];
         if (it.yearStr) metaParts.push('<span>' + esc(it.yearStr) + '</span>');
@@ -3314,7 +3322,7 @@
         return '<div class="rm-entry-card" role="button" tabindex="0" data-rm-key="' + esc(rmKey) + '" data-rm-tc="' + esc(it.tc) + '" data-rm-id="' + Number(it.targetId) + '" data-rm-uid="' + esc(it.uid || "") + '" data-rm-title="' + esc(it.title || "") + '" data-rm-poster="' + esc(it.poster || "") + '" onclick="openItemFromRightMenuClient(\\'' + escJs(it.tc) + '\\',' + Number(it.targetId) + ')">' +
           '<div class="rm-entry-main">' +
             (thumbUrl
-              ? '<img class="rm-entry-poster" src="' + esc(thumbUrl) + '" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />'
+              ? '<img class="rm-entry-poster" src="' + esc(thumbUrl) + '" width="40" height="58" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />'
               : '<div class="rm-entry-poster rm-entry-poster-fallback">' + uiIcoClient(it.tc === "s" ? "tv" : "film", "ui-ico-sm") + '</div>') +
             '<div class="rm-entry-body">' +
               '<div class="rm-entry-title">' + esc(it.title) + '</div>' +
