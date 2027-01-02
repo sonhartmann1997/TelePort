@@ -336,10 +336,31 @@
       window.refreshModalAndEpisodeMarquees = function(rootNode) {
         const scope = rootNode || document;
         if (!scope || !scope.querySelectorAll) return;
-        scope.querySelectorAll("[data-marquee-always='1']").forEach(wrapEl => {
+        const wraps = scope.querySelectorAll("[data-marquee-always='1']");
+        if (!wraps.length) return;
+        // Phase 1 (Batch Write): remove overflow classes before any layout read
+        const items = [];
+        for (let i = 0; i < wraps.length; i++) {
+          const wrapEl = wraps[i];
           wrapEl.classList.remove("is-marquee-overflow");
-          activateInlineTextMarquee(wrapEl);
-        });
+          const textSpan = wrapEl.querySelector(".ep-name-text, .inline-marquee-text");
+          if (textSpan) items.push({ wrapEl, textSpan, overflowPx: 0 });
+        }
+        // Phase 2 (Batch Read): single layout pass across all episode rows
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          it.overflowPx = Math.max(0, it.textSpan.scrollWidth - it.wrapEl.clientWidth);
+        }
+        // Phase 3 (Batch Write): apply overflow classes & CSS custom properties
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          if (it.overflowPx > 3) {
+            const durSec = Math.max(4.2, Math.min(12.5, 2.6 + it.overflowPx / 34)).toFixed(2) + "s";
+            it.wrapEl.classList.add("is-marquee-overflow");
+            it.wrapEl.style.setProperty("--marquee-dist", "-" + (it.overflowPx + 16) + "px");
+            it.wrapEl.style.setProperty("--marquee-dur", durSec);
+          }
+        }
       };
 
       let _activeMarqueeCardEl = null;

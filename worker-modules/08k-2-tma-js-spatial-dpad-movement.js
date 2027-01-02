@@ -1644,14 +1644,21 @@
               setSpatialFocus(lastElevatorReturnEl, true, "left");
               return;
             }
-            const visibleCards = Array.from(document.querySelectorAll("#resultsGridContainer .card, #appRoot .card")).filter(el => {
-              if (!el || el.offsetParent === null) return false;
+            const allCards = document.querySelectorAll("#resultsGridContainer .card, #appRoot .card");
+            const vhBound = window.innerHeight + 40;
+            let bestCard = null;
+            let bestRight = -Infinity;
+            for (let i = 0; i < allCards.length; i++) {
+              const el = allCards[i];
+              if (!el || el.offsetParent === null) continue;
               const r = el.getBoundingClientRect();
-              return r.top >= 48 && r.bottom <= window.innerHeight + 40 && r.width > 4;
-            });
-            if (visibleCards.length > 0) {
-              visibleCards.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
-              setSpatialFocus(visibleCards[0], false, "left");
+              if (r.top >= 48 && r.bottom <= vhBound && r.width > 4 && r.right > bestRight) {
+                bestRight = r.right;
+                bestCard = el;
+              }
+            }
+            if (bestCard) {
+              setSpatialFocus(bestCard, false, "left");
             }
           };
 

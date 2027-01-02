@@ -122,21 +122,37 @@ function bigIntToBytes16BE(counterBigInt) {
   return out;
 }
 
+function addBlockIndexToIv16BE(ivBytes16, blockIndexNum) {
+  const counterBlock = new Uint8Array(16);
+  let carry = blockIndexNum;
+  for (let i = 15; i >= 0; i--) {
+    if (carry === 0) {
+      for (let j = i; j >= 0; j--) {
+        counterBlock[j] = ivBytes16[j] & 0xff;
+      }
+      break;
+    }
+    const lowByte = carry % 256;
+    const sum = (ivBytes16[i] & 0xff) + lowByte;
+    counterBlock[i] = sum & 0xff;
+    carry = Math.floor(carry / 256) + (sum >= 256 ? 1 : 0);
+  }
+  return counterBlock;
+}
+
 function deriveAes256CtrSeekParams(ivBytes16, globalOffset) {
   const offsetNum = Number(globalOffset);
   if (!Number.isSafeInteger(offsetNum) || offsetNum < 0) {
     throw new RangeError("Ungültiger globalOffset: " + globalOffset);
   }
-  const offsetBig = BigInt(offsetNum);
-  const intraBlockSkip = Number(offsetBig % 16n);
-  const blockIndex = offsetBig / 16n;
+  const intraBlockSkip = offsetNum % 16;
   const alignedOffset = offsetNum - intraBlockSkip;
-  const counterInt = (bytes16ToBigIntBE(ivBytes16) + blockIndex) & MASK_128;
+  const blockIndexNum = alignedOffset / 16;
   return {
     alignedOffset,
     intraBlockSkip,
-    blockIndex,
-    counterBlock: bigIntToBytes16BE(counterInt)
+    blockIndex: BigInt(blockIndexNum),
+    counterBlock: addBlockIndexToIv16BE(ivBytes16, blockIndexNum)
   };
 }
 

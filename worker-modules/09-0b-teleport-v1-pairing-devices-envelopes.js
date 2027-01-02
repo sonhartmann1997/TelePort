@@ -965,16 +965,32 @@
       const includeAll = includeAllParam === "1" || includeAllParam === "true";
 
       if (typeof countD1Subrequest === "function") countD1Subrequest();
-      const meta = await rawDb
-        .prepare("SELECT current_key_version, min_write_key_version, db_epoch_id FROM system_meta WHERE id = 1")
-        .first();
-      const currentKeyVer = Number(meta?.current_key_version || 1);
-
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const metaStmt = rawDb.prepare(
+        "SELECT current_key_version, min_write_key_version, db_epoch_id FROM system_meta WHERE id = 1"
+      );
+      const dirSelectPrefix =
+        "SELECT u.user_hash, u.role, u.status, u.is_vip, u.created_at AS user_created_at, COALESCE(u.invited_by_user_hash, '') AS invited_by_user_hash, COALESCE(u.trust_depth, 0) AS trust_depth, COALESCE(u.vouch_quota, 2) AS vouch_quota, COALESCE(u.vouch_frozen, 0) AS vouch_frozen, CASE WHEN u.user_hash != '' THEN COALESCE(va.cnt, 0) ELSE 0 END AS vouched_count, COALESCE(pra.cnt, 0) AS pending_referrals_count, COALESCE(vla.has_vault, 0) AS has_vault, COALESCE(bpa.has_br_pw, 0) AS has_br_pw, d.device_id, d.platform, d.device_name, d.device_tier, COALESCE(d.onboarded_key_version, 0) AS onboarded_key_version, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.reg_mac_b64u, d.revoked_by_admin, d.revoked_at, d.last_seen_at, d.created_at, COALESCE(ra.is_banned, 0) AS is_banned_globally, CASE WHEN COALESCE(ked.has_cur, 0) > 0 OR COALESCE(kew.has_cur, 0) > 0 THEN 1 ELSE 0 END AS has_current_key, MAX(COALESCE(ked.max_kv, 0), COALESCE(kew.max_kv, 0)) AS max_envelope_key_version FROM allowed_users u ";
+      const dirJoinTail =
+        "LEFT JOIN (SELECT invited_by_user_hash AS uh, COUNT(1) AS cnt FROM allowed_users WHERE invited_by_user_hash != '' GROUP BY invited_by_user_hash) va ON va.uh = u.user_hash " +
+        "LEFT JOIN (SELECT sponsor_user_hash AS uh, COUNT(1) AS cnt FROM referral_invites WHERE status = 'pending' GROUP BY sponsor_user_hash) pra ON pra.uh = u.user_hash " +
+        "LEFT JOIN (SELECT user_hash AS uh, 1 AS has_vault FROM recovery_vaults GROUP BY user_hash) vla ON vla.uh = u.user_hash " +
+        "LEFT JOIN (SELECT user_hash AS uh, 1 AS has_br_pw FROM br_password_accounts GROUP BY user_hash) bpa ON bpa.uh = u.user_hash " +
+        "LEFT JOIN (SELECT device_id, 1 AS is_banned FROM device_revocations GROUP BY device_id) ra ON ra.device_id = d.device_id " +
+        "LEFT JOIN (SELECT user_hash, device_id, MAX(key_version) AS max_kv, MAX(CASE WHEN key_version = COALESCE((SELECT current_key_version FROM system_meta WHERE id = 1), 1) THEN 1 ELSE 0 END) AS has_cur FROM key_envelopes WHERE status = 'active' AND device_id != '*' GROUP BY user_hash, device_id) ked ON ked.user_hash = u.user_hash AND ked.device_id = d.device_id " +
+        "LEFT JOIN (SELECT user_hash, MAX(key_version) AS max_kv, MAX(CASE WHEN key_version = COALESCE((SELECT current_key_version FROM system_meta WHERE id = 1), 1) THEN 1 ELSE 0 END) AS has_cur FROM key_envelopes WHERE status = 'active' AND device_id = '*' GROUP BY user_hash) kew ON kew.user_hash = u.user_hash ";
       const dirSql = includeAll
-        ? "SELECT u.user_hash, u.role, u.status, u.is_vip, u.created_at AS user_created_at, COALESCE(u.invited_by_user_hash, '') AS invited_by_user_hash, COALESCE(u.trust_depth, 0) AS trust_depth, COALESCE(u.vouch_quota, 2) AS vouch_quota, COALESCE(u.vouch_frozen, 0) AS vouch_frozen, (SELECT COUNT(1) FROM allowed_users uc WHERE uc.invited_by_user_hash = u.user_hash AND u.user_hash != '') AS vouched_count, (SELECT COUNT(1) FROM referral_invites ri WHERE ri.sponsor_user_hash = u.user_hash AND ri.status = 'pending') AS pending_referrals_count, (SELECT COUNT(1) FROM recovery_vaults rv WHERE rv.user_hash = u.user_hash) AS has_vault, (SELECT COUNT(1) FROM br_password_accounts bpa WHERE bpa.user_hash = u.user_hash) AS has_br_pw, d.device_id, d.platform, d.device_name, d.device_tier, COALESCE(d.onboarded_key_version, 0) AS onboarded_key_version, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.reg_mac_b64u, d.revoked_by_admin, d.revoked_at, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM device_revocations dr WHERE dr.device_id = d.device_id) AS is_banned_globally, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key, (SELECT COALESCE(MAX(k2.key_version), 0) FROM key_envelopes k2 WHERE k2.user_hash = u.user_hash AND (k2.device_id = d.device_id OR k2.device_id = '*') AND k2.status = 'active') AS max_envelope_key_version FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash ORDER BY u.created_at ASC, (d.revoked_at IS NOT NULL) ASC, d.last_seen_at DESC"
-        : "SELECT u.user_hash, u.role, u.status, u.is_vip, u.created_at AS user_created_at, COALESCE(u.invited_by_user_hash, '') AS invited_by_user_hash, COALESCE(u.trust_depth, 0) AS trust_depth, COALESCE(u.vouch_quota, 2) AS vouch_quota, COALESCE(u.vouch_frozen, 0) AS vouch_frozen, (SELECT COUNT(1) FROM allowed_users uc WHERE uc.invited_by_user_hash = u.user_hash AND u.user_hash != '') AS vouched_count, (SELECT COUNT(1) FROM referral_invites ri WHERE ri.sponsor_user_hash = u.user_hash AND ri.status = 'pending') AS pending_referrals_count, (SELECT COUNT(1) FROM recovery_vaults rv WHERE rv.user_hash = u.user_hash) AS has_vault, (SELECT COUNT(1) FROM br_password_accounts bpa WHERE bpa.user_hash = u.user_hash) AS has_br_pw, d.device_id, d.platform, d.device_name, d.device_tier, COALESCE(d.onboarded_key_version, 0) AS onboarded_key_version, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.reg_mac_b64u, d.revoked_by_admin, d.revoked_at, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM device_revocations dr WHERE dr.device_id = d.device_id) AS is_banned_globally, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key, (SELECT COALESCE(MAX(k2.key_version), 0) FROM key_envelopes k2 WHERE k2.user_hash = u.user_hash AND (k2.device_id = d.device_id OR k2.device_id = '*') AND k2.status = 'active') AS max_envelope_key_version FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.revoked_at IS NULL WHERE u.status = 'active' ORDER BY u.created_at ASC";
-      const rowsRes = await rawDb.prepare(dirSql).bind(currentKeyVer).all();
+        ? dirSelectPrefix +
+          "LEFT JOIN user_devices d ON d.user_hash = u.user_hash " +
+          dirJoinTail +
+          "ORDER BY u.created_at ASC, (d.revoked_at IS NOT NULL) ASC, d.last_seen_at DESC"
+        : dirSelectPrefix +
+          "LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.revoked_at IS NULL " +
+          dirJoinTail +
+          "WHERE u.status = 'active' ORDER BY u.created_at ASC";
+      const dirBatch = await rawDb.batch([metaStmt, rawDb.prepare(dirSql)]);
+      const meta = Array.isArray(dirBatch?.[0]?.results) ? dirBatch[0].results[0] || null : null;
+      const currentKeyVer = Number(meta?.current_key_version || 1);
+      const rowsRes = dirBatch?.[1] || { results: [] };
 
       const usersMap = new Map();
       const flatDevices = [];

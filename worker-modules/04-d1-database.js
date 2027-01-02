@@ -148,10 +148,13 @@ async function ensureTeleportV1Schema(env){
   schemaPromise=(async()=>{
   try{
     j();
-    const meta=await rawDb.prepare("SELECT m.schema_version, sm.version AS mig_version, sm.checksum_sha256, sm14.name AS v14_name, sm14.checksum_sha256 AS v14_checksum FROM system_meta m LEFT JOIN schema_migrations sm ON sm.version = ?1 LEFT JOIN schema_migrations sm14 ON sm14.version = 14 WHERE m.id = 1").bind(TELEPORT_V1_SCHEMA_VERSION).first();
+    const meta=await rawDb.prepare("SELECT m.schema_version, m.db_epoch_id, m.catalog_revision_id, m.current_key_version, m.min_write_key_version, sm.version AS mig_version, sm.checksum_sha256, sm14.name AS v14_name, sm14.checksum_sha256 AS v14_checksum FROM system_meta m LEFT JOIN schema_migrations sm ON sm.version = ?1 LEFT JOIN schema_migrations sm14 ON sm14.version = 14 WHERE m.id = 1").bind(TELEPORT_V1_SCHEMA_VERSION).first();
     if(meta&&s(meta.schema_version??0)>=TELEPORT_V1_SCHEMA_VERSION&&s(meta.mig_version??0)===TELEPORT_V1_SCHEMA_VERSION&&_(meta.checksum_sha256||"")===TELEPORT_V1_SCHEMA_CHECKSUM){
       if(typeof TP_V14_ADDITIVE_SCHEMA_CHECKSUM==="string"&&typeof tpV14SeedAdditiveSchemaCache==="function"&&_(meta.v14_checksum||"")===TP_V14_ADDITIVE_SCHEMA_CHECKSUM){
         tpV14SeedAdditiveSchemaCache(rawDb,_(meta.v14_name||"")==="tp_v14_additive_slab1");
+      }
+      if(typeof tpV1SeedCatalogHeadCacheFromMeta==="function"){
+        tpV1SeedCatalogHeadCacheFromMeta(meta);
       }
       return!0;
     }

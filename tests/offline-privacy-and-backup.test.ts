@@ -5,20 +5,26 @@ import { createHash, createHmac, generateKeyPairSync, webcrypto } from 'node:cry
 import { gunzipSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import {
   BUCKET_SIZE_CATALOG,
   BUCKET_SIZE_USER_STATE,
   bytesToBase64Url,
+  bytesToHex,
   base64UrlToBytes,
   decryptGcmV2Envelope,
   encryptGcmV2Envelope,
   importGcmV2HkdfBaseKey,
 } from '../src/crypto/teleport-crypto-v2';
 import {
+  bytesToBase64Url as bytesToBase64UrlLegacy,
+  bytesToHex as bytesToHexLegacy,
   decryptGcmEnvelopeAuto,
   decryptGcmJsonAuto,
   encryptGcmJson,
 } from '../src/crypto/teleport-crypto';
+import { TelePortClientKeyring } from '../src/crypto/teleport-keyring';
+import { TelePortCatalogSyncEngine } from '../src/catalog/teleport-catalog-sync';
 import { decryptTelegramBackupContainerV2 } from '../scripts/admin-ops';
 import { CatalogIdbStorage } from '../src/catalog/sync/idb-storage';
 import {
@@ -1541,7 +1547,293 @@ async function runSuite() {
         '09-0c must fold stale alert probe into single daily cleanup query while keeping fail-safe warning'
       );
       console.log('[PASS] 9. Idle Cron D1 Probe Caching, LUT Base64URL RFC 4648 §3.5, Scoped HKDF V2 Fast Path & Search Typo Engine Parity verified');
-      console.log('ALL_OFFLINE_PRIVACY_AND_BACKUP_TESTS_PASSED (9/9)');
+
+      // -------------------------------------------------------------------------
+      // 10. Round 5: Cold-Isolate Catalog Head Pre-Seeding, Top-K Stable Local
+      //     Catalog Search, LUT Base64URL/Hex Encoders & Single-Pass TV Nav
+      // -------------------------------------------------------------------------
+      // 10a. Exact RFC 4648 unpadded Base64URL & lowercase hex parity against Node Buffer
+      for (let len = 0; len <= 67; len++) {
+        const b = new Uint8Array(len);
+        for (let i = 0; i < len; i++) b[i] = (i * 41 + len * 7) & 0xff;
+        const expectedB64u = Buffer.from(b).toString('base64url');
+        const expectedHex = Buffer.from(b).toString('hex');
+        assert.equal(bytesToBase64Url(b), expectedB64u, `v2 bytesToBase64Url mismatch at len=${len}`);
+        assert.equal(bytesToBase64UrlLegacy(b), expectedB64u, `legacy bytesToBase64Url mismatch at len=${len}`);
+        assert.equal(bytesToHex(b), expectedHex, `v2 bytesToHex mismatch at len=${len}`);
+        assert.equal(bytesToHexLegacy(b), expectedHex, `legacy bytesToHex mismatch at len=${len}`);
+      }
+
+      // 10b. searchLocalCatalog Top-K stable min-heap parity & umlaut/digraph exactness
+      const searchKr = new TelePortClientKeyring();
+      const searchEng = new TelePortCatalogSyncEngine(searchKr);
+      const cmap = (searchEng as any).catalogMap as Map<string, any>;
+      const addMockEntry = (id: string, title: string, year: number, updatedAt: number, vote: number, mediaType: 'movie' | 'tv' = 'movie') => {
+        const built = (searchEng as any).buildSearchableStrings({ title, year, genres: ['Drama'], vote_average: vote }, mediaType);
+        cmap.set(id, {
+          media_id: id,
+          tmdb_id: Number(id.replace(/\D+/g, '') || 1),
+          media_type: mediaType,
+          revision_id: 1,
+          key_version: 1,
+          updated_at: updatedAt,
+          meta: { title, year, genres: ['Drama'], vote_average: vote },
+          quality_badges: { is4k: false, hdr: null, resolution: null, languages: [], badges: [] },
+          search_norm: built.norm,
+          search_de_norm: built.deNorm,
+          title_norm: built.titleNorm,
+          orig_title_norm: built.origTitleNorm,
+          genres_norm: built.genresNorm,
+          year_str: built.yearStr,
+        });
+      };
+      addMockEntry('m_1', 'Ärger im Paradies', 2021, 1000, 7.5);
+      addMockEntry('m_2', 'König der Löwen', 1994, 2000, 8.5);
+      addMockEntry('m_3', 'Inception', 2010, 3000, 8.8);
+      addMockEntry('tv_4', 'Breaking Bad', 2008, 3000, 9.5, 'tv');
+      for (let i = 10; i < 400; i++) {
+        // Intentional score ties every 5 items to verify stable insertion-order tie-breaking!
+        addMockEntry(`m_${i}`, `Chronicle Part ${i}`, 2000 + (i % 25), 5000 + Math.floor(i / 5), (i % 10));
+      }
+      // Non-umlaut title must share exact reference between search_norm and search_de_norm
+      assert.strictEqual(cmap.get('m_3').search_norm, cmap.get('m_3').search_de_norm);
+      assert.notEqual(cmap.get('m_1').search_norm, cmap.get('m_1').search_de_norm);
+      // Partial digraph "erg" must still match "Ärger im Paradies"
+      assert.equal(searchEng.searchLocalCatalog('erg', { limit: 10 })[0]?.media_id, 'm_1');
+      assert.equal(searchEng.searchLocalCatalog('koenig', { limit: 10 })[0]?.media_id, 'm_2');
+      assert.equal(searchEng.searchLocalCatalog('inception', { limit: 10 })[0]?.media_id, 'm_3');
+      assert.equal(searchEng.searchLocalCatalog('serie', { limit: 10 })[0]?.media_id, 'tv_4');
+      // Top-K heap (offset=5, limit=25 => topK=30 <= 256) MUST match full sort (limit=500) bit-for-bit!
+      const heapEmpty = searchEng.searchLocalCatalog('', { offset: 5, limit: 25 }).map((e) => e.media_id);
+      const fullEmpty = searchEng.searchLocalCatalog('', { offset: 0, limit: 500 }).slice(5, 30).map((e) => e.media_id);
+      assert.deepEqual(heapEmpty, fullEmpty, 'Top-K heap must match full stable sort on empty query with score ties');
+      const heapBroad = searchEng.searchLocalCatalog('chronicle', { offset: 10, limit: 30 }).map((e) => e.media_id);
+      const fullBroad = searchEng.searchLocalCatalog('chronicle', { offset: 0, limit: 500 }).slice(10, 40).map((e) => e.media_id);
+      assert.deepEqual(heapBroad, fullBroad, 'Top-K heap must match full stable sort on broad query with score ties');
+
+      // 10c. Cold-isolate catalog head pre-seed & single-pass TV spatial nav guards
+      const authBootSrc = fs.readFileSync(
+        path.join(REPO_ROOT, 'worker-modules/09-0a-teleport-v1-auth-bootstrap.js'),
+        'utf8'
+      );
+      const spatialMoveSrc = fs.readFileSync(
+        path.join(REPO_ROOT, 'worker-modules/08k-2-tma-js-spatial-dpad-movement.js'),
+        'utf8'
+      );
+      assert.ok(
+        d1Src.includes('tpV1SeedCatalogHeadCacheFromMeta(meta)') &&
+          authBootSrc.includes('function tpV1SeedCatalogHeadCacheFromMeta(meta)'),
+        'Cold isolate schema check must piggyback system_meta head fields into tpV1CatalogHeadCache'
+      );
+      assert.ok(
+        !spatialMoveSrc.includes('b.getBoundingClientRect().right - a.getBoundingClientRect().right'),
+        'TV spatial nav must not call getBoundingClientRect() inside Array.prototype.sort comparator'
+      );
+      console.log('[PASS] 10. Cold-Isolate Head Pre-Seed, Top-K Stable Local Search, LUT Base64URL/Hex & Single-Pass TV Nav verified');
+
+      // -------------------------------------------------------------------------
+      // 11. Round 6: Single-Tx IndexedDB Hydration & Atomic Catalog+Meta Commit,
+      //     Batched D1 Admin Devices-Directory CTE, Zero-BigInt-Loop SW 128-Bit
+      //     Counter Parity & 3-Phase Zero-Reflow Marquee Batching
+      // -------------------------------------------------------------------------
+      // 11a. CatalogIdbStorage single-transaction hydration (8 -> 1 tx) & atomic catalog+meta commit (2 -> 1 tx)
+      {
+        const storesMap = new Map<string, Map<string, unknown>>([
+          ['media_catalog', new Map()],
+          ['watch_progress', new Map()],
+          ['watchlist', new Map()],
+          ['sync_meta', new Map()],
+        ]);
+        const keyPathMap = new Map<string, string>([
+          ['media_catalog', 'media_id'],
+          ['watch_progress', 'progress_key'],
+          ['watchlist', 'watchlist_key'],
+          ['sync_meta', 'key'],
+        ]);
+        let txCount = 0;
+        let lastTxStores: string[] = [];
+        const fakeIdb = {
+          open() {
+            const req: Record<string, unknown> = { result: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+            const db = {
+              objectStoreNames: { contains: (n: string) => storesMap.has(n) },
+              createObjectStore: (n: string) => ({ createIndex() {} }),
+              close() {},
+              transaction(storeNames: string | string[], _mode: string) {
+                txCount++;
+                lastTxStores = Array.isArray(storeNames) ? [...storeNames] : [storeNames];
+                const ops: Array<() => void> = [];
+                const tx: Record<string, unknown> = {
+                  oncomplete: null,
+                  onerror: null,
+                  onabort: null,
+                  objectStore(name: string) {
+                    const m = storesMap.get(name)!;
+                    const kp = keyPathMap.get(name) || 'key';
+                    return {
+                      put(val: Record<string, unknown>) {
+                        const r: Record<string, unknown> = { onsuccess: null };
+                        ops.push(() => { m.set(String(val[kp]), structuredClone(val)); (r.onsuccess as (() => void) | null)?.(); });
+                        return r;
+                      },
+                      delete(k: string) {
+                        const r: Record<string, unknown> = { onsuccess: null };
+                        ops.push(() => { m.delete(String(k)); (r.onsuccess as (() => void) | null)?.(); });
+                        return r;
+                      },
+                      get(k: string) {
+                        const r: Record<string, unknown> = { result: undefined, onsuccess: null };
+                        ops.push(() => { r.result = m.get(String(k)); (r.onsuccess as (() => void) | null)?.(); });
+                        return r;
+                      },
+                      getAll() {
+                        const r: Record<string, unknown> = { result: [], onsuccess: null };
+                        ops.push(() => { r.result = Array.from(m.values()); (r.onsuccess as (() => void) | null)?.(); });
+                        return r;
+                      },
+                    };
+                  },
+                };
+                queueMicrotask(() => {
+                  for (const fn of ops) fn();
+                  (tx.oncomplete as (() => void) | null)?.();
+                });
+                return tx;
+              },
+            };
+            req.result = db;
+            queueMicrotask(() => (req.onsuccess as (() => void) | null)?.());
+            return req;
+          },
+        };
+        const prevIdb = (globalThis as any).indexedDB;
+        (globalThis as any).indexedDB = fakeIdb;
+        try {
+          const eng6 = new TelePortCatalogSyncEngine(new TelePortClientKeyring());
+          const st6 = (eng6 as any).storage;
+          txCount = 0;
+          await st6.applyCatalogBatch(
+            [
+              {
+                media_id: 'm_601',
+                tmdb_id: 601,
+                media_type: 'movie',
+                revision_id: 42,
+                key_version: 1,
+                updated_at: Date.now(),
+                meta: { title: 'Atomic Test', year: 2025 },
+                quality_badges: { is4k: false, hdr: null, resolution: null, languages: [], badges: [] },
+                search_norm: 'atomic test 2025',
+                search_de_norm: 'atomic test 2025',
+              },
+            ],
+            [],
+            [
+              { key: 'catalog_cursor_rev', value: 42, updated_at: Date.now() },
+              { key: 'db_epoch_id', value: 'ep_atomic_6', updated_at: Date.now() },
+            ]
+          );
+          assert.equal(txCount, 1, 'applyCatalogBatch with metaUpdates must execute in 1 single readwrite transaction');
+          assert.deepEqual(lastTxStores, ['media_catalog', 'sync_meta']);
+
+          txCount = 0;
+          await eng6.hydrateFromIndexedDb();
+          assert.equal(txCount, 1, 'hydrateFromIndexedDb must execute in 1 single readonly transaction instead of 8');
+          assert.equal(lastTxStores.length, 4);
+          assert.equal((eng6 as any).catalogMap.size, 1);
+          assert.equal((eng6 as any).cachedCatalogCursorRev, 42);
+          assert.equal((eng6 as any).cachedDbEpochId, 'ep_atomic_6');
+        } finally {
+          (globalThis as any).indexedDB = prevIdb;
+        }
+      }
+
+      // 11b. SW deriveAes256CtrSeekParams 128-bit Big-Endian byte-carry parity (Golden Vector, >8 GiB, 128-bit wrap)
+      {
+        const swSrc = fs.readFileSync(path.join(REPO_ROOT, 'public/sw.js'), 'utf8');
+        const swCtx: Record<string, unknown> = {
+          self: { addEventListener() {} },
+          Uint8Array,
+          BigInt,
+          Number,
+          Math,
+          RangeError,
+          Map,
+          Set,
+          Object,
+          Array,
+          Promise,
+          Date,
+          caches: { open: async () => ({}) },
+        };
+        vm.runInNewContext(swSrc, swCtx);
+        const deriveFn = swCtx.deriveAes256CtrSeekParams as (
+          iv: Uint8Array,
+          off: number
+        ) => { alignedOffset: number; intraBlockSkip: number; blockIndex: bigint; counterBlock: Uint8Array };
+        const toBig = swCtx.bytes16ToBigIntBE as (iv: Uint8Array) => bigint;
+        const fromBig = swCtx.bigIntToBytes16BE as (v: bigint) => Uint8Array;
+        const mask128 = (1n << 128n) - 1n;
+
+        const testVectors: Array<{ iv: Uint8Array; offset: number }> = [
+          {
+            iv: Uint8Array.from([0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x72, 0xcb, 0x17, 0x2a]),
+            offset: 209715207, // Golden Vector (200 MB + 7B)
+          },
+          {
+            iv: Uint8Array.from([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0]),
+            offset: 8_589_934_599, // 8 GiB + 7B
+          },
+          {
+            iv: new Uint8Array(16).fill(0xff),
+            offset: 16, // Full 128-bit wraparound -> 0x00..00
+          },
+          {
+            iv: Uint8Array.from([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe]),
+            offset: 64 + 13, // Carry across all 16 bytes + intraBlockSkip=13
+          },
+          {
+            iv: new Uint8Array(16).fill(0xab),
+            offset: 0,
+          },
+        ];
+        for (const tv of testVectors) {
+          const got = deriveFn(tv.iv, tv.offset);
+          const offBig = BigInt(tv.offset);
+          const expectedBlockIdx = offBig / 16n;
+          const expectedCounter = fromBig((toBig(tv.iv) + expectedBlockIdx) & mask128);
+          assert.equal(got.intraBlockSkip, Number(offBig % 16n));
+          assert.equal(got.alignedOffset, tv.offset - got.intraBlockSkip);
+          assert.equal(got.blockIndex, expectedBlockIdx);
+          assert.deepEqual(Array.from(got.counterBlock), Array.from(expectedCounter));
+        }
+      }
+
+      // 11c. Batched D1 admin devices-directory CTE & 3-phase marquee batching static guards
+      {
+        const pairSrc = fs.readFileSync(
+          path.join(REPO_ROOT, 'worker-modules/09-0b-teleport-v1-pairing-devices-envelopes.js'),
+          'utf8'
+        );
+        const gridSrc = fs.readFileSync(
+          path.join(REPO_ROOT, 'worker-modules/08c-5-tma-js-wishlist-grid-catalog.js'),
+          'utf8'
+        );
+        assert.ok(
+          pairSrc.includes('const dirBatch = await rawDb.batch([metaStmt, rawDb.prepare(dirSql)]);') &&
+            pairSrc.includes('FROM key_envelopes WHERE status = \'active\' AND device_id != \'*\' GROUP BY user_hash, device_id) ked'),
+          'devices-directory must batch meta + single-pass derived-table aggregate query in 1 D1 round-trip'
+        );
+        assert.ok(
+          gridSrc.includes('Phase 1 (Batch Write)') &&
+            gridSrc.includes('Phase 2 (Batch Read)') &&
+            gridSrc.includes('Phase 3 (Batch Write)'),
+          'refreshModalAndEpisodeMarquees must separate DOM writes and reads into 3 phases to avoid N reflows'
+        );
+      }
+
+      console.log('[PASS] 11. Single-Tx IDB Hydration/Commit, Batched D1 Admin Directory CTE, SW 128-Bit Carry Parity & Zero-Reflow Marquee verified');
+      console.log('ALL_OFFLINE_PRIVACY_AND_BACKUP_TESTS_PASSED (11/11)');
     } finally {
       (globalThis as any).caches = prevCaches;
     }

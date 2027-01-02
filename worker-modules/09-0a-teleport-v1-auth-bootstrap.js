@@ -1743,6 +1743,34 @@ async function tpV1GetCatalogTotalCountCached(rawDb, headMeta) {
   }
 }
 
+function tpV1SeedCatalogHeadCacheFromMeta(meta) {
+  if (!meta || typeof meta !== "object") return;
+  const epoch = String(meta.db_epoch_id || "").trim();
+  const rev = Number(meta.catalog_revision_id);
+  const kv = Number(meta.current_key_version || 0);
+  const minKv = Number(meta.min_write_key_version || 0);
+  if (!epoch || !Number.isFinite(rev) || rev < 0 || kv < 1 || minKv < 1) return;
+  const now = Date.now();
+  if (
+    tpV1CatalogHeadCache.db_epoch_id !== epoch ||
+    tpV1CatalogHeadCache.catalog_head_rev !== rev ||
+    tpV1CatalogHeadCache.current_key_version !== kv ||
+    tpV1CatalogHeadCache.min_write_key_version !== minKv
+  ) {
+    tpV1CatalogSnapRamCache.clear();
+  }
+  tpV1CatalogHeadCache = {
+    expiresAt: now + TP_V1_CATALOG_HEAD_TTL_MS,
+    db_epoch_id: epoch,
+    catalog_head_rev: rev,
+    current_key_version: kv,
+    min_write_key_version: minKv,
+    catalog_total: tpV1CatalogHeadCache.catalog_total || 0,
+    catalog_total_rev: tpV1CatalogHeadCache.catalog_total_rev ?? -1,
+    catalog_total_epoch: tpV1CatalogHeadCache.catalog_total_epoch || "",
+  };
+}
+
 async function tpV1GetCatalogHeadMeta(rawDb, fallbackCaller = null) {
   const now = Date.now();
   const hasFreshCallerMeta = Boolean(

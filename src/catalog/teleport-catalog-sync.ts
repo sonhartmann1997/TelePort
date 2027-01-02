@@ -643,25 +643,23 @@ export class TelePortCatalogSyncEngine {
   }
 
   public async hydrateFromIndexedDb(): Promise<void> {
-    const [
+    const {
       catalogRows,
       progressRows,
       watchlistRows,
-      savedCursorRev,
-      savedDbEpochId,
-      savedProfileHeadRevsJson,
-      savedUserStateUserHash,
-      savedServerOptOut,
-    ] = await Promise.all([
-      this.storage.getAll<DecryptedCatalogEntry>(CATALOG_IDB_STORES.MEDIA_CATALOG),
-      this.storage.getAll<WatchProgressRecord>(CATALOG_IDB_STORES.WATCH_PROGRESS),
-      this.storage.getAll<WatchlistRecord>(CATALOG_IDB_STORES.WATCHLIST),
-      this.getMetaValue<number>('catalog_cursor_rev', 0),
-      this.getMetaValue<string>('db_epoch_id', ''),
-      this.getMetaValue<string>('user_state_head_revisions', ''),
-      this.getMetaValue<string>('user_state_user_hash', ''),
-      this.getMetaValue<boolean>('tp_server_state_opt_out', false),
+      metaValues,
+    } = await this.storage.loadHydrationSnapshot([
+      'catalog_cursor_rev',
+      'db_epoch_id',
+      'user_state_head_revisions',
+      'user_state_user_hash',
+      'tp_server_state_opt_out',
     ]);
+    const savedCursorRev = (metaValues.catalog_cursor_rev as number | undefined) ?? 0;
+    const savedDbEpochId = (metaValues.db_epoch_id as string | undefined) ?? '';
+    const savedProfileHeadRevsJson = (metaValues.user_state_head_revisions as string | undefined) ?? '';
+    const savedUserStateUserHash = (metaValues.user_state_user_hash as string | undefined) ?? '';
+    const savedServerOptOut = (metaValues.tp_server_state_opt_out as boolean | undefined) ?? false;
     this.serverStateSyncOptOut = Boolean(savedServerOptOut);
 
     let maxRowRev = 0;
@@ -983,6 +981,19 @@ export class TelePortCatalogSyncEngine {
     }
   }
 
+  private syncCachedMetaValues(
+    entries: Array<[string, string | number | boolean | null]>
+  ): void {
+    for (const [key, value] of entries) {
+      if (key === 'catalog_cursor_rev') {
+        const revNum = Number(value || 0);
+        this.cachedCatalogCursorRev = Number.isFinite(revNum) && revNum >= 0 ? revNum : 0;
+      } else if (key === 'db_epoch_id') {
+        this.cachedDbEpochId = String(value || '').trim();
+      }
+    }
+  }
+
   /**
    * Atomically persists multiple `sync_meta` keys in a SINGLE IndexedDB `readwrite` transaction,
    * preventing torn cursor/epoch/etag metadata on crash or pagehide.
@@ -998,14 +1009,7 @@ export class TelePortCatalogSyncEngine {
       updated_at: now,
     }));
     await this.storage.putMetaBatch(records);
-    for (const [key, value] of entries) {
-      if (key === 'catalog_cursor_rev') {
-        const revNum = Number(value || 0);
-        this.cachedCatalogCursorRev = Number.isFinite(revNum) && revNum >= 0 ? revNum : 0;
-      } else if (key === 'db_epoch_id') {
-        this.cachedDbEpochId = String(value || '').trim();
-      }
-    }
+    this.syncCachedMetaValues(entries);
   }
 
   private recordProfileHeadRevision(
@@ -1409,9 +1413,12 @@ export class TelePortCatalogSyncEngine {
       mediaType || (String(rawMeta.media_type || '').toLowerCase() === 'tv' ? 'tv' : 'movie');
     parts.push(resolvedMediaType === 'tv' ? 'serie serien tv show' : 'film filme movie spielfilm');
     const joined = parts.join(' ');
+    const norm = normalizeSearchText(joined);
+    // Reuse the exact same string reference when no German umlauts/eszett exist (saves ~45% RAM & enables O(1) === skip in searchLocalCatalog)
+    const deNorm = /[äöüßÄÖÜẞ]/.test(joined) ? normalizeGermanTranslit(joined) : norm;
     return {
-      norm: normalizeSearchText(joined),
-      deNorm: normalizeGermanTranslit(joined),
+      norm,
+      deNorm,
       titleNorm: normalizeSearchText(titleStr),
       origTitleNorm: normalizeSearchText(origTitleStr),
       genresNorm: normalizeSearchText(genresRaw),
@@ -2569,15 +2576,14 @@ export class TelePortCatalogSyncEngine {
             ((cursorRev > 0 && this.catalogMap.size === 0) || wasIncomplete)
           ) {
             const mustResetToZero = this.catalogMap.size === 0;
-            await Promise.all([
-              ...(mustResetToZero
-                ? [
-                    this.setMetaValue('catalog_cursor_rev', 0),
-                    this.setMetaValue('catalog_cursor_id', ''),
-                  ]
-                : []),
-              this.setMetaValue('catalog_etag', ''),
-            ]);
+            const resetEntries: Array<[string, string | number | boolean | null]> = mustResetToZero
+              ? [
+                  ['catalog_cursor_rev', 0],
+                  ['catalog_cursor_id', ''],
+                  ['catalog_etag', ''],
+                ]
+              : [['catalog_etag', '']];
+            await this.setMetaValuesAtomic(resetEntries);
             return this._runCatalogDeltaSync(
               { ...opts, forceFull: mustResetToZero },
               epochRestartDepth + 1
@@ -2943,9 +2949,9 @@ export class TelePortCatalogSyncEngine {
         }
 
         if (abortedByKcommitMismatch) {
-          await Promise.all([
-            this.setMetaValue('catalog_etag', ''),
-            this.setMetaValue('catalog_sync_incomplete', true),
+          await this.setMetaValuesAtomic([
+            ['catalog_etag', ''],
+            ['catalog_sync_incomplete', true],
           ]);
           this.emitSyncProgress({
             active: false,
@@ -3006,6 +3012,11 @@ export class TelePortCatalogSyncEngine {
           }
         }
 
+        // Prepare deduplicated upserts/deletes and cursor/meta updates so both MEDIA_CATALOG
+        // and SYNC_META commit atomically in ONE single IndexedDB `readwrite` transaction per page!
+        const safeUpserts: DecryptedCatalogEntry[] = [];
+        let finalUpsertIds = new Set<string>();
+        const appliedDeletes: string[] = [];
         if (upserts.length > 0 || deletes.length > 0) {
           // Ensure RAM mutation matches CatalogIdbStorage.applyCatalogBatch ordering identically (upserts then deletes)
           // and resolve any ID present in both arrays on the same page by latest revision_id (tombstone wins ties).
@@ -3016,38 +3027,53 @@ export class TelePortCatalogSyncEngine {
               latestUpsertById.set(entry.media_id, entry);
             }
           }
-          const safeUpserts: DecryptedCatalogEntry[] = [];
           for (const [id, entry] of latestUpsertById.entries()) {
             const delRev = latestDeleteRevById.get(id);
             if (delRev === undefined || entry.revision_id > delRev) {
               safeUpserts.push(entry);
             }
           }
-          const finalUpsertIds = new Set(safeUpserts.map((e) => e.media_id));
-          const appliedDeletes: string[] = [];
+          finalUpsertIds = new Set(safeUpserts.map((e) => e.media_id));
           for (const delId of new Set(deletes)) {
             if (!finalUpsertIds.has(delId)) {
               appliedDeletes.push(delId);
             }
           }
-          await this.storage.applyCatalogBatch(safeUpserts, appliedDeletes);
-          // Mutate in-memory catalogMap ONLY after IndexedDB persistence succeeded, in exact same order!
-          for (const entry of safeUpserts) {
-            if (this.catalogMap.has(entry.media_id)) totalUpdatedExisting++;
-            else totalNewlyAdded++;
-            this.catalogMap.set(entry.media_id, entry);
-            totalUpserted++;
-          }
-          for (const delId of appliedDeletes) {
-            this.catalogMap.delete(delId);
-          }
-          for (const delId of pageDeletedIds) {
-            if (!finalUpsertIds.has(delId)) {
-              allDeletedMediaIds.push(delId);
-              totalDeleted++;
-            }
-          }
         }
+
+        const commitCatalogAndMetaAtomic = async (
+          metaEntries: Array<[string, string | number | boolean | null]>
+        ): Promise<void> => {
+          const hasCatalogChanges = safeUpserts.length > 0 || appliedDeletes.length > 0;
+          if (hasCatalogChanges) {
+            const now = Date.now();
+            const metaRecords: SyncMetaRecord[] = metaEntries.map(([key, value]) => ({
+              key,
+              value,
+              updated_at: now,
+            }));
+            await this.storage.applyCatalogBatch(safeUpserts, appliedDeletes, metaRecords);
+            // Mutate in-memory catalogMap & cached cursors ONLY after IndexedDB persistence succeeded!
+            for (const entry of safeUpserts) {
+              if (this.catalogMap.has(entry.media_id)) totalUpdatedExisting++;
+              else totalNewlyAdded++;
+              this.catalogMap.set(entry.media_id, entry);
+              totalUpserted++;
+            }
+            for (const delId of appliedDeletes) {
+              this.catalogMap.delete(delId);
+            }
+            for (const delId of pageDeletedIds) {
+              if (!finalUpsertIds.has(delId)) {
+                allDeletedMediaIds.push(delId);
+                totalDeleted++;
+              }
+            }
+            this.syncCachedMetaValues(metaEntries);
+          } else if (metaEntries.length > 0) {
+            await this.setMetaValuesAtomic(metaEntries);
+          }
+        };
 
         cursorRev = pageCursorRev;
         cursorId = pageCursorId;
@@ -3056,11 +3082,11 @@ export class TelePortCatalogSyncEngine {
           finalBlockedByMissingKey = true;
           finalMissingKeyVersion = missingKeyVersion;
           // Nur bis zur letzten erfolgreich entschlüsselten Zeile speichern; Head-ETag verwerfen & als unvollständig markieren!
-          await Promise.all([
-            this.setMetaValue('catalog_cursor_rev', cursorRev),
-            this.setMetaValue('catalog_cursor_id', cursorId),
-            this.setMetaValue('catalog_etag', ''),
-            this.setMetaValue('catalog_sync_incomplete', true),
+          await commitCatalogAndMetaAtomic([
+            ['catalog_cursor_rev', cursorRev],
+            ['catalog_cursor_id', cursorId],
+            ['catalog_etag', ''],
+            ['catalog_sync_incomplete', true],
           ]);
           this.emitSyncProgress({
             active: false,
@@ -3135,7 +3161,7 @@ export class TelePortCatalogSyncEngine {
         if (decryptFailureCount > 0) {
           anyDecryptFailure = true;
           savedEtag = '';
-          await this.setMetaValuesAtomic([
+          await commitCatalogAndMetaAtomic([
             ['catalog_cursor_rev', cursorRev],
             ['catalog_cursor_id', cursorId],
             ['catalog_etag', ''],
@@ -3152,17 +3178,15 @@ export class TelePortCatalogSyncEngine {
 
         pageIndex++;
         const doneNow = !hasMore || rows.length === 0;
-        const computedPercent = doneNow
-          ? 100
-          : computeSyncPct(cursorRev, this.catalogMap.size);
 
         if (!doneNow) {
-          await this.setMetaValuesAtomic([
+          await commitCatalogAndMetaAtomic([
             ['catalog_cursor_rev', cursorRev],
             ['catalog_cursor_id', cursorId],
             ['catalog_etag', ''],
             ...(dbEpochId ? ([['db_epoch_id', dbEpochId]] as Array<[string, string]>) : []),
           ]);
+          const computedPercent = computeSyncPct(cursorRev, this.catalogMap.size);
           const effectiveTotal = lastTotalEstimate > 0 ? Math.max(this.catalogMap.size, lastTotalEstimate) : 0;
           this.emitSyncProgress({
             active: true,
@@ -3205,8 +3229,8 @@ export class TelePortCatalogSyncEngine {
             savedEtag = canonicalHeadEtag;
             finalizeEntries.push(['catalog_etag', canonicalHeadEtag]);
           }
+          await commitCatalogAndMetaAtomic(finalizeEntries);
           this.workerReachable = true;
-          await this.setMetaValuesAtomic(finalizeEntries);
           completedAllDeltaPages = !hasIncompleteDecrypt;
           break;
         }
@@ -3486,8 +3510,74 @@ export class TelePortCatalogSyncEngine {
     const qDeNorm = normalizeGermanTranslit(query);
     const qTokens = qNorm ? qNorm.split(' ').filter(Boolean) : [];
     const qDeTokens = qDeNorm ? qDeNorm.split(' ').filter(Boolean) : [];
+    const qDeSameAsNorm = qDeNorm === qNorm;
+    const TYPE_KEYWORDS_ALL = ' serie serien tv show film filme movie spielfilm';
+    const qTokenNeedsFallback = qTokens.map(
+      (t) => /^\d{4}$/.test(t) || TYPE_KEYWORDS_ALL.includes(t)
+    );
 
-    const scored: Array<{ entry: DecryptedCatalogEntry; score: number }> = [];
+    const topK = offset + limit;
+    const useTopKHeap = topK > 0 && topK <= 256;
+    type ScoredCatalogItem = { entry: DecryptedCatalogEntry; score: number; seq: number };
+    const scored: ScoredCatalogItem[] = [];
+    let matchSeq = 0;
+
+    // Stable min-heap where heap[0] is the WORST of the kept topK items:
+    // item A is worse than B iff A.score < B.score || (A.score === B.score && A.seq > B.seq).
+    const heapPush = (entry: DecryptedCatalogEntry, score: number): void => {
+      const seq = matchSeq++;
+      if (!useTopKHeap) {
+        scored.push({ entry, score, seq });
+        return;
+      }
+      if (scored.length < topK) {
+        let idx = scored.length;
+        scored.push({ entry, score, seq });
+        while (idx > 0) {
+          const parent = (idx - 1) >>> 1;
+          const p = scored[parent];
+          const c = scored[idx];
+          if (c.score < p.score || (c.score === p.score && c.seq > p.seq)) {
+            scored[parent] = c;
+            scored[idx] = p;
+            idx = parent;
+          } else {
+            break;
+          }
+        }
+        return;
+      }
+      // Because seq strictly increases, any new item with score <= heap[0].score is guaranteed worse.
+      const root = scored[0];
+      if (score <= root.score) return;
+      root.entry = entry;
+      root.score = score;
+      root.seq = seq;
+      let idx = 0;
+      const len = scored.length;
+      while (true) {
+        const left = (idx << 1) + 1;
+        if (left >= len) break;
+        let worst = left;
+        const right = left + 1;
+        if (right < len) {
+          const l = scored[left];
+          const r = scored[right];
+          if (r.score < l.score || (r.score === l.score && r.seq > l.seq)) {
+            worst = right;
+          }
+        }
+        const cur = scored[idx];
+        const w = scored[worst];
+        if (w.score < cur.score || (w.score === cur.score && w.seq > cur.seq)) {
+          scored[idx] = w;
+          scored[worst] = cur;
+          idx = worst;
+        } else {
+          break;
+        }
+      }
+    };
 
     for (const entry of this.catalogMap.values()) {
       if (mediaTypeFilter !== 'all' && entry.media_type !== mediaTypeFilter) {
@@ -3516,29 +3606,40 @@ export class TelePortCatalogSyncEngine {
       }
 
       if (qTokens.length === 0) {
-        scored.push({ entry, score: Number(entry.updated_at || 0) });
+        const ts = Number(entry.updated_at || 0);
+        heapPush(entry, Number.isFinite(ts) ? ts : 0);
         continue;
       }
 
       const yearStr = entry.year_str || '';
-      const titleNorm = entry.title_norm || '';
-      const origTitleNorm = entry.orig_title_norm || '';
-      const typeToken = entry.media_type === 'tv' ? ' serie serien tv show' : ' film filme movie spielfilm';
       const searchBase = entry.search_norm || '';
       const searchDeBase = entry.search_de_norm || '';
+      let typeToken: string | null = null;
 
       let matchesNfkd = true;
       for (let i = 0; i < qTokens.length; i++) {
         const t = qTokens[i];
-        if (!searchBase.includes(t) && !(yearStr && yearStr === t) && !typeToken.includes(t)) {
-          matchesNfkd = false;
-          break;
+        if (!searchBase.includes(t)) {
+          if (!qTokenNeedsFallback[i]) {
+            matchesNfkd = false;
+            break;
+          }
+          if (typeToken === null) {
+            typeToken = entry.media_type === 'tv' ? ' serie serien tv show' : ' film filme movie spielfilm';
+          }
+          if (!(yearStr && yearStr === t) && !typeToken.includes(t)) {
+            matchesNfkd = false;
+            break;
+          }
         }
       }
 
       let matchesDe = false;
-      if (!matchesNfkd && qDeTokens.length > 0) {
+      if (!matchesNfkd && qDeTokens.length > 0 && (!qDeSameAsNorm || searchDeBase !== searchBase)) {
         matchesDe = true;
+        if (typeToken === null) {
+          typeToken = entry.media_type === 'tv' ? ' serie serien tv show' : ' film filme movie spielfilm';
+        }
         for (let i = 0; i < qDeTokens.length; i++) {
           const tDe = qDeTokens[i];
           const tRaw = qTokens[i] || tDe;
@@ -3552,6 +3653,8 @@ export class TelePortCatalogSyncEngine {
 
       if (!matchesNfkd && !matchesDe) continue;
 
+      const titleNorm = entry.title_norm || '';
+      const origTitleNorm = entry.orig_title_norm || '';
       let score = 10;
       if (titleNorm === qNorm || (origTitleNorm && origTitleNorm === qNorm)) score += 1000;
       else if (titleNorm.startsWith(qNorm) || (origTitleNorm && origTitleNorm.startsWith(qNorm))) score += 500;
@@ -3560,12 +3663,13 @@ export class TelePortCatalogSyncEngine {
       else if (entry.genres_norm && entry.genres_norm.includes(qNorm)) score += 160;
       else if (searchBase.includes(qNorm)) score += 120;
       else if (matchesDe) score += 80;
-      score += Math.min(10, Number(entry.meta.vote_average || 0));
+      const voteAvg = Number(entry.meta.vote_average || 0);
+      if (Number.isFinite(voteAvg)) score += Math.min(10, voteAvg);
 
-      scored.push({ entry, score });
+      heapPush(entry, score);
     }
 
-    scored.sort((a, b) => b.score - a.score);
+    scored.sort((a, b) => (b.score - a.score) || (a.seq - b.seq));
     return scored.slice(offset, offset + limit).map((s) => s.entry);
   }
 

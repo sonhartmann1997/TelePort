@@ -90,10 +90,19 @@ export function randomBytes(length: number): Uint8Array {
   return out;
 }
 
+const HEX_ENCODE_LUT: string[] = Array.from({ length: 256 }, (_, i) =>
+  i.toString(16).padStart(2, '0')
+);
+const B64U_ENCODE_CODES = new Uint8Array(64);
+{
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  for (let i = 0; i < 64; i++) B64U_ENCODE_CODES[i] = chars.charCodeAt(i);
+}
+
 export function bytesToHex(bytes: Uint8Array): string {
   let hex = '';
   for (let i = 0; i < bytes.length; i++) {
-    hex += bytes[i].toString(16).padStart(2, '0');
+    hex += HEX_ENCODE_LUT[bytes[i]];
   }
   return hex;
 }
@@ -111,13 +120,32 @@ export function hexToBytes(hex: string): Uint8Array {
 }
 
 export function bytesToBase64Url(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const sub = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...sub);
+  const len = bytes.length;
+  if (len === 0) return '';
+  const rem = len % 3;
+  const fullLen = len - rem;
+  const outLen = ((fullLen / 3) << 2) + (rem === 0 ? 0 : rem + 1);
+  const out = new Uint8Array(outLen);
+  let o = 0;
+  for (let i = 0; i < fullLen; i += 3) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out[o++] = B64U_ENCODE_CODES[(n >>> 18) & 63];
+    out[o++] = B64U_ENCODE_CODES[(n >>> 12) & 63];
+    out[o++] = B64U_ENCODE_CODES[(n >>> 6) & 63];
+    out[o++] = B64U_ENCODE_CODES[n & 63];
   }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  if (rem === 1) {
+    const b0 = bytes[fullLen];
+    out[o++] = B64U_ENCODE_CODES[b0 >>> 2];
+    out[o] = B64U_ENCODE_CODES[(b0 & 0x03) << 4];
+  } else if (rem === 2) {
+    const b0 = bytes[fullLen];
+    const b1 = bytes[fullLen + 1];
+    out[o++] = B64U_ENCODE_CODES[b0 >>> 2];
+    out[o++] = B64U_ENCODE_CODES[((b0 & 0x03) << 4) | (b1 >>> 4)];
+    out[o] = B64U_ENCODE_CODES[(b1 & 0x0f) << 2];
+  }
+  return textDecoder.decode(out);
 }
 
 export function base64UrlToBytes(b64u: string): Uint8Array {

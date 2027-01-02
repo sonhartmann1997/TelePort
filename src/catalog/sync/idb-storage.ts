@@ -160,6 +160,89 @@ export class CatalogIdbStorage {
     });
   }
 
+  /**
+   * Loads `media_catalog`, `watch_progress`, `watchlist`, and the requested `sync_meta` keys
+   * in ONE single multi-store `readonly` IndexedDB transaction instead of 8 separate transactions
+   * on app boot, providing an atomically consistent point-in-time snapshot.
+   */
+  public async loadHydrationSnapshot(metaKeys: string[]): Promise<{
+    catalogRows: DecryptedCatalogEntry[];
+    progressRows: WatchProgressRecord[];
+    watchlistRows: WatchlistRecord[];
+    metaValues: Record<string, unknown>;
+  }> {
+    const db = await this.open();
+    if (!db) {
+      const metaValues: Record<string, unknown> = {};
+      for (const k of metaKeys) {
+        const rec = this.ramMeta.get(k);
+        if (rec && rec.value !== null && rec.value !== undefined) {
+          metaValues[k] = rec.value;
+        }
+      }
+      return {
+        catalogRows: Array.from(this.ramCatalog.values()),
+        progressRows: Array.from(this.ramProgress.values()),
+        watchlistRows: Array.from(this.ramWatchlist.values()),
+        metaValues,
+      };
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      let catalogRows: DecryptedCatalogEntry[] = [];
+      let progressRows: WatchProgressRecord[] = [];
+      let watchlistRows: WatchlistRecord[] = [];
+      const metaValues: Record<string, unknown> = {};
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve({ catalogRows, progressRows, watchlistRows, metaValues });
+      };
+      try {
+        const storeNames = [
+          CATALOG_IDB_STORES.MEDIA_CATALOG,
+          CATALOG_IDB_STORES.WATCH_PROGRESS,
+          CATALOG_IDB_STORES.WATCHLIST,
+          CATALOG_IDB_STORES.SYNC_META,
+        ];
+        const tx = db.transaction(storeNames, 'readonly');
+        const catReq = tx.objectStore(CATALOG_IDB_STORES.MEDIA_CATALOG).getAll();
+        catReq.onsuccess = () => {
+          if (Array.isArray(catReq.result)) {
+            catalogRows = catReq.result as DecryptedCatalogEntry[];
+          }
+        };
+        const progReq = tx.objectStore(CATALOG_IDB_STORES.WATCH_PROGRESS).getAll();
+        progReq.onsuccess = () => {
+          if (Array.isArray(progReq.result)) {
+            progressRows = progReq.result as WatchProgressRecord[];
+          }
+        };
+        const wlReq = tx.objectStore(CATALOG_IDB_STORES.WATCHLIST).getAll();
+        wlReq.onsuccess = () => {
+          if (Array.isArray(wlReq.result)) {
+            watchlistRows = wlReq.result as WatchlistRecord[];
+          }
+        };
+        const metaStore = tx.objectStore(CATALOG_IDB_STORES.SYNC_META);
+        for (const key of metaKeys) {
+          const req = metaStore.get(key);
+          req.onsuccess = () => {
+            const rec = req.result as SyncMetaRecord | undefined;
+            if (rec && rec.value !== null && rec.value !== undefined) {
+              metaValues[key] = rec.value;
+            }
+          };
+        }
+        tx.oncomplete = done;
+        tx.onerror = done;
+        tx.onabort = done;
+      } catch (_err) {
+        done();
+      }
+    });
+  }
+
   public async get<T>(storeName: string, key: string): Promise<T | null> {
     const db = await this.open();
     if (!db) {
@@ -310,8 +393,10 @@ export class CatalogIdbStorage {
 
   public async applyCatalogBatch(
     upserts: DecryptedCatalogEntry[],
-    deletes: string[]
+    deletes: string[],
+    metaUpdates?: SyncMetaRecord[]
   ): Promise<void> {
+    const hasMeta = Array.isArray(metaUpdates) && metaUpdates.length > 0;
     const db = await this.open();
     if (!db) {
       for (const item of upserts) {
@@ -319,6 +404,11 @@ export class CatalogIdbStorage {
       }
       for (const id of deletes) {
         this.ramCatalog.delete(id);
+      }
+      if (hasMeta) {
+        for (const rec of metaUpdates) {
+          this.ramMeta.set(rec.key, rec);
+        }
       }
       return;
     }
@@ -330,13 +420,22 @@ export class CatalogIdbStorage {
         reject(new CatalogIdbError('applyCatalogBatch', cause));
       };
       try {
-        const tx = db.transaction(CATALOG_IDB_STORES.MEDIA_CATALOG, 'readwrite');
+        const storeScope: string | string[] = hasMeta
+          ? [CATALOG_IDB_STORES.MEDIA_CATALOG, CATALOG_IDB_STORES.SYNC_META]
+          : CATALOG_IDB_STORES.MEDIA_CATALOG;
+        const tx = db.transaction(storeScope, 'readwrite');
         const store = tx.objectStore(CATALOG_IDB_STORES.MEDIA_CATALOG);
         for (const item of upserts) {
           store.put(item);
         }
         for (const id of deletes) {
           store.delete(id);
+        }
+        if (hasMeta) {
+          const metaStore = tx.objectStore(CATALOG_IDB_STORES.SYNC_META);
+          for (const rec of metaUpdates) {
+            metaStore.put(rec);
+          }
         }
         tx.oncomplete = () => {
           if (settled) return;
