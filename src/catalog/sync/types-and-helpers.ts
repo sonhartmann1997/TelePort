@@ -532,13 +532,20 @@ export interface FocusHintSnapshot {
 // 1. 0-Request Umlaut & Diacritics Normalization + Quality Badge Extraction
 // ============================================================================
 
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+const HAS_GERMAN_UMLAUT_RE = /[äöüßÄÖÜẞ]/;
+
 /**
  * Normalizes text for 0-request local search using canonical NFKD decomposition:
  * `.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()`
  * Matches "Shōgun" <-> "shogun", "Für" <-> "fur", "Ärzte" <-> "arzte".
  */
 export function normalizeSearchText(input: string): string {
-  return String(input || '')
+  const s = String(input || '');
+  if (!NON_ASCII_RE.test(s)) {
+    return s.toLowerCase().replace(/\s+/g, ' ').trim();
+  }
+  return s
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
@@ -551,7 +558,11 @@ export function normalizeSearchText(input: string): string {
  * also match "Für" / "Ärzte" alongside NFKD matching.
  */
 export function normalizeGermanTranslit(input: string): string {
-  return String(input || '')
+  const s = String(input || '');
+  if (!HAS_GERMAN_UMLAUT_RE.test(s)) {
+    return normalizeSearchText(s);
+  }
+  return s
     .toLowerCase()
     .replace(/ä/g, 'ae')
     .replace(/ö/g, 'oe')

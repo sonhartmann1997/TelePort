@@ -287,7 +287,10 @@ async function tpV20DrainDueBotVipAlerts(env, rawDb, nowMs = Date.now(), maxPerT
         )
         .bind(nowMs)
         .first();
-    } catch {
+    } catch (probeErr) {
+      if (/no such table.*vip_watch_alerts/i.test(String(probeErr?.message || probeErr || ""))) {
+        tpV20AlertsIdleUntilByDb.set(rawDb, nowMs + TP_V20_ALERTS_CRON_IDLE_COOLDOWN_MS);
+      }
       return { sent: 0, deferred: 0, skipped: true };
     }
     if (!dueProbe || Number(dueProbe.has_due || 0) !== 1) {

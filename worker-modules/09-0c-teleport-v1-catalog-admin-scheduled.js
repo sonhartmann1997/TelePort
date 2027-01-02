@@ -5140,16 +5140,33 @@ async function runTeleportV1ScheduledTick(event, env, ctx, prefetchedReplProbe =
   const TP_V1_INVITE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days post-expiry / post-revocation
   const inviteCutoff = now - TP_V1_INVITE_RETENTION_MS;
   const liveTicketCutoff = now - 60 * 60 * 1000; // 1 hour post-expiry
+  const staleAlertCutoff = now - 30 * 24 * 60 * 60 * 1000;
+
+  const baseCleanupProbeSql =
+    "SELECT (SELECT last_cleanup_at FROM system_meta WHERE id = 1) AS last_cleanup_at, EXISTS(SELECT 1 FROM pairing_sessions WHERE expires_at < ?1) AS has_pairing, EXISTS(SELECT 1 FROM admin_nonces WHERE expires_at < ?2) AS has_nonces, EXISTS(SELECT 1 FROM user_state_idempotency WHERE expires_at < ?2) AS has_idem, EXISTS(SELECT 1 FROM active_delivery_chunks WHERE last_used_at < ?3) AS has_delivery, EXISTS(SELECT 1 FROM invite_tokens WHERE expires_at < ?4 OR ((is_revoked = 1 OR used_count >= max_uses) AND created_at < ?4)) AS has_invites, EXISTS(SELECT 1 FROM welcome_envelopes WHERE expires_at_ms < ?4 OR (status IN ('completed','revoked','burned') AND created_at_ms < ?4)) AS has_welcome, EXISTS(SELECT 1 FROM club_cards c WHERE ((c.expires_at_ms > 0 AND c.expires_at_ms < ?4) OR (c.status IN ('revoked','burned') AND (CASE WHEN c.last_used_at_ms > c.created_at_ms THEN c.last_used_at_ms ELSE c.created_at_ms END) < ?4)) AND NOT EXISTS (SELECT 1 FROM club_cards s WHERE s.user_hash = c.user_hash AND s.card_id != c.card_id AND ((c.paired_card_id != '' AND s.card_id = c.paired_card_id) OR s.paired_card_id = c.card_id OR s.card_id = c.card_id || '_fb' OR c.card_id = s.card_id || '_fb') AND NOT ((s.expires_at_ms > 0 AND s.expires_at_ms < ?4) OR (s.status IN ('revoked','burned') AND (CASE WHEN s.last_used_at_ms > s.created_at_ms THEN s.last_used_at_ms ELSE s.created_at_ms END) < ?4)))) AS has_club_cards, EXISTS(SELECT 1 FROM live_pairing_tickets WHERE expires_at_ms < ?5) AS has_live_tickets, EXISTS(SELECT 1 FROM allowed_users u WHERE u.user_hash LIKE 'br_%' AND u.role != 'admin' AND u.status = 'active' AND NOT EXISTS (SELECT 1 FROM user_devices d WHERE d.user_hash = u.user_hash) AND NOT EXISTS (SELECT 1 FROM club_cards c WHERE c.user_hash = u.user_hash AND c.status = 'active') AND NOT EXISTS (SELECT 1 FROM welcome_envelopes w WHERE w.target_user_hash = u.user_hash AND w.status IN ('pending','claimed_lock') AND w.expires_at_ms > ?2) AND NOT EXISTS (SELECT 1 FROM live_pairing_tickets lt WHERE lt.target_user_hash = u.user_hash AND lt.status IN ('waiting','approved') AND lt.expires_at_ms > ?2) AND NOT EXISTS (SELECT 1 FROM recovery_vaults rv WHERE rv.user_hash = u.user_hash) AND NOT EXISTS (SELECT 1 FROM br_password_accounts bpa WHERE bpa.user_hash = u.user_hash)) AS has_orphan_br_users";
+  const fullCleanupProbeSql =
+    baseCleanupProbeSql +
+    ", EXISTS(SELECT 1 FROM vip_watch_alerts WHERE (status IN ('notified','dismissed') AND created_at < ?6) OR (status = 'available' AND available_at > 0 AND available_at < ?6)) AS has_stale_alerts";
 
   let probe = null;
   try {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
-    probe = await rawDb
-      .prepare(
-        "SELECT (SELECT last_cleanup_at FROM system_meta WHERE id = 1) AS last_cleanup_at, EXISTS(SELECT 1 FROM pairing_sessions WHERE expires_at < ?1) AS has_pairing, EXISTS(SELECT 1 FROM admin_nonces WHERE expires_at < ?2) AS has_nonces, EXISTS(SELECT 1 FROM user_state_idempotency WHERE expires_at < ?2) AS has_idem, EXISTS(SELECT 1 FROM active_delivery_chunks WHERE last_used_at < ?3) AS has_delivery, EXISTS(SELECT 1 FROM invite_tokens WHERE expires_at < ?4 OR ((is_revoked = 1 OR used_count >= max_uses) AND created_at < ?4)) AS has_invites, EXISTS(SELECT 1 FROM welcome_envelopes WHERE expires_at_ms < ?4 OR (status IN ('completed','revoked','burned') AND created_at_ms < ?4)) AS has_welcome, EXISTS(SELECT 1 FROM club_cards c WHERE ((c.expires_at_ms > 0 AND c.expires_at_ms < ?4) OR (c.status IN ('revoked','burned') AND (CASE WHEN c.last_used_at_ms > c.created_at_ms THEN c.last_used_at_ms ELSE c.created_at_ms END) < ?4)) AND NOT EXISTS (SELECT 1 FROM club_cards s WHERE s.user_hash = c.user_hash AND s.card_id != c.card_id AND ((c.paired_card_id != '' AND s.card_id = c.paired_card_id) OR s.paired_card_id = c.card_id OR s.card_id = c.card_id || '_fb' OR c.card_id = s.card_id || '_fb') AND NOT ((s.expires_at_ms > 0 AND s.expires_at_ms < ?4) OR (s.status IN ('revoked','burned') AND (CASE WHEN s.last_used_at_ms > s.created_at_ms THEN s.last_used_at_ms ELSE s.created_at_ms END) < ?4)))) AS has_club_cards, EXISTS(SELECT 1 FROM live_pairing_tickets WHERE expires_at_ms < ?5) AS has_live_tickets, EXISTS(SELECT 1 FROM allowed_users u WHERE u.user_hash LIKE 'br_%' AND u.role != 'admin' AND u.status = 'active' AND NOT EXISTS (SELECT 1 FROM user_devices d WHERE d.user_hash = u.user_hash) AND NOT EXISTS (SELECT 1 FROM club_cards c WHERE c.user_hash = u.user_hash AND c.status = 'active') AND NOT EXISTS (SELECT 1 FROM welcome_envelopes w WHERE w.target_user_hash = u.user_hash AND w.status IN ('pending','claimed_lock') AND w.expires_at_ms > ?2) AND NOT EXISTS (SELECT 1 FROM live_pairing_tickets lt WHERE lt.target_user_hash = u.user_hash AND lt.status IN ('waiting','approved') AND lt.expires_at_ms > ?2) AND NOT EXISTS (SELECT 1 FROM recovery_vaults rv WHERE rv.user_hash = u.user_hash) AND NOT EXISTS (SELECT 1 FROM br_password_accounts bpa WHERE bpa.user_hash = u.user_hash)) AS has_orphan_br_users"
-      )
-      .bind(now - 60000, now, now - TP_V1_DELIVERY_TTL_MS, inviteCutoff, liveTicketCutoff)
-      .first();
+    try {
+      probe = await rawDb
+        .prepare(fullCleanupProbeSql)
+        .bind(now - 60000, now, now - TP_V1_DELIVERY_TTL_MS, inviteCutoff, liveTicketCutoff, staleAlertCutoff)
+        .first();
+    } catch (fullProbeErr) {
+      const msg = String(fullProbeErr?.message || fullProbeErr || "");
+      if (!/no such table.*vip_watch_alerts/i.test(msg)) {
+        throw fullProbeErr;
+      }
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      probe = await rawDb
+        .prepare(baseCleanupProbeSql)
+        .bind(now - 60000, now, now - TP_V1_DELIVERY_TTL_MS, inviteCutoff, liveTicketCutoff)
+        .first();
+    }
   } catch (err) {
     console.warn("[tpV1Scheduled] Daily cleanup probe failed:", err?.message || err);
     return;
@@ -5247,27 +5264,15 @@ async function runTeleportV1ScheduledTick(event, env, ctx, prefetchedReplProbe =
         .bind(now)
     );
   }
-
-  // Prune old notified/dismissed VIP watch alerts (> 30 days) during daily cleanup window
-  const staleAlertCutoff = now - 30 * 24 * 60 * 60 * 1000;
-  try {
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const staleAlertProbe = await rawDb
-      .prepare(
-        "SELECT EXISTS(SELECT 1 FROM vip_watch_alerts WHERE (status IN ('notified','dismissed') AND created_at < ?1) OR (status = 'available' AND available_at > 0 AND available_at < ?1)) AS has_stale"
-      )
-      .bind(staleAlertCutoff)
-      .first();
-    if (Number(staleAlertProbe?.has_stale || 0) === 1) {
-      cleanupStmts.push(
-        rawDb
-          .prepare(
-            "DELETE FROM vip_watch_alerts WHERE ((status IN ('notified','dismissed') AND created_at < ?1) OR (status = 'available' AND available_at > 0 AND available_at < ?1)) AND rowid IN (SELECT rowid FROM vip_watch_alerts WHERE (status IN ('notified','dismissed') AND created_at < ?1) OR (status = 'available' AND available_at > 0 AND available_at < ?1) LIMIT 500)"
-          )
-          .bind(staleAlertCutoff)
-      );
-    }
-  } catch {}
+  if (Number(probe.has_stale_alerts || 0) === 1) {
+    cleanupStmts.push(
+      rawDb
+        .prepare(
+          "DELETE FROM vip_watch_alerts WHERE ((status IN ('notified','dismissed') AND created_at < ?1) OR (status = 'available' AND available_at > 0 AND available_at < ?1)) AND rowid IN (SELECT rowid FROM vip_watch_alerts WHERE (status IN ('notified','dismissed') AND created_at < ?1) OR (status = 'available' AND available_at > 0 AND available_at < ?1) LIMIT 500)"
+        )
+        .bind(staleAlertCutoff)
+    );
+  }
 
   if (cleanupStmts.length === 0) {
     tpV1LastCleanupAtByDb.set(rawDb, now);

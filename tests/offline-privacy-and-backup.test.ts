@@ -6,13 +6,30 @@ import { gunzipSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import {
+  BUCKET_SIZE_CATALOG,
+  BUCKET_SIZE_USER_STATE,
   bytesToBase64Url,
   base64UrlToBytes,
+  decryptGcmV2Envelope,
   encryptGcmV2Envelope,
+  importGcmV2HkdfBaseKey,
 } from '../src/crypto/teleport-crypto-v2';
+import {
+  decryptGcmEnvelopeAuto,
+  decryptGcmJsonAuto,
+  encryptGcmJson,
+} from '../src/crypto/teleport-crypto';
 import { decryptTelegramBackupContainerV2 } from '../scripts/admin-ops';
 import { CatalogIdbStorage } from '../src/catalog/sync/idb-storage';
-import { CATALOG_IDB_STORES } from '../src/catalog/sync/types-and-helpers';
+import {
+  CATALOG_IDB_STORES,
+  normalizeGermanTranslit,
+  normalizeSearchText,
+} from '../src/catalog/sync/types-and-helpers';
+import {
+  suggestSearchTypoCorrection,
+  weightedKeyboardEditDistance,
+} from '../src/catalog/sync/search-typo-engine';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1361,7 +1378,170 @@ async function runSuite() {
         'CatalogSync must use bounded parallel micro-batch decryption and single-transaction applyUserStateBatch'
       );
       console.log('[PASS] 8. 1-Round-Trip Cold Batching (Catalog/Sources/LazySources/Wishes/Alerts), 0-DDL Sources Sync & Parallel Client Decrypt/IDB Batching verified');
-      console.log('ALL_OFFLINE_PRIVACY_AND_BACKUP_TESTS_PASSED (8/8)');
+
+      // -------------------------------------------------------------------------
+      // 9. Round 4: Idle Cron D1 Probe Caching, LUT Base64URL RFC 4648 §3.5,
+      //    Scoped HKDF V2 Decryption Fast Path & Search Typo Engine Parity
+      // -------------------------------------------------------------------------
+      // 9a. Exhaustive RFC 4648 §3.5 LUT base64UrlToBytes parity
+      assert.deepEqual(base64UrlToBytes(''), new Uint8Array(0));
+      for (const byteLen of [1, 2, 3, 4, 15, 16, 31, 32, 33, 64, 129]) {
+        const sample = new Uint8Array(byteLen);
+        for (let i = 0; i < byteLen; i++) sample[i] = (i * 73 + 19) & 0xff;
+        const encoded = bytesToBase64Url(sample);
+        assert.deepEqual(base64UrlToBytes(encoded), sample, `Round-trip failed for len=${byteLen}`);
+      }
+      // Invalid chars & length errors
+      assert.throws(() => base64UrlToBytes('A'), /Invalid Base64URL length/);
+      assert.throws(() => base64UrlToBytes('AAAAA'), /Invalid Base64URL length/);
+      assert.throws(() => base64UrlToBytes('='), /Invalid unpadded Base64URL characters/);
+      assert.throws(() => base64UrlToBytes('AA=='), /Invalid unpadded Base64URL characters/);
+      assert.throws(() => base64UrlToBytes('AB+C'), /Invalid unpadded Base64URL characters/);
+      assert.throws(() => base64UrlToBytes('AB/C'), /Invalid unpadded Base64URL characters/);
+      assert.throws(() => base64UrlToBytes(' AB'), /Invalid unpadded Base64URL characters/);
+      assert.throws(() => base64UrlToBytes('AB\u00e4D'), /Invalid unpadded Base64URL characters/);
+      // Non-canonical trailing bits: mod === 2 ('AB' has v1=1 -> low 4 bits != 0) & mod === 3 ('AAB' has v2=1 -> low 2 bits != 0)
+      assert.throws(() => base64UrlToBytes('AB'), /Non-canonical Base64URL trailing bits/);
+      assert.throws(() => base64UrlToBytes('AP'), /Non-canonical Base64URL trailing bits/);
+      assert.throws(() => base64UrlToBytes('AAB'), /Non-canonical Base64URL trailing bits/);
+      assert.throws(() => base64UrlToBytes('AAD'), /Non-canonical Base64URL trailing bits/);
+      assert.deepEqual(base64UrlToBytes('AA'), new Uint8Array([0]));
+      assert.deepEqual(base64UrlToBytes('AQ'), new Uint8Array([1]));
+      assert.deepEqual(base64UrlToBytes('AAA'), new Uint8Array([0, 0]));
+      assert.deepEqual(base64UrlToBytes('AAE'), new Uint8Array([0, 1]));
+
+      // 9b. Scoped HKDF CryptoKey reuse + decryptGcmEnvelopeAuto / decryptGcmJsonAuto parity & fail-closed guards
+      const masterKey32 = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) masterKey32[i] = (i * 17 + 3) & 0xff;
+      const wrongKey32 = new Uint8Array(32).fill(0x5a);
+      const hkdfKey = await importGcmV2HkdfBaseKey(masterKey32);
+      const wrongHkdfKey = await importGcmV2HkdfBaseKey(wrongKey32);
+      const catPayload = { title: 'König der Löwen', year: 1994, genres: ['Animation', 'Abenteuer'] };
+      const aadV2Cat = 'tp-v2|cat|m_8587|kv:1|rev:42';
+      const envV2Cat = await encryptGcmV2Envelope(
+        JSON.stringify(catPayload),
+        masterKey32,
+        aadV2Cat,
+        BUCKET_SIZE_CATALOG
+      );
+      const decStrNoCache = await decryptGcmV2Envelope(envV2Cat, masterKey32, aadV2Cat, BUCKET_SIZE_CATALOG);
+      const decStrCached = await decryptGcmV2Envelope(envV2Cat, masterKey32, aadV2Cat, BUCKET_SIZE_CATALOG, 512 * 1024, {
+        hkdfBaseKey: hkdfKey,
+      });
+      assert.equal(decStrCached, decStrNoCache);
+      const decJsonCached = await decryptGcmJsonAuto<typeof catPayload>({
+        masterKey: masterKey32,
+        envelopeB64u: envV2Cat,
+        aadV2: aadV2Cat,
+        aadV1: 'legacy-aad',
+        bucketSize: BUCKET_SIZE_CATALOG,
+        maxInflateBytes: 512 * 1024,
+        hkdfBaseKey: hkdfKey,
+      });
+      assert.deepEqual(decJsonCached, catPayload);
+      const decBytesCached = await decryptGcmEnvelopeAuto({
+        masterKey: masterKey32,
+        envelopeB64u: envV2Cat,
+        aadV2: aadV2Cat,
+        aadV1: 'legacy-aad',
+        bucketSize: BUCKET_SIZE_CATALOG,
+        maxInflateBytes: 512 * 1024,
+        hkdfBaseKey: hkdfKey,
+      });
+      assert.equal(new TextDecoder().decode(decBytesCached), decStrNoCache);
+      // Fail-closed: wrong HKDF key and wrong AAD must still reject with GCM_V2_KCOMMIT_MISMATCH
+      await assert.rejects(
+        () =>
+          decryptGcmJsonAuto({
+            masterKey: masterKey32,
+            envelopeB64u: envV2Cat,
+            aadV2: aadV2Cat,
+            aadV1: 'legacy-aad',
+            bucketSize: BUCKET_SIZE_CATALOG,
+            maxInflateBytes: 512 * 1024,
+            hkdfBaseKey: wrongHkdfKey,
+          }),
+        /GCM_V2_KCOMMIT_MISMATCH/
+      );
+      await assert.rejects(
+        () =>
+          decryptGcmJsonAuto({
+            masterKey: masterKey32,
+            envelopeB64u: envV2Cat,
+            aadV2: 'tp-v2|cat|m_8587|kv:1|rev:43',
+            aadV1: 'legacy-aad',
+            bucketSize: BUCKET_SIZE_CATALOG,
+            maxInflateBytes: 512 * 1024,
+            hkdfBaseKey: hkdfKey,
+          }),
+        /GCM_V2_KCOMMIT_MISMATCH/
+      );
+      // Legacy 0x01 envelope must still work seamlessly even when hkdfBaseKey is supplied
+      const envV1Legacy = await encryptGcmJson(masterKey32, catPayload, 'tp-v1|cat|m_8587|1');
+      const decLegacy = await decryptGcmJsonAuto<typeof catPayload>({
+        masterKey: masterKey32,
+        envelopeB64u: envV1Legacy,
+        aadV2: aadV2Cat,
+        aadV1: 'tp-v1|cat|m_8587|1',
+        bucketSize: BUCKET_SIZE_USER_STATE,
+        maxInflateBytes: 512 * 1024,
+        hkdfBaseKey: hkdfKey,
+      });
+      assert.deepEqual(decLegacy, catPayload);
+
+      // 9c. Search normalization & typo-engine parity (incl. >128-char scratch resize)
+      assert.equal(normalizeSearchText('  Shōgun   2024 '), 'shogun 2024');
+      assert.equal(normalizeSearchText('  Fight   Club '), 'fight club');
+      assert.equal(normalizeGermanTranslit('Ärzte für GROẞE Löwen'), 'aerzte fuer grosse loewen');
+      assert.equal(normalizeGermanTranslit('Shōgun'), 'shogun');
+      assert.equal(weightedKeyboardEditDistance('inception', 'inceptoin', 3), 0.65);
+      assert.equal(weightedKeyboardEditDistance('batman', 'batnan', 3), 0.55);
+      assert.equal(
+        weightedKeyboardEditDistance('a'.repeat(140) + 'b', 'a'.repeat(140) + 'p', 3),
+        0.7
+      );
+      const candList = [
+        'König der Löwen',
+        'Inception',
+        'Der Herr der Ringe: Die Gefährten',
+        'Vinland Saga',
+        'Fight Club',
+      ];
+      assert.equal(
+        suggestSearchTypoCorrection('koenig der loewen', { candidateTitles: candList, resultCount: 0 })?.suggestedQuery,
+        'König der Löwen'
+      );
+      assert.equal(
+        suggestSearchTypoCorrection('Inceptoin', { candidateTitles: candList, resultCount: 0 })?.suggestedQuery,
+        'Inception'
+      );
+      assert.equal(
+        suggestSearchTypoCorrection('starwars', { candidateTitles: candList, resultCount: 0 })?.suggestedQuery,
+        'Star Wars'
+      );
+      assert.equal(
+        suggestSearchTypoCorrection('Vin Diesel', { candidateTitles: candList, resultCount: 0 }),
+        null,
+        'Vin Diesel must never be rewritten'
+      );
+
+      // 9d. Idle cron D1 probe caching & daily cleanup single-probe folding guards
+      const schedSrc = fs.readFileSync(
+        path.join(REPO_ROOT, 'worker-modules/09-0c-teleport-v1-catalog-admin-scheduled.js'),
+        'utf8'
+      );
+      assert.ok(
+        d1Src.includes('cronProbeTierByDb') &&
+          d1Src.includes('CREATE TABLE IF NOT EXISTS vip_watch_alerts'),
+        '04-d1-database.js must include vip_watch_alerts in base DDL and cache cron probe tier per DB'
+      );
+      assert.ok(
+        schedSrc.includes('has_stale_alerts') &&
+          schedSrc.includes('[tpV1Scheduled] Daily cleanup probe failed:'),
+        '09-0c must fold stale alert probe into single daily cleanup query while keeping fail-safe warning'
+      );
+      console.log('[PASS] 9. Idle Cron D1 Probe Caching, LUT Base64URL RFC 4648 §3.5, Scoped HKDF V2 Fast Path & Search Typo Engine Parity verified');
+      console.log('ALL_OFFLINE_PRIVACY_AND_BACKUP_TESTS_PASSED (9/9)');
     } finally {
       (globalThis as any).caches = prevCaches;
     }

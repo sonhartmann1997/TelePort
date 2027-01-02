@@ -8,11 +8,13 @@ import {
   decodeInviteBundleTpKey1,
   decodeWrappedUserKeyPayload,
   decryptGcmV2Envelope,
+  decryptGcmV2EnvelopeBytes,
   deriveDevicePsk,
   ed25519VerifyRaw,
   encodeInviteBundleTpKey1,
   encodeWrappedUserKeyPayload,
   encryptGcmV2Envelope,
+  importGcmV2HkdfBaseKey,
   timingSafeEqualBytes,
   unwrapKeyEnvelopeV2,
   verifyDeviceEncKeyBindSig,
@@ -29,10 +31,12 @@ export {
   decodeInviteBundleTpKey1,
   decodeWrappedUserKeyPayload,
   decryptGcmV2Envelope,
+  decryptGcmV2EnvelopeBytes,
   deriveDevicePsk,
   encodeInviteBundleTpKey1,
   encodeWrappedUserKeyPayload,
   encryptGcmV2Envelope,
+  importGcmV2HkdfBaseKey,
   timingSafeEqualBytes,
   unwrapKeyEnvelopeV2,
   verifyDeviceEncKeyBindSig,
@@ -697,6 +701,13 @@ export async function encryptGcmJsonV2(
   return encryptGcmV2(masterKey, JSON.stringify(payload), aadV2, bucketSize);
 }
 
+function isFastCanonicalV2EnvelopePrefix(b64u: string): boolean {
+  // In unpadded Base64URL, first byte 0x02 iff char0 === 'A' (65) and char1 in 'g'..'v' (103..118)
+  if (b64u.length < 2 || b64u.charCodeAt(0) !== 65) return false;
+  const c1 = b64u.charCodeAt(1);
+  return c1 >= 103 && c1 <= 118;
+}
+
 /**
  * Dual-version Read (0x01 + 0x02) with explicit decompression cap.
  */
@@ -707,26 +718,48 @@ export async function decryptGcmEnvelopeAuto(params: {
   aadV1: string;
   bucketSize: number;
   maxInflateBytes: number;
+  hkdfBaseKey?: CryptoKey;
 }): Promise<Uint8Array> {
   const cap = assertValidMaxInflateBytes(params.maxInflateBytes);
+  if (isFastCanonicalV2EnvelopePrefix(params.envelopeB64u)) {
+    const shouldZeroKeyCopy = !params.hkdfBaseKey && typeof params.masterKey === 'string';
+    let keyBytes: Uint8Array | null = null;
+    try {
+      keyBytes = params.hkdfBaseKey
+        ? ZERO_32
+        : normalizeKeyBytes(params.masterKey, 32, 'MasterKey');
+      return await decryptGcmV2EnvelopeBytes(
+        params.envelopeB64u,
+        keyBytes,
+        params.aadV2,
+        params.bucketSize,
+        cap,
+        params.hkdfBaseKey ? { hkdfBaseKey: params.hkdfBaseKey } : undefined
+      );
+    } finally {
+      if (shouldZeroKeyCopy && keyBytes) keyBytes.fill(0);
+    }
+  }
   const raw = base64UrlToBytes(params.envelopeB64u);
   if (raw.byteLength < 2) {
     throw new Error(`AES-GCM envelope too short (${raw.byteLength} bytes)`);
   }
   const version = raw[0];
   if (version === ENVELOPE_VERSION_V2) {
-    const shouldZeroKeyCopy = typeof params.masterKey === 'string';
+    const shouldZeroKeyCopy = !params.hkdfBaseKey && typeof params.masterKey === 'string';
     let keyBytes: Uint8Array | null = null;
     try {
-      keyBytes = normalizeKeyBytes(params.masterKey, 32, 'MasterKey');
-      const plainStr = await decryptGcmV2Envelope(
+      keyBytes = params.hkdfBaseKey
+        ? ZERO_32
+        : normalizeKeyBytes(params.masterKey, 32, 'MasterKey');
+      return await decryptGcmV2EnvelopeBytes(
         params.envelopeB64u,
         keyBytes,
         params.aadV2,
         params.bucketSize,
-        cap
+        cap,
+        params.hkdfBaseKey ? { hkdfBaseKey: params.hkdfBaseKey } : undefined
       );
-      return utf8ToBytes(plainStr);
     } finally {
       if (shouldZeroKeyCopy && keyBytes) keyBytes.fill(0);
     }
@@ -744,7 +777,29 @@ export async function decryptGcmJsonAuto<T = unknown>(params: {
   aadV1: string;
   bucketSize: number;
   maxInflateBytes: number;
+  hkdfBaseKey?: CryptoKey;
 }): Promise<T> {
+  const cap = assertValidMaxInflateBytes(params.maxInflateBytes);
+  if (isFastCanonicalV2EnvelopePrefix(params.envelopeB64u)) {
+    const shouldZeroKeyCopy = !params.hkdfBaseKey && typeof params.masterKey === 'string';
+    let keyBytes: Uint8Array | null = null;
+    try {
+      keyBytes = params.hkdfBaseKey
+        ? ZERO_32
+        : normalizeKeyBytes(params.masterKey, 32, 'MasterKey');
+      const plainStr = await decryptGcmV2Envelope(
+        params.envelopeB64u,
+        keyBytes,
+        params.aadV2,
+        params.bucketSize,
+        cap,
+        params.hkdfBaseKey ? { hkdfBaseKey: params.hkdfBaseKey } : undefined
+      );
+      return JSON.parse(plainStr) as T;
+    } finally {
+      if (shouldZeroKeyCopy && keyBytes) keyBytes.fill(0);
+    }
+  }
   const plainBytes = await decryptGcmEnvelopeAuto(params);
   try {
     return JSON.parse(bytesToUtf8(plainBytes)) as T;
@@ -1608,6 +1663,8 @@ export const TelePortCrypto = {
   encryptGcmJsonV2,
   encryptGcmV2Envelope,
   decryptGcmV2Envelope,
+  decryptGcmV2EnvelopeBytes,
+  importGcmV2HkdfBaseKey,
   decryptGcmEnvelopeAuto,
   decryptGcmJsonAuto,
   bytesToBigIntBE128,

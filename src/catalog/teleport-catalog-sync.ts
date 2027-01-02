@@ -20,6 +20,7 @@ import {
 import {
   decryptGcmV2Envelope,
   deriveR2SnapshotPaths,
+  importGcmV2HkdfBaseKey,
   normalizePublicHttpsOriginUrl,
   sha256,
   verifyR2SnapshotManifest,
@@ -1170,6 +1171,7 @@ export class TelePortCatalogSyncEngine {
     episode: number;
     keyVersion: number;
     revisionId: number;
+    hkdfBaseKey?: CryptoKey;
   }): Promise<{ payload: WatchProgressPayload; usedMigratedAad: boolean }> {
     const aadV1 = buildProgressAad(
       params.userHash,
@@ -1196,6 +1198,7 @@ export class TelePortCatalogSyncEngine {
         aadV1,
         bucketSize: BUCKET_SIZE_USER_STATE,
         maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+        hkdfBaseKey: params.hkdfBaseKey,
       });
       return { payload, usedMigratedAad: false };
     } catch (primaryErr) {
@@ -1225,6 +1228,7 @@ export class TelePortCatalogSyncEngine {
         aadV1: prevAadV1,
         bucketSize: BUCKET_SIZE_USER_STATE,
         maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+        hkdfBaseKey: params.hkdfBaseKey,
       });
       return { payload, usedMigratedAad: true };
     }
@@ -1238,6 +1242,7 @@ export class TelePortCatalogSyncEngine {
     rawMediaId: string;
     keyVersion: number;
     revisionId: number;
+    hkdfBaseKey?: CryptoKey;
   }): Promise<{ payload: WatchlistItemPayload; usedMigratedAad: boolean }> {
     const aadV1 = buildWatchlistAad(
       params.userHash,
@@ -1260,6 +1265,7 @@ export class TelePortCatalogSyncEngine {
         aadV1,
         bucketSize: BUCKET_SIZE_USER_STATE,
         maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+        hkdfBaseKey: params.hkdfBaseKey,
       });
       return { payload, usedMigratedAad: false };
     } catch (primaryErr) {
@@ -1285,6 +1291,7 @@ export class TelePortCatalogSyncEngine {
         aadV1: prevAadV1,
         bucketSize: BUCKET_SIZE_USER_STATE,
         maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+        hkdfBaseKey: params.hkdfBaseKey,
       });
       return { payload, usedMigratedAad: true };
     }
@@ -2721,6 +2728,16 @@ export class TelePortCatalogSyncEngine {
 
         const pageDeletedIds: string[] = [];
         const CATALOG_DECRYPT_CHUNK_SIZE = 16;
+        // Page-scoped non-extractable HKDF CryptoKey handles (zero global persistence)
+        const hkdfBaseKeyByKv = new Map<number, CryptoKey>();
+        const resolveRowHkdfBaseKey = async (kv: number, keyBytes: Uint8Array): Promise<CryptoKey> => {
+          let cached = hkdfBaseKeyByKv.get(kv);
+          if (!cached) {
+            cached = await importGcmV2HkdfBaseKey(keyBytes);
+            hkdfBaseKeyByKv.set(kv, cached);
+          }
+          return cached;
+        };
 
         type PreparedCatalogRow = {
           mediaId: string;
@@ -2732,6 +2749,7 @@ export class TelePortCatalogSyncEngine {
           isDeleted: boolean;
           encryptedMetaB64u: string;
           keyBytes: Uint8Array;
+          hkdfBaseKey?: CryptoKey;
         };
 
         type DecryptedCatalogChunkOutcome =
@@ -2763,6 +2781,12 @@ export class TelePortCatalogSyncEngine {
               chunkBlockedMissingKv = kv;
               break;
             }
+            const encryptedMetaB64u =
+              typeof row.encrypted_meta_b64u === 'string' ? row.encrypted_meta_b64u : '';
+            const hkdfBaseKey =
+              !isDeleted && encryptedMetaB64u
+                ? await resolveRowHkdfBaseKey(kv, keyBytes)
+                : undefined;
             preparedChunk.push({
               mediaId,
               tmdbId: Number(row.tmdb_id || 0),
@@ -2771,9 +2795,9 @@ export class TelePortCatalogSyncEngine {
               kv,
               updatedAt: Number(row.updated_at || Date.now()),
               isDeleted,
-              encryptedMetaB64u:
-                typeof row.encrypted_meta_b64u === 'string' ? row.encrypted_meta_b64u : '',
+              encryptedMetaB64u,
               keyBytes,
+              hkdfBaseKey,
             });
           }
 
@@ -2797,6 +2821,7 @@ export class TelePortCatalogSyncEngine {
                   aadV1,
                   bucketSize: BUCKET_SIZE_CATALOG,
                   maxInflateBytes: INFLATE_MAX_CATALOG_BYTES,
+                  hkdfBaseKey: prep.hkdfBaseKey,
                 });
                 const quality_badges = extractQualityBadgesFromCatalogMeta(meta);
                 const searchable = this.buildSearchableStrings(meta, prep.mediaType);
@@ -4002,8 +4027,10 @@ export class TelePortCatalogSyncEngine {
       rowSeason: number;
       rowEpisode: number;
       keyBytes: Uint8Array | null;
+      hkdfBaseKey?: CryptoKey;
       keyErr: unknown;
     }> = [];
+    const sourceHkdfKeyByKv = new Map<number, CryptoKey>();
     let sourceKeyRefreshAttempted = false;
     for (const row of candidateRows) {
       const encryptedB64u = String(row.encrypted_sources_b64u || '').trim();
@@ -4014,6 +4041,7 @@ export class TelePortCatalogSyncEngine {
       const rowSeason = Number(row.season ?? normSeason);
       const rowEpisode = Number(row.episode ?? normEpisode);
       let keyBytes: Uint8Array | null = null;
+      let hkdfBaseKey: CryptoKey | undefined;
       let keyErr: unknown = null;
       try {
         try {
@@ -4024,6 +4052,13 @@ export class TelePortCatalogSyncEngine {
             await this.keyring.refreshSelfEnvelopes({ force: true });
           }
           keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
+        }
+        if (keyBytes) {
+          hkdfBaseKey = sourceHkdfKeyByKv.get(kv);
+          if (!hkdfBaseKey) {
+            hkdfBaseKey = await importGcmV2HkdfBaseKey(keyBytes);
+            sourceHkdfKeyByKv.set(kv, hkdfBaseKey);
+          }
         }
       } catch (e) {
         keyErr = e;
@@ -4036,6 +4071,7 @@ export class TelePortCatalogSyncEngine {
         rowSeason,
         rowEpisode,
         keyBytes,
+        hkdfBaseKey,
         keyErr,
       });
     }
@@ -4065,6 +4101,7 @@ export class TelePortCatalogSyncEngine {
               aadV1,
               bucketSize: BUCKET_SIZE_CATALOG,
               maxInflateBytes: INFLATE_MAX_CATALOG_BYTES,
+              hkdfBaseKey: item.hkdfBaseKey,
             });
             break;
           } catch (e) {
@@ -5868,6 +5905,11 @@ export class TelePortCatalogSyncEngine {
       const progressBatchDeletes = new Set<string>();
       const watchlistBatchUpserts = new Map<string, WatchlistRecord>();
       const watchlistBatchDeletes = new Set<string>();
+      const watchlistRows = Array.isArray(data.watchlist) ? data.watchlist : [];
+      const userHkdfBaseKey =
+        progressRows.length > 0 || watchlistRows.length > 0
+          ? await importGcmV2HkdfBaseKey(userKey)
+          : undefined;
 
       for (let i = 0; i < progressRows.length; i += USER_STATE_DECRYPT_CHUNK_SIZE) {
         const chunk = progressRows.slice(i, i + USER_STATE_DECRYPT_CHUNK_SIZE);
@@ -5896,6 +5938,7 @@ export class TelePortCatalogSyncEngine {
                   episode,
                   keyVersion: kv,
                   revisionId: revId,
+                  hkdfBaseKey: userHkdfBaseKey,
                 });
               return {
                 skip: false as const,
@@ -5981,7 +6024,6 @@ export class TelePortCatalogSyncEngine {
         }
       }
 
-      const watchlistRows = Array.isArray(data.watchlist) ? data.watchlist : [];
       for (let i = 0; i < watchlistRows.length; i += USER_STATE_DECRYPT_CHUNK_SIZE) {
         const chunk = watchlistRows.slice(i, i + USER_STATE_DECRYPT_CHUNK_SIZE);
         const decryptedChunk = await Promise.all(
@@ -6014,6 +6056,7 @@ export class TelePortCatalogSyncEngine {
                   rawMediaId,
                   keyVersion: kv,
                   revisionId: revId,
+                  hkdfBaseKey: userHkdfBaseKey,
                 });
                 decrypted = decWl.payload;
                 wlMigratedAad = decWl.usedMigratedAad;

@@ -59,30 +59,38 @@ function areKeysAdjacent(a: string, b: string): boolean {
 
 function arePhoneticSimilar(a: string, b: string): boolean {
   if (a === b) return true;
-  const pair = a < b ? a + b : b + a;
   return (
-    pair === 'ck' ||
-    pair === 'iy' ||
-    pair === 'sz' ||
-    pair === 'dt' ||
-    pair === 'fv' ||
-    pair === 'bp' ||
-    pair === 'gk'
+    (a === 'c' && b === 'k') || (a === 'k' && b === 'c') ||
+    (a === 'i' && b === 'y') || (a === 'y' && b === 'i') ||
+    (a === 's' && b === 'z') || (a === 'z' && b === 's') ||
+    (a === 'd' && b === 't') || (a === 't' && b === 'd') ||
+    (a === 'f' && b === 'v') || (a === 'v' && b === 'f') ||
+    (a === 'b' && b === 'p') || (a === 'p' && b === 'b') ||
+    (a === 'g' && b === 'k') || (a === 'k' && b === 'g')
   );
 }
 
-/**
- * Keyboard- & transposition-aware Damerau-Levenshtein distance.
- * Lower cost for adjacent QWERTZ/QWERTY keys (0.55), transpositions (0.65),
- * and doubled letters (0.55) so real typos beat unrelated words.
- */
-export function weightedKeyboardEditDistance(
-  rawA: string,
-  rawB: string,
+// Reusable synchronous DP scratch rows to avoid allocating 3 Float64Arrays per catalog candidate
+let dpRowCap = 128;
+let dpRow0 = new Float64Array(dpRowCap);
+let dpRow1 = new Float64Array(dpRowCap);
+let dpRow2 = new Float64Array(dpRowCap);
+
+function ensureDpRowCapacity(minLen: number): void {
+  if (minLen <= dpRowCap) return;
+  let nextCap = dpRowCap;
+  while (nextCap < minLen) nextCap <<= 1;
+  dpRowCap = nextCap;
+  dpRow0 = new Float64Array(nextCap);
+  dpRow1 = new Float64Array(nextCap);
+  dpRow2 = new Float64Array(nextCap);
+}
+
+function weightedKeyboardEditDistanceNormalized(
+  a: string,
+  b: string,
   maxCost = 3.2
 ): number {
-  const a = normalizeSearchText(rawA);
-  const b = normalizeSearchText(rawB);
   if (a === b) return 0;
   const m = a.length;
   const n = b.length;
@@ -90,10 +98,10 @@ export function weightedKeyboardEditDistance(
   if (n === 0) return m;
   if (Math.abs(m - n) * 0.55 > maxCost) return maxCost + 1;
 
-  // Reuse flat rows for fast GC-light execution
-  let prevPrev = new Float64Array(n + 1);
-  let prev = new Float64Array(n + 1);
-  let curr = new Float64Array(n + 1);
+  ensureDpRowCapacity(n + 1);
+  let prevPrev = dpRow0;
+  let prev = dpRow1;
+  let curr = dpRow2;
 
   for (let j = 0; j <= n; j++) {
     prev[j] = j;
@@ -103,6 +111,8 @@ export function weightedKeyboardEditDistance(
     curr[0] = i;
     let rowMin = curr[0];
     const ca = a[i - 1];
+    const delCost = i > 1 && ca === a[i - 2] ? 0.55 : 1.0;
+    const prevCa = i > 1 ? a[i - 2] : '';
     for (let j = 1; j <= n; j++) {
       const cb = b[j - 1];
       let subCost = 0;
@@ -115,16 +125,14 @@ export function weightedKeyboardEditDistance(
           subCost = 1.0;
         }
       }
-      const delCost = i > 1 && ca === a[i - 2] ? 0.55 : 1.0;
       const insCost = j > 1 && cb === b[j - 2] ? 0.55 : 1.0;
 
-      let best = Math.min(
-        prev[j] + delCost,
-        curr[j - 1] + insCost,
-        prev[j - 1] + subCost
-      );
+      const d1 = prev[j] + delCost;
+      const d2 = curr[j - 1] + insCost;
+      const d3 = prev[j - 1] + subCost;
+      let best = d1 < d2 ? (d1 < d3 ? d1 : d3) : (d2 < d3 ? d2 : d3);
 
-      if (i > 1 && j > 1 && ca === b[j - 2] && a[i - 2] === cb) {
+      if (i > 1 && j > 1 && ca === b[j - 2] && prevCa === cb) {
         const trans = prevPrev[j - 2] + 0.65;
         if (trans < best) best = trans;
       }
@@ -143,6 +151,23 @@ export function weightedKeyboardEditDistance(
   }
 
   return prev[n];
+}
+
+/**
+ * Keyboard- & transposition-aware Damerau-Levenshtein distance.
+ * Lower cost for adjacent QWERTZ/QWERTY keys (0.55), transpositions (0.65),
+ * and doubled letters (0.55) so real typos beat unrelated words.
+ */
+export function weightedKeyboardEditDistance(
+  rawA: string,
+  rawB: string,
+  maxCost = 3.2
+): number {
+  return weightedKeyboardEditDistanceNormalized(
+    normalizeSearchText(rawA),
+    normalizeSearchText(rawB),
+    maxCost
+  );
 }
 
 // ============================================================================
@@ -1024,7 +1049,12 @@ export function suggestSearchTypoCorrection(
     const probeTranslit = normalizeGermanTranslit(probeCore);
     const probeLen = probeCore.length;
     const maxAllowedCost = probeLen <= 4 ? 0.9 : probeLen <= 7 ? 1.55 : probeLen <= 12 ? 2.15 : 2.75;
+    const maxLenDiff = Math.max(3, Math.ceil(probeLen * 0.45));
+    const minSharedChars = Math.max(2, Math.floor(probeLen * 0.55));
+    const minScore = probeLen <= 4 ? 0.8 : probeLen <= 7 ? 0.74 : 0.7;
+    const probeSet = new Set(probeCore);
     const seenNormTitles = new Set<string>();
+    const hasGermanUmlautRe = /[äöüßÄÖÜẞ]/;
     let scanned = 0;
 
     for (const rawCand of options.candidateTitles) {
@@ -1038,14 +1068,14 @@ export function suggestSearchTypoCorrection(
 
       // Fast length filter before DP matrix
       const lenDiff = Math.abs(candNorm.length - probeLen);
-      if (lenDiff > Math.max(3, Math.ceil(probeLen * 0.45))) {
+      if (lenDiff > maxLenDiff) {
         // Also allow matching title prefix before colon (e.g. "Der Herr der Ringe: Die Gefährten")
         const colonIdx = candStr.indexOf(':');
         if (colonIdx < 3) continue;
         const prefixStr = candStr.slice(0, colonIdx).trim();
         const prefixNorm = normalizeSearchText(prefixStr);
         if (!prefixNorm || prefixNorm === coreNorm || Math.abs(prefixNorm.length - probeLen) > 3) continue;
-        const distPrefix = weightedKeyboardEditDistance(probeCore, prefixNorm, maxAllowedCost);
+        const distPrefix = weightedKeyboardEditDistanceNormalized(probeCore, prefixNorm, maxAllowedCost);
         if (distPrefix <= maxAllowedCost) {
           const normRatio = 1 - distPrefix / Math.max(probeLen, prefixNorm.length);
           if (normRatio >= 0.72 && (!bestCatalogMatch || normRatio > bestCatalogMatch.score)) {
@@ -1056,7 +1086,7 @@ export function suggestSearchTypoCorrection(
       }
 
       // Direct exact transliteration match (e.g. "koenig der loewen" -> "König der Löwen")
-      const candTranslit = normalizeGermanTranslit(candStr);
+      const candTranslit = hasGermanUmlautRe.test(candStr) ? normalizeGermanTranslit(candStr) : candNorm;
       if (candTranslit === probeTranslit && candNorm !== coreNorm) {
         bestCatalogMatch = { title: candStr, score: 0.99 };
         break;
@@ -1064,17 +1094,15 @@ export function suggestSearchTypoCorrection(
 
       // Quick character overlap prefilter to keep 4000+ catalog scans < 2ms
       let sharedChars = 0;
-      const probeSet = new Set(probeCore);
       for (let i = 0; i < candNorm.length; i++) {
         if (probeSet.has(candNorm[i])) sharedChars++;
       }
-      if (sharedChars < Math.max(2, Math.floor(probeLen * 0.55))) continue;
+      if (sharedChars < minSharedChars) continue;
 
-      const dist = weightedKeyboardEditDistance(probeCore, candNorm, maxAllowedCost);
+      const dist = weightedKeyboardEditDistanceNormalized(probeCore, candNorm, maxAllowedCost);
       if (dist <= maxAllowedCost) {
         const score = 1 - dist / Math.max(probeLen, candNorm.length);
         // Require stronger match for short words so "vin" never fuzzy-matches random 3-letter titles
-        const minScore = probeLen <= 4 ? 0.8 : probeLen <= 7 ? 0.74 : 0.7;
         if (score >= minScore && (!bestCatalogMatch || score > bestCatalogMatch.score)) {
           bestCatalogMatch = { title: candStr, score };
         }

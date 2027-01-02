@@ -193,23 +193,90 @@ export function bytesToBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
+const B64U_DECODE_LUT = new Int8Array(128).fill(-1);
+for (let i = 0; i < 26; i++) {
+  B64U_DECODE_LUT[65 + i] = i; // 'A'-'Z'
+  B64U_DECODE_LUT[97 + i] = 26 + i; // 'a'-'z'
+}
+for (let i = 0; i < 10; i++) {
+  B64U_DECODE_LUT[48 + i] = 52 + i; // '0'-'9'
+}
+B64U_DECODE_LUT[45] = 62; // '-'
+B64U_DECODE_LUT[95] = 63; // '_'
+
 export function base64UrlToBytes(b64u: string): Uint8Array {
-  if (!/^[A-Za-z0-9_-]*$/.test(b64u)) {
-    throw new Error('Invalid unpadded Base64URL characters');
-  }
-  const mod = b64u.length % 4;
+  const len = b64u.length;
+  const mod = len & 3;
   if (mod === 1) {
+    for (let i = 0; i < len; i++) {
+      const c = b64u.charCodeAt(i);
+      if (c > 127 || B64U_DECODE_LUT[c] < 0) {
+        throw new Error('Invalid unpadded Base64URL characters');
+      }
+    }
     throw new Error('Invalid Base64URL length');
   }
-  const std = b64u.replace(/-/g, '+').replace(/_/g, '/') + (mod === 0 ? '' : '='.repeat(4 - mod));
-  const binary = atob(std);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    out[i] = binary.charCodeAt(i);
+  if (len === 0) {
+    return new Uint8Array(0);
   }
-  // RFC 4648 §3.5: Reject non-canonical trailing bits (prevents Base64URL malleability)
-  if (bytesToBase64Url(out) !== b64u) {
-    throw new Error('Non-canonical Base64URL trailing bits');
+  const fullLen = len - mod;
+  const outLen = (fullLen >>> 2) * 3 + (mod === 0 ? 0 : mod - 1);
+  const out = new Uint8Array(outLen);
+  let o = 0;
+  for (let i = 0; i < fullLen; i += 4) {
+    const c0 = b64u.charCodeAt(i);
+    const c1 = b64u.charCodeAt(i + 1);
+    const c2 = b64u.charCodeAt(i + 2);
+    const c3 = b64u.charCodeAt(i + 3);
+    if ((c0 | c1 | c2 | c3) > 127) {
+      throw new Error('Invalid unpadded Base64URL characters');
+    }
+    const v0 = B64U_DECODE_LUT[c0];
+    const v1 = B64U_DECODE_LUT[c1];
+    const v2 = B64U_DECODE_LUT[c2];
+    const v3 = B64U_DECODE_LUT[c3];
+    if ((v0 | v1 | v2 | v3) < 0) {
+      throw new Error('Invalid unpadded Base64URL characters');
+    }
+    out[o++] = (v0 << 2) | (v1 >>> 4);
+    out[o++] = ((v1 & 0x0f) << 4) | (v2 >>> 2);
+    out[o++] = ((v2 & 0x03) << 6) | v3;
+  }
+  if (mod === 2) {
+    const c0 = b64u.charCodeAt(fullLen);
+    const c1 = b64u.charCodeAt(fullLen + 1);
+    if ((c0 | c1) > 127) {
+      throw new Error('Invalid unpadded Base64URL characters');
+    }
+    const v0 = B64U_DECODE_LUT[c0];
+    const v1 = B64U_DECODE_LUT[c1];
+    if ((v0 | v1) < 0) {
+      throw new Error('Invalid unpadded Base64URL characters');
+    }
+    // RFC 4648 §3.5: Reject non-canonical trailing bits (prevents Base64URL malleability)
+    if ((v1 & 0x0f) !== 0) {
+      throw new Error('Non-canonical Base64URL trailing bits');
+    }
+    out[o] = (v0 << 2) | (v1 >>> 4);
+  } else if (mod === 3) {
+    const c0 = b64u.charCodeAt(fullLen);
+    const c1 = b64u.charCodeAt(fullLen + 1);
+    const c2 = b64u.charCodeAt(fullLen + 2);
+    if ((c0 | c1 | c2) > 127) {
+      throw new Error('Invalid unpadded Base64URL characters');
+    }
+    const v0 = B64U_DECODE_LUT[c0];
+    const v1 = B64U_DECODE_LUT[c1];
+    const v2 = B64U_DECODE_LUT[c2];
+    if ((v0 | v1 | v2) < 0) {
+      throw new Error('Invalid unpadded Base64URL characters');
+    }
+    // RFC 4648 §3.5: Reject non-canonical trailing bits (prevents Base64URL malleability)
+    if ((v2 & 0x03) !== 0) {
+      throw new Error('Non-canonical Base64URL trailing bits');
+    }
+    out[o++] = (v0 << 2) | (v1 >>> 4);
+    out[o] = ((v1 & 0x0f) << 4) | (v2 >>> 2);
   }
   return out;
 }
@@ -224,7 +291,7 @@ export function assertValidContractId(id: string, label = 'id'): void {
  * Strict 32-byte raw public key validator (§0.6):
  * - Must be exact 43 unpadded Base64URL chars (never 44-byte X.509 SPKI DER).
  * - Decoded byte length must be exact 32 bytes.
- * - Must round-trip identically (rejects non-canonical trailing padding bits).
+ * - Must have zero trailing padding bits (enforced by base64UrlToBytes).
  */
 export function decodeRawPublicKey32(b64u: string, label = 'public_key'): Uint8Array {
   if (typeof b64u !== 'string' || b64u.length !== RAW_KEY_B64U_LENGTH || !RAW_KEY_B64U_REGEX.test(b64u)) {
@@ -233,9 +300,6 @@ export function decodeRawPublicKey32(b64u: string, label = 'public_key'): Uint8A
   const raw = base64UrlToBytes(b64u);
   if (raw.byteLength !== RAW_KEY_BYTES) {
     throw new Error(`Invalid ${label}: expected ${RAW_KEY_BYTES} bytes, got ${raw.byteLength}`);
-  }
-  if (bytesToBase64Url(raw) !== b64u) {
-    throw new Error(`Invalid ${label}: non-canonical Base64URL encoding`);
   }
   return raw;
 }
@@ -680,16 +744,55 @@ export interface GcmV2KeyMaterial {
   kcommit: Uint8Array;
 }
 
-export async function deriveGcmV2KeyMaterial(
+export interface DecryptGcmV2Options {
+  hkdfBaseKey?: CryptoKey;
+}
+
+/**
+ * Imports a 32-byte master key as a non-extractable WebCrypto HKDF base key
+ * so batch decryption loops (e.g. 30k catalog rows) reuse the handle within a
+ * single sync call without calling importKey per row.
+ */
+export async function importGcmV2HkdfBaseKey(masterKey32: Uint8Array): Promise<CryptoKey> {
+  assertRawKeyBytes32(masterKey32, 'gcm_master_key');
+  return withExactSecretBuffer(masterKey32, (ikmBuf) =>
+    crypto.subtle.importKey('raw', ikmBuf, 'HKDF', false, ['deriveBits'])
+  );
+}
+
+async function deriveGcmV2Okm48(
   masterKey32: Uint8Array,
   salt16: Uint8Array,
-  aadUtf8: string
-): Promise<GcmV2KeyMaterial> {
-  assertRawKeyBytes32(masterKey32, 'gcm_master_key');
+  aadBuf: ArrayBuffer,
+  hkdfBaseKey?: CryptoKey
+): Promise<Uint8Array> {
   if (salt16.byteLength !== GCM_SALT_BYTES) {
     throw new Error(`Invalid salt length: expected ${GCM_SALT_BYTES}, got ${salt16.byteLength}`);
   }
-  const okm = await hkdfSha256(masterKey32, salt16, utf8ToBytes(aadUtf8), 48);
+  const baseKey = hkdfBaseKey ?? (await importGcmV2HkdfBaseKey(masterKey32));
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: toArrayBuffer(salt16),
+      info: aadBuf,
+    },
+    baseKey,
+    48 * 8
+  );
+  return new Uint8Array(bits);
+}
+
+export async function deriveGcmV2KeyMaterial(
+  masterKey32: Uint8Array,
+  salt16: Uint8Array,
+  aadUtf8: string,
+  hkdfBaseKey?: CryptoKey
+): Promise<GcmV2KeyMaterial> {
+  if (!hkdfBaseKey) {
+    assertRawKeyBytes32(masterKey32, 'gcm_master_key');
+  }
+  const okm = await deriveGcmV2Okm48(masterKey32, salt16, toArrayBuffer(utf8ToBytes(aadUtf8)), hkdfBaseKey);
   try {
     return {
       subkey: okm.slice(0, 32),
@@ -728,10 +831,10 @@ export async function encryptGcmV2Raw(
   return new Uint8Array(ct);
 }
 
-export async function decryptGcmV2Raw(
+async function decryptGcmV2RawWithAadBuf(
   subkey32: Uint8Array,
   nonce12: Uint8Array,
-  aadUtf8: string,
+  aadBuf: ArrayBuffer,
   ciphertextWithTag: Uint8Array
 ): Promise<Uint8Array> {
   assertRawKeyBytes32(subkey32, 'gcm_subkey');
@@ -748,13 +851,27 @@ export async function decryptGcmV2Raw(
     {
       name: 'AES-GCM',
       iv: toArrayBuffer(nonce12),
-      additionalData: toArrayBuffer(utf8ToBytes(aadUtf8)),
+      additionalData: aadBuf,
       tagLength: GCM_TAG_BITS,
     },
     key,
     toArrayBuffer(ciphertextWithTag)
   );
   return new Uint8Array(pt);
+}
+
+export async function decryptGcmV2Raw(
+  subkey32: Uint8Array,
+  nonce12: Uint8Array,
+  aadUtf8: string,
+  ciphertextWithTag: Uint8Array
+): Promise<Uint8Array> {
+  return decryptGcmV2RawWithAadBuf(
+    subkey32,
+    nonce12,
+    toArrayBuffer(utf8ToBytes(aadUtf8)),
+    ciphertextWithTag
+  );
 }
 
 export function packBucketPaddedDeflate(plaintextUtf8: Uint8Array, bucketSize: number): Uint8Array {
@@ -844,6 +961,9 @@ export function unpackBucketPaddedDeflate(
     if (trailingBytes !== 0) {
       throw new Error('GCM_V2_TRAILING_DEFLATE_BYTES');
     }
+    if (chunks.length === 1) {
+      return chunks.pop()!;
+    }
     return concatBytes(...chunks);
   } finally {
     for (const c of chunks) {
@@ -886,13 +1006,14 @@ export async function encryptGcmV2Envelope(
   }
 }
 
-export async function decryptGcmV2Envelope(
+export async function decryptGcmV2EnvelopeBytes(
   envelopeB64u: string,
   masterKey32: Uint8Array,
   aadUtf8: string,
   bucketSize: number,
-  maxInflateBytes = 512 * 1024
-): Promise<string> {
+  maxInflateBytes = 512 * 1024,
+  options?: DecryptGcmV2Options
+): Promise<Uint8Array> {
   if (bucketSize !== BUCKET_SIZE_CATALOG && bucketSize !== BUCKET_SIZE_USER_STATE) {
     throw new Error(`Invalid bucketSize: ${bucketSize} (expected 1024 or 4096)`);
   }
@@ -916,25 +1037,46 @@ export async function decryptGcmV2Envelope(
   const nonce12 = raw.subarray(17, 29);
   const envKcommit = raw.subarray(29, 45);
   const ctWithTag = raw.subarray(45);
+  const aadBuf = toArrayBuffer(utf8ToBytes(aadUtf8));
 
-  let subkey: Uint8Array | null = null;
+  let okm: Uint8Array | null = null;
   let padded: Uint8Array | null = null;
-  let inflated: Uint8Array | null = null;
   try {
-    const derived = await deriveGcmV2KeyMaterial(masterKey32, salt16, aadUtf8);
-    subkey = derived.subkey;
-    const { kcommit } = derived;
+    okm = await deriveGcmV2Okm48(masterKey32, salt16, aadBuf, options?.hkdfBaseKey);
+    const subkey = okm.subarray(0, 32);
+    const kcommit = okm.subarray(32, 48);
     // Contract §4.2: Verify kcommit in constant-time BEFORE decrypting!
     if (!timingSafeEqualBytes(envKcommit, kcommit)) {
       throw new Error('GCM_V2_KCOMMIT_MISMATCH');
     }
-    padded = await decryptGcmV2Raw(subkey, nonce12, aadUtf8, ctWithTag);
-    inflated = unpackBucketPaddedDeflate(padded, bucketSize, maxInflateBytes);
+    padded = await decryptGcmV2RawWithAadBuf(subkey, nonce12, aadBuf, ctWithTag);
+    return unpackBucketPaddedDeflate(padded, bucketSize, maxInflateBytes);
+  } finally {
+    if (okm) okm.fill(0);
+    if (padded) padded.fill(0);
+  }
+}
+
+export async function decryptGcmV2Envelope(
+  envelopeB64u: string,
+  masterKey32: Uint8Array,
+  aadUtf8: string,
+  bucketSize: number,
+  maxInflateBytes = 512 * 1024,
+  options?: DecryptGcmV2Options
+): Promise<string> {
+  const inflated = await decryptGcmV2EnvelopeBytes(
+    envelopeB64u,
+    masterKey32,
+    aadUtf8,
+    bucketSize,
+    maxInflateBytes,
+    options
+  );
+  try {
     return bytesToUtf8(inflated);
   } finally {
-    if (subkey) subkey.fill(0);
-    if (padded) padded.fill(0);
-    if (inflated) inflated.fill(0);
+    inflated.fill(0);
   }
 }
 
