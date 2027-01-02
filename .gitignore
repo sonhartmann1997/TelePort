@@ -31,3 +31,5 @@ __pycache__/
 *.pyc
 TelePort-Universal.apk
 .aistudio/
+# AI Studio generates a stale bun.lock; Cloudflare & CI use package-lock.json
+bun.lock
