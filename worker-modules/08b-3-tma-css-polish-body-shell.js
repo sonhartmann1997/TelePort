@@ -71,8 +71,9 @@
 
       /* Automatischer & optionaler Lite-Performance-Modus (wie am TV: 0 Blur, 0 Schatten, 60fps auf schwachen Smartphones/Tablets) */
       body[data-perf="lite"]:not([data-device="tv"]) header,
-      body[data-perf="lite"]:not([data-device="tv"]) :is(.sidebar-drawer, .sidebar-right-subpanel, .sidebar-backdrop, .sidebar-section, .floating-filter-bar, .catalog-focus-info-bar, .catalog-edge-trigger-left, .catalog-edge-trigger-right, .modal-backdrop, .submodal-backdrop, .lightbox-backdrop, .elevator-backdrop, .page-jump-modal-backdrop, .person-spotlight-backdrop, .tv-quick-jump-elevator, .tv-elevator-subpanel, .hero-btn-info, .hero-btn-wishlist, .hero-circle-arrow, .hero-scroll-down-hint, .detail-btn-glass, .detail-carousel-side-btn, .detail-cinema-player-dock, .detail-credits-glass-strip, .detail-kicker-link, .detail-seek-ripple-badge, .detail-sticky-mini-header, .detail-delivery-popover, .detail-version-select, .person-spotlight-card, .submodal-box, .cinema-dock-btn, .cinema-end-overlay, .cinema-overlay-btn, .cinema-pause-bottom-curtain, .cinema-top-hud-close, .cinema-vol-popover, .search-autocomplete-box, .search-genre-dropdown-overlay, .season-toolbar-row, .tp-vip-alert-banner, .tp-k3-onboard-card, .tp-k3-sheet-backdrop, .tp-select-popover, .tp-random-pull-card),
-      body[data-perf="lite"]:not([data-device="tv"]) :is(#tvSofaRemoteDock, #controllerHudBar, #hudToast, #liveZoomBadgeEl, #smartPageIndicatorBtn),
+      body[data-perf="lite"]:not([data-device="tv"]) :is(.sidebar-drawer, .sidebar-right-subpanel, .sidebar-backdrop, .sidebar-section, .floating-filter-bar, .catalog-focus-info-bar, .catalog-edge-trigger-left, .catalog-edge-trigger-right, .modal-backdrop, .submodal-backdrop, .lightbox-backdrop, .elevator-backdrop, .page-jump-modal-backdrop, .person-spotlight-backdrop, .tp-overlay-backdrop, .tp-kb-help-backdrop, .tv-quick-jump-elevator, .tv-elevator-subpanel, .hero-btn-info, .hero-btn-wishlist, .hero-circle-arrow, .hero-dots-nav, .hero-scroll-down-hint, .detail-btn-glass, .detail-carousel-side-btn, .detail-cinema-player-dock, .detail-credits-glass-strip, .detail-kicker-link, .detail-seek-ripple-badge, .detail-sticky-mini-header, .detail-delivery-popover, .detail-version-select, .person-spotlight-card, .submodal-box, .cinema-dock-btn, .cinema-end-overlay, .cinema-overlay-btn, .cinema-pause-bottom-curtain, .cinema-top-hud-close, .cinema-vol-popover, .search-autocomplete-box, .search-genre-dropdown-overlay, .season-toolbar-row, .tp-vip-alert-banner, .tp-status-ampel-banner, .tp-device-onboarding-card, .tp-antispam-hud-card, .tp-k3-onboard-card, .tp-k3-sheet-backdrop, .tp-select-popover, .tp-random-pull-card, .tp-close-btn, .close-slate),
+      body[data-perf="lite"]:not([data-device="tv"]) :is(#busyOverlayBar, #topUnifiedBar, #tvSofaRemoteDock, #controllerHudBar, #hudToast, #liveZoomBadgeEl, #smartPageIndicatorBtn),
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-hero-stage.is-poster-blur-backdrop::before,
       body[data-perf="lite"]:not([data-device="tv"]) .expandable-desc-box.is-expanded {
         backdrop-filter: none !important;
         -webkit-backdrop-filter: none !important;
@@ -153,6 +154,16 @@
       }
       body[data-perf="lite"]:not([data-device="tv"]) :is(.card:not(.spatial-focus):not(:hover) .card-poster-wrap, .panel-box, .shortcut-cheat-card, .tp-k3-onboard-card) {
         box-shadow: none !important;
+      }
+      body[data-perf="lite"]:not([data-device="tv"]) .card-poster-wrap,
+      body[data-perf="lite"]:not([data-device="tv"]) .card-poster-wrap img {
+        transition: none !important;
+      }
+      body[data-perf="lite"]:not([data-device="tv"]) .card:hover .card-poster-wrap,
+      body[data-perf="lite"]:not([data-device="tv"]) .card:hover .card-poster-wrap img,
+      body[data-perf="lite"]:not([data-device="tv"]) .card:active .card-poster-wrap,
+      body[data-perf="lite"]:not([data-device="tv"]) .card.spatial-focus .card-poster-wrap img {
+        transform: none !important;
       }
       .tp-perf-status-pill {
         display: inline-flex;

@@ -333,7 +333,8 @@
                 });
                 if (myReqSeq !== catalogViewReqSeq) return;
                 if (tmdbFallbackRes && tmdbFallbackRes.ok !== false && Array.isArray(tmdbFallbackRes.items) && tmdbFallbackRes.items.length > 0) {
-                  const enrichedFallbackRes = isOnlyVipSearch
+                  const canShowVipFallbackLabel = Boolean(isOnlyVipSearch && typeof isCurrentUserVip === "function" && isCurrentUserVip());
+                  const enrichedFallbackRes = canShowVipFallbackLabel
                     ? { ...tmdbFallbackRes, _providerFallbackUsed: true, _providerFallbackLabel: "deinem VIP-Katalog" }
                     : tmdbFallbackRes;
                   renderSearchOutcomeClient(enrichedFallbackRes, v1SearchPage);
@@ -358,11 +359,12 @@
                 });
                 if (myReqSeq !== catalogViewReqSeq) return;
                 if (vipZeroFallbackRes && vipZeroFallbackRes.ok !== false && Array.isArray(vipZeroFallbackRes.items) && vipZeroFallbackRes.items.length > 0) {
-                  renderSearchOutcomeClient({
+                  const canLabelVipZeroFb = Boolean(typeof isCurrentUserVip === "function" && isCurrentUserVip());
+                  renderSearchOutcomeClient(canLabelVipZeroFb ? {
                     ...vipZeroFallbackRes,
                     _providerFallbackUsed: true,
                     _providerFallbackLabel: "deinem VIP-Katalog"
-                  }, v1SearchPage);
+                  } : vipZeroFallbackRes, v1SearchPage);
                   return;
                 }
               } catch (_vipFbErr) {}
@@ -2496,7 +2498,7 @@
           ? (getStudioIconSvgClient(state.currentCompanyName || "", "ui-ico") + "Studio: " + esc(state.currentCompanyName || "Filmstudio"))
           : state.mode === "trend"
             ? (isLocalOnlyHeader
-                ? (uiIcoClient("sparkles", "ui-ico") + (state.settings?.onlyVipStreams ? "VIP-Archiv" : "Stream-Archiv"))
+                ? (uiIcoClient("sparkles", "ui-ico") + ((state.settings?.onlyVipStreams && isCurrentUserVip()) ? "VIP-Archiv" : "Stream-Archiv"))
                 : (uiIcoClient("flame", "ui-ico") + "Trending"))
             : state.mode === "pop"
               ? (uiIcoClient("star", "ui-ico") + "Beliebt")
@@ -2538,6 +2540,7 @@
         const isVipZeroDecryptedState = Boolean(
           state.items.length === 0 &&
           !state.bypassFilters &&
+          isCurrentUserVip() &&
           state.settings &&
           state.settings.onlyVipStreams &&
           !isSpecialEmptyForHits &&
@@ -2587,7 +2590,8 @@
               const isTvGridPosterDiscover = Boolean(document.body && document.body.getAttribute("data-device") === "tv") && Number((typeof uiScale !== "undefined" && uiScale && uiScale.cover) || 100) <= 135;
               const isFireTvChunk = Boolean(document.body && document.body.getAttribute("data-tv-profile") === "firetv");
               const isTvChunk = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
-              const chunkCapByDevice = isFireTvChunk ? 16 : (isTvChunk ? 20 : 40);
+              const isLiteChunk = Boolean(document.body && document.body.getAttribute("data-perf") === "lite");
+              const chunkCapByDevice = isFireTvChunk ? 16 : (isLiteChunk ? 18 : (isTvChunk ? 20 : 40));
               const maxChunkCards = (typeof TP_CATALOG_RENDER_CHUNK_SIZE === "number" && TP_CATALOG_RENDER_CHUNK_SIZE > 0)
                 ? Math.min(chunkCapByDevice, TP_CATALOG_RENDER_CHUNK_SIZE)
                 : chunkCapByDevice;
@@ -2602,7 +2606,7 @@
               })).join("") + paginationBarHtml;
             })() : (function() {
               const isSpecialEmpty = Boolean(isStudioView || isColView || isUniView || isPerView);
-              const isOnlyVipEmptyView = Boolean(!state.bypassFilters && state.settings && state.settings.onlyVipStreams && !isSpecialEmpty);
+              const isOnlyVipEmptyView = Boolean(!state.bypassFilters && isCurrentUserVip() && state.settings && state.settings.onlyVipStreams && !isSpecialEmpty);
               const localCatalogCountEmpty = typeof getLocalTeleportCatalogCountClient === "function" ? getLocalTeleportCatalogCountClient() : 0;
               const emptyWishBoardBtnHtml = (state.isSearchMode && typeof buildEmptySearchWishBoardBtnHtmlClient === "function")
                 ? buildEmptySearchWishBoardBtnHtmlClient(state.searchQuery || "")
@@ -2677,10 +2681,11 @@
           try { syncDeviceOnboardingAutoCheckClient(); } catch (_ve) {}
         }
 
-        // Paginiertes Chunk-Rendering (16 auf Fire TV, 20 auf TV, max. 40 sonst) für flüssige UX auf 1-GB-Fire-TV-Sticks
+        // Paginiertes Chunk-Rendering (16 auf Fire TV, 18 im Smartphone-Lite-Modus, 20 auf TV, max. 40 sonst)
         const isFireTvTailChunk = Boolean(document.body && document.body.getAttribute("data-tv-profile") === "firetv");
         const isTvTailChunk = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
-        const tailChunkCapByDevice = isFireTvTailChunk ? 16 : (isTvTailChunk ? 20 : 40);
+        const isLiteTailChunk = Boolean(document.body && document.body.getAttribute("data-perf") === "lite");
+        const tailChunkCapByDevice = isFireTvTailChunk ? 16 : (isLiteTailChunk ? 18 : (isTvTailChunk ? 20 : 40));
         const renderChunkCap = (typeof TP_CATALOG_RENDER_CHUNK_SIZE === "number" && TP_CATALOG_RENDER_CHUNK_SIZE > 0)
           ? Math.min(tailChunkCapByDevice, TP_CATALOG_RENDER_CHUNK_SIZE)
           : tailChunkCapByDevice;

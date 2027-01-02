@@ -4015,6 +4015,24 @@
           ? buildTelePortAccountDiagnosticsClient()
           : { summaryTone: "is-ok", summaryLabel: "Status" };
 
+        const krPre = typeof window !== "undefined" ? window.TelePortKeyring : null;
+        const accSysPre = typeof getTeleportSystemStatusClient === "function" ? getTeleportSystemStatusClient() : null;
+        const hasFilmKeyPre = Boolean(
+          (krPre && typeof krPre.hasLiveAppKey === "function" && krPre.hasLiveAppKey()) ||
+          (krPre && typeof krPre.hasUserPsk === "function" && krPre.hasUserPsk()) ||
+          (accSysPre && accSysPre.keyReady) ||
+          (typeof hasLocalLiveAppKeyClient === "function" && hasLocalLiveAppKeyClient())
+        );
+        const canShowVipAccountResetCopy = Boolean(
+          !isAuth ||
+          u.isVip ||
+          u.isAdmin ||
+          u.isV1Session ||
+          hasFilmKeyPre ||
+          (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ||
+          (typeof getPendingK3MagicInviteClient === "function" && getPendingK3MagicInviteClient())
+        );
+
         const helpResetDrawerHtml =
           '<details id="tpAccHelpDrawer" class="tp-acc-drawer" ontoggle="onToggleAccountDrawerClient(\\'help\\',this)"' + (isHelpOpen ? ' open' : '') + '>' +
             '<summary class="tp-acc-drawer-summary">' +
@@ -4029,12 +4047,12 @@
               '<div id="tpAccountDiagMount">' + (typeof renderAccountStatusDiagnosisHtmlClient === "function" ? renderAccountStatusDiagnosisHtmlClient() : '') + '</div>' +
               '<div class="tp-acc-divider"></div>' +
               '<div id="tpFullResetStep1" class="tp-acc-reset-row">' +
-                '<span class="tp-acc-card-desc">Probleme bei Login oder Schlüssel?</span>' +
+                '<span class="tp-acc-card-desc">' + (canShowVipAccountResetCopy ? 'Probleme bei Login oder Schlüssel?' : 'Probleme bei Login oder Cache?') + '</span>' +
                 '<button type="button" class="btn danger ui-inline" onclick="toggleAccountFullResetWarningClient(true)">' + uiIcoClient("reset", "ui-ico-xs") + '<span>Zurücksetzen</span></button>' +
               '</div>' +
               '<div id="tpFullResetStep2" style="display:none;padding:10px 12px;border-radius:10px;background:rgba(127,29,29,0.32);border:1px solid rgba(248,113,113,0.48)">' +
                 '<div style="font-size:12.5px;font-weight:800;color:#fecaca;margin-bottom:4px">Dieses Gerät komplett zurücksetzen?</div>' +
-                '<p style="margin:0 0 10px 0;font-size:11.5px;color:#fee2e2;line-height:1.45">Meldet dich hier ab und löscht lokale Schlüssel &amp; Cache. Deine Cloud-Daten bleiben erhalten.</p>' +
+                '<p style="margin:0 0 10px 0;font-size:11.5px;color:#fee2e2;line-height:1.45">' + (canShowVipAccountResetCopy ? 'Meldet dich hier ab und löscht lokale Schlüssel &amp; Cache. Deine Cloud-Daten bleiben erhalten.' : 'Meldet dich hier ab und leert den lokalen Cache. Deine Konto-Daten bleiben erhalten.') + '</p>' +
                 '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
                   '<button type="button" id="tpFullResetConfirmBtn" class="btn danger" style="font-weight:800" onclick="executeFullLocalSessionResetClient()">Ja, zurücksetzen</button>' +
                   '<button type="button" class="btn" onclick="toggleAccountFullResetWarningClient(false)">Abbrechen</button>' +
@@ -4068,40 +4086,42 @@
                   '<button type="button" class="btn ui-inline" onclick="openOnboardingMyDevicesClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Geräte</span></button>' +
                 '</div>' +
               '</div>';
-            } else if (obCtx.activeDeviceCount === 0) {
+            } else {
               const hasSavedPskInAccount = Boolean(obCtx.krState && obCtx.krState.hasUserPsk);
               const isVipOrInviteContext = Boolean(
                 u.isVip || u.isAdmin || u.isV1Session || hasSavedPskInAccount ||
                 (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ||
                 (typeof getPendingK3MagicInviteClient === "function" && getPendingK3MagicInviteClient())
               );
-              if (isVipOrInviteContext) {
+              if (obCtx.activeDeviceCount === 0) {
+                if (isVipOrInviteContext) {
+                  accountOnboardingHtml = '<div class="tp-acc-card">' +
+                    '<div class="tp-acc-card-head">' +
+                      '<div class="tp-acc-card-title">Zugang einrichten · Schritt 1 von 2</div>' +
+                      '<p class="tp-acc-card-desc">' + (hasSavedPskInAccount
+                        ? 'Einladungs-Schlüssel liegt lokal bereit — jetzt mit 1 Klick aktivieren.'
+                        : 'Füge deinen Zugangscode bzw. Einladungslink ein oder kopple per 6-stelligem Code.') + '</p>' +
+                    '</div>' +
+                    '<div class="tp-acc-quick-grid">' +
+                      (hasSavedPskInAccount
+                        ? '<button type="button" class="btn green ui-inline" onclick="closeAccountModalClient(false);retryDeviceOnboardingBootstrapClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Jetzt aktivieren</span></button>'
+                        : '<button type="button" class="btn green ui-inline" onclick="switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Code eingeben</span></button>') +
+                      '<button type="button" class="btn ui-inline" onclick="switchToOnboardingOption1CodeClient()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Per Code koppeln</span></button>' +
+                    '</div>' +
+                  '</div>';
+                }
+              } else if (obCtx.activeDeviceCount > 0 || isVipOrInviteContext) {
                 accountOnboardingHtml = '<div class="tp-acc-card">' +
                   '<div class="tp-acc-card-head">' +
-                    '<div class="tp-acc-card-title">Zugang einrichten · Schritt 1 von 2</div>' +
-                    '<p class="tp-acc-card-desc">' + (hasSavedPskInAccount
-                      ? 'Einladungs-Schlüssel liegt lokal bereit — jetzt mit 1 Klick aktivieren.'
-                      : 'Füge deinen Zugangscode bzw. Einladungslink ein oder kopple per 6-stelligem Code.') + '</p>' +
+                    '<div class="tp-acc-card-title">Film-Schlüssel fehlt auf diesem Gerät</div>' +
+                    '<p class="tp-acc-card-desc">Übertrage deinen Schlüssel direkt von deinem Hauptgerät.</p>' +
                   '</div>' +
                   '<div class="tp-acc-quick-grid">' +
-                    (hasSavedPskInAccount
-                      ? '<button type="button" class="btn green ui-inline" onclick="closeAccountModalClient(false);retryDeviceOnboardingBootstrapClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Jetzt aktivieren</span></button>'
-                      : '<button type="button" class="btn green ui-inline" onclick="switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Code eingeben</span></button>') +
-                    '<button type="button" class="btn ui-inline" onclick="switchToOnboardingOption1CodeClient()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Per Code koppeln</span></button>' +
+                    '<button type="button" class="btn blue ui-inline" onclick="switchToOnboardingOption1CodeClient()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Per Code koppeln</span></button>' +
+                    '<button type="button" class="btn ui-inline" onclick="openOnboardingMyDevicesClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Meine Geräte</span></button>' +
                   '</div>' +
                 '</div>';
               }
-            } else {
-              accountOnboardingHtml = '<div class="tp-acc-card">' +
-                '<div class="tp-acc-card-head">' +
-                  '<div class="tp-acc-card-title">Film-Schlüssel fehlt auf diesem Gerät</div>' +
-                  '<p class="tp-acc-card-desc">Übertrage deinen Schlüssel direkt von deinem Hauptgerät.</p>' +
-                '</div>' +
-                '<div class="tp-acc-quick-grid">' +
-                  '<button type="button" class="btn blue ui-inline" onclick="switchToOnboardingOption1CodeClient()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Per Code koppeln</span></button>' +
-                  '<button type="button" class="btn ui-inline" onclick="openOnboardingMyDevicesClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Meine Geräte</span></button>' +
-                '</div>' +
-              '</div>';
             }
           }
 
@@ -4143,12 +4163,24 @@
             hasFilmKey &&
             !isLeafAccDevice
           );
-          bodyHtml += '<div class="tp-acc-quick-grid">' +
-            (accCanApproveOtherDevice
-              ? '<button type="button" class="btn green ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'pair_phone\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>Zweitgerät / TV koppeln</span></button>'
-              : '<button type="button" class="btn green ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>' + (isTvDev ? 'Kopplungs-Code' : 'Dieses Gerät koppeln') + '</span></button>') +
-            '<button type="button" class="btn ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + '<span>Meine Geräte</span></button>' +
-          '</div>';
+          const canShowVipAccountTools = Boolean(
+            u.isVip ||
+            u.isAdmin ||
+            u.isV1Session ||
+            hasFilmKey ||
+            (obCtx && (obCtx.activeDeviceCount > 0 || (obCtx.krState && obCtx.krState.hasUserPsk) || obCtx.deviceRegistered === true)) ||
+            (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ||
+            (typeof hasLocalLiveAppKeyClient === "function" && hasLocalLiveAppKeyClient()) ||
+            (typeof getPendingK3MagicInviteClient === "function" && getPendingK3MagicInviteClient())
+          );
+          if (canShowVipAccountTools) {
+            bodyHtml += '<div class="tp-acc-quick-grid">' +
+              (accCanApproveOtherDevice
+                ? '<button type="button" class="btn green ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'pair_phone\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>Zweitgerät / TV koppeln</span></button>'
+                : '<button type="button" class="btn green ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>' + (isTvDev ? 'Kopplungs-Code' : 'Dieses Gerät koppeln') + '</span></button>') +
+              '<button type="button" class="btn ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + '<span>Meine Geräte</span></button>' +
+            '</div>';
+          }
 
           // Einheitlicher Bereich: Zugangsdaten (Username & Passwort) + 2FA (nur Telegram-Konten) in einem Drawer
           const isTelegramFreeBr = Boolean(u.isV1Session && !u.telegramId);
@@ -4215,30 +4247,32 @@
             '</div>' +
           '</details>';
 
-          // Freunde einladen (Bürgschafts-System, Zero-Knowledge)
-          bodyHtml += '<details id="tpAccRefDrawer" class="tp-acc-drawer" ontoggle="onToggleAccountDrawerClient(\\'ref\\',this)"' + (isRefOpen ? ' open' : '') + '>' +
-            '<summary class="tp-acc-drawer-summary">' +
-              '<span class="ui-inline">' + uiIcoClient("user", "ui-ico-sm") + '<span>Freunde einladen (Bürgschaft)</span></span>' +
-              '<span class="tp-acc-drawer-summary-meta">' +
-                '<span id="tpAccRefMeta">Status</span>' +
-                '<span class="tp-acc-drawer-chevron" aria-hidden="true">▾</span>' +
-              '</span>' +
-            '</summary>' +
-            '<div class="tp-acc-drawer-body">' +
-              '<div id="tpAccRefMount">' + (isRefOpen ? '<div class="tp-acc-card-desc">Lade Einladungs-Status…</div>' : '') + '</div>' +
-            '</div>' +
-          '</details>';
+          // Freunde einladen (Bürgschafts-System, Zero-Knowledge — strikt nur für VIP/Admin/V1)
+          if (canShowVipAccountTools) {
+            bodyHtml += '<details id="tpAccRefDrawer" class="tp-acc-drawer" ontoggle="onToggleAccountDrawerClient(\\'ref\\',this)"' + (isRefOpen ? ' open' : '') + '>' +
+              '<summary class="tp-acc-drawer-summary">' +
+                '<span class="ui-inline">' + uiIcoClient("user", "ui-ico-sm") + '<span>Freunde einladen (Bürgschaft)</span></span>' +
+                '<span class="tp-acc-drawer-summary-meta">' +
+                  '<span id="tpAccRefMeta">Status</span>' +
+                  '<span class="tp-acc-drawer-chevron" aria-hidden="true">▾</span>' +
+                '</span>' +
+              '</summary>' +
+              '<div class="tp-acc-drawer-body">' +
+                '<div id="tpAccRefMount">' + (isRefOpen ? '<div class="tp-acc-card-desc">Lade Einladungs-Status…</div>' : '') + '</div>' +
+              '</div>' +
+            '</details>';
+          }
 
           // Erweitert: Geräte-Kopplung, Telegram Client-API, TMDB & Admin ohne verschachtelten zweiten Drawer
           bodyHtml += '<details id="tpAccAdvDrawer" class="tp-acc-drawer" ontoggle="onToggleAccountDrawerClient(\\'adv\\',this)"' + (isAdvOpen ? ' open' : '') + '>' +
             '<summary class="tp-acc-drawer-summary">' +
-              '<span class="ui-inline">' + uiIcoClient("settings", "ui-ico-sm") + '<span>Erweitert &amp; API</span></span>' +
+              '<span class="ui-inline">' + uiIcoClient("settings", "ui-ico-sm") + '<span>' + (canShowVipAccountTools ? 'Erweitert &amp; API' : 'Erweitert') + '</span></span>' +
               '<span class="tp-acc-drawer-summary-meta"><span class="tp-acc-drawer-chevron" aria-hidden="true">▾</span></span>' +
             '</summary>' +
             '<div class="tp-acc-drawer-body">' +
-              (!isTvDev ? '<button type="button" class="btn ui-inline tp-acc-alt-row" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("phone", "ui-ico-sm") + '<span>Dieses Gerät per Code koppeln</span></button>' : '') +
+              ((canShowVipAccountTools && !isTvDev) ? '<button type="button" class="btn ui-inline tp-acc-alt-row" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("phone", "ui-ico-sm") + '<span>Dieses Gerät per Code koppeln</span></button>' : '') +
               (u.isAdmin ? '<button type="button" class="btn amber ui-inline tp-acc-alt-row" onclick="closeAccountModalClient(false);loadAdminPanelView()">' + uiIcoClient("crown", "ui-ico-sm") + '<span>Admin-Werkzeuge öffnen</span></button>' : '') +
-              '<div id="tpTgApiCredsMountAccount">' + (isAdvOpen && typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("account") : '') + '</div>' +
+              (canShowVipAccountTools ? ('<div id="tpTgApiCredsMountAccount">' + (isAdvOpen && typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("account") : '') + '</div>') : '') +
               '<div id="tpLocalTmdbFallbackMountAccount">' + (isAdvOpen && typeof renderLocalTmdbFallbackCardHtmlClient === "function" ? renderLocalTmdbFallbackCardHtmlClient("account") : '') + '</div>' +
             '</div>' +
           '</details>';

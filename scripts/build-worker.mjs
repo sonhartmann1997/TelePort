@@ -443,15 +443,17 @@ function splitCssSelectorBranches(sel) {
 function classifyCssSelectorMode(sel) {
   const withoutNot = sel.replace(/:not\([^()]*\)/g, '');
   const isLight = /\[data-theme\s*=\s*["']?light["']?\]/.test(withoutNot);
+  const isCyberpunk = /\[data-theme\s*=\s*["']?cyberpunk["']?\]/.test(withoutNot);
   const isTv = /\[data-device\s*=\s*["']?tv["']?\]/.test(withoutNot);
-  // Combined [data-device="tv"][data-theme="light"] rules stay in light bundle (higher specificity than both)
+  // Combined [data-device="tv"][data-theme="light"|"cyberpunk"] rules stay in their theme bundle (higher specificity than both)
   if (isLight) return 'light';
+  if (isCyberpunk) return 'cyberpunk';
   if (isTv) return 'tv';
   return 'base';
 }
 
 function splitTmaCssByMode(rawCss) {
-  const buckets = { base: [], light: [], tv: [] };
+  const buckets = { base: [], light: [], cyberpunk: [], tv: [] };
 
   function pushToBucket(bucketName, entry) {
     const arr = buckets[bucketName];
@@ -467,11 +469,11 @@ function splitTmaCssByMode(rawCss) {
   function routeNodes(nodes, wrappers = []) {
     for (const node of nodes) {
       if (node.type === 'rule') {
-        const grouped = { base: [], light: [], tv: [] };
+        const grouped = { base: [], light: [], cyberpunk: [], tv: [] };
         for (const s of splitCssSelectorBranches(node.selector)) {
           grouped[classifyCssSelectorMode(s)].push(s);
         }
-        for (const mode of ['base', 'light', 'tv']) {
+        for (const mode of ['base', 'light', 'cyberpunk', 'tv']) {
           if (grouped[mode].length > 0) {
             pushToBucket(mode, {
               wrappers,
@@ -508,14 +510,16 @@ function splitTmaCssByMode(rawCss) {
   return {
     baseCss: serializeBucket(buckets.base),
     lightCss: serializeBucket(buckets.light),
+    cyberpunkCss: serializeBucket(buckets.cyberpunk),
     tvCss: serializeBucket(buckets.tv),
   };
 }
 
-function buildModeCssLoaderScript(lightPublicPath, tvPublicPath) {
+function buildModeCssLoaderScript(lightPublicPath, cyberpunkPublicPath, tvPublicPath) {
   const lightJson = JSON.stringify(lightPublicPath || '');
+  const cyberJson = JSON.stringify(cyberpunkPublicPath || '');
   const tvJson = JSON.stringify(tvPublicPath || '');
-  return `(function(){var l=${lightJson},t=${tvJson},h=document.head;if(!h)return;function ensure(id,href,beforeId){if(!href||document.getElementById(id))return;var el=document.createElement("link");el.id=id;el.rel="stylesheet";el.href=href;var ref=beforeId?document.getElementById(beforeId):null;if(ref&&ref.parentNode===h)h.insertBefore(el,ref);else h.appendChild(el);}function isTvHint(){try{var n=window.TelePortNative;if(n&&typeof n.getPlatform==="function"&&String(n.getPlatform()||"").toLowerCase().indexOf("tv")!==-1)return true;var u=String(navigator.userAgent||"").toLowerCase();if(/firetv|androidtv|fire\\s?tv|android.*tv|smart-?tv|googletv|bravia|webos|tizen|crkey|playstation|xbox|nintendo/.test(u)||/(^|[^a-z0-9])aft[a-z0-9]{1,5}([^a-z0-9]|$)/.test(u))return true;if(u.indexOf("android")!==-1&&u.indexOf("mobile")===-1&&Number(navigator.maxTouchPoints||0)===0&&(window.innerWidth||0)>=900)return true;}catch(_e){}return false;}function sync(){var b=document.body;var isLight=b&&b.getAttribute("data-theme")==="light";var isTv=b&&b.getAttribute("data-device")==="tv";if(!b){try{isLight=localStorage.getItem("tma_theme")==="light";}catch(_e){}isTv=isTvHint();}if(isLight)ensure("tpThemeLightCss",l,"tpDeviceTvCss");if(isTv)ensure("tpDeviceTvCss",t,null);}window.__TMA_THEME_LIGHT_CSS_URL__=l;window.__TMA_DEVICE_TV_CSS_URL__=t;window.__tpSyncModeStylesheets=sync;sync();function watch(){var b=document.body;if(!b)return;sync();if(typeof MutationObserver==="function"){new MutationObserver(sync).observe(b,{attributes:true,attributeFilter:["data-theme","data-device"]});}}if(document.body)watch();else document.addEventListener("DOMContentLoaded",watch,{once:true});})();`;
+  return `(function(){var l=${lightJson},c=${cyberJson},t=${tvJson},h=document.head;if(!h)return;function ensure(id,href,beforeId){if(!href||document.getElementById(id))return;var el=document.createElement("link");el.id=id;el.rel="stylesheet";el.href=href;var ref=beforeId?document.getElementById(beforeId):null;if(ref&&ref.parentNode===h)h.insertBefore(el,ref);else h.appendChild(el);}function isTvHint(){try{var n=window.TelePortNative;if(n&&typeof n.getPlatform==="function"&&String(n.getPlatform()||"").toLowerCase().indexOf("tv")!==-1)return true;var u=String(navigator.userAgent||"").toLowerCase();if(/firetv|androidtv|fire\\s?tv|android.*tv|smart-?tv|googletv|bravia|webos|tizen|crkey|playstation|xbox|nintendo/.test(u)||/(^|[^a-z0-9])aft[a-z0-9]{1,5}([^a-z0-9]|$)/.test(u))return true;if(u.indexOf("android")!==-1&&u.indexOf("mobile")===-1&&Number(navigator.maxTouchPoints||0)===0&&(window.innerWidth||0)>=900)return true;}catch(_e){}return false;}function sync(){var b=document.body;var theme=b?String(b.getAttribute("data-theme")||""):"";var isTv=b&&b.getAttribute("data-device")==="tv";if(!b){try{theme=String(localStorage.getItem("tma_theme")||"");}catch(_e){}isTv=isTvHint();}if(theme==="light")ensure("tpThemeLightCss",l,"tpDeviceTvCss");if(theme==="cyberpunk")ensure("tpThemeCyberpunkCss",c,"tpDeviceTvCss");if(isTv)ensure("tpDeviceTvCss",t,null);}window.__TMA_THEME_LIGHT_CSS_URL__=l;window.__TMA_THEME_CYBERPUNK_CSS_URL__=c;window.__TMA_DEVICE_TV_CSS_URL__=t;window.__tpSyncModeStylesheets=sync;sync();function watch(){var b=document.body;if(!b)return;sync();if(typeof MutationObserver==="function"){new MutationObserver(sync).observe(b,{attributes:true,attributeFilter:["data-theme","data-device"]});}}if(document.body)watch();else document.addEventListener("DOMContentLoaded",watch,{once:true});})();`;
 }
 
 export function unescapeTemplateLiteralSlice(rawSlice, label) {
@@ -813,7 +817,7 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
       rawJs.slice(spatialEndIdx + TMA_STATIC_MARKERS.spatialJsEnd.length);
   }
 
-  const { baseCss, lightCss, tvCss } = splitTmaCssByMode(rawCss);
+  const { baseCss, lightCss, cyberpunkCss, tvCss } = splitTmaCssByMode(rawCss);
 
   const cssTransformed = await esbuildTransform(baseCss, {
     loader: 'css',
@@ -844,6 +848,32 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
       content: lightOutput,
       rawBytes: lightCssRawBytes,
       bytes: lightCssBytes,
+      type: 'css',
+    });
+  }
+  let cyberpunkCssFileName = '';
+  let cyberpunkCssPublicPath = '';
+  let cyberpunkCssRawBytes = 0;
+  let cyberpunkCssBytes = 0;
+  if (cyberpunkCss.trim()) {
+    const cyberTransformed = await esbuildTransform(cyberpunkCss, {
+      loader: 'css',
+      minify,
+      sourcefile: 'tma-theme-cyberpunk.css',
+      logLevel: 'warning',
+    });
+    const cyberOutput = cyberTransformed.code;
+    const cyberHash = crypto.createHash('sha256').update(cyberOutput).digest('hex').slice(0, 10);
+    cyberpunkCssFileName = `tma-theme-cyberpunk.${cyberHash}.css`;
+    cyberpunkCssPublicPath = `/assets/${cyberpunkCssFileName}`;
+    cyberpunkCssRawBytes = Buffer.byteLength(cyberpunkCss, 'utf8');
+    cyberpunkCssBytes = Buffer.byteLength(cyberOutput, 'utf8');
+    extraLazyAssets.push({
+      fileName: cyberpunkCssFileName,
+      publicPath: cyberpunkCssPublicPath,
+      content: cyberOutput,
+      rawBytes: cyberpunkCssRawBytes,
+      bytes: cyberpunkCssBytes,
       type: 'css',
     });
   }
@@ -915,8 +945,8 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
   const jsFileName = `tma-app.${jsHash}.js`;
 
   const modeCssLoaderTag =
-    lightCssPublicPath || tvCssPublicPath
-      ? `<script>${escapeForJsTemplateLiteral(buildModeCssLoaderScript(lightCssPublicPath, tvCssPublicPath))}</script>`
+    lightCssPublicPath || cyberpunkCssPublicPath || tvCssPublicPath
+      ? `<script>${escapeForJsTemplateLiteral(buildModeCssLoaderScript(lightCssPublicPath, cyberpunkCssPublicPath, tvCssPublicPath))}</script>`
       : '';
   const cssReplacement = `<link rel="stylesheet" href="/assets/${cssFileName}" />${modeCssLoaderTag}<link rel="preload" as="script" href="/assets/${cryptoFileName}" /><link rel="preload" as="script" href="/assets/${jsFileName}" />`;
   const jsReplacement = `<script defer src="/assets/${cryptoFileName}"></script><script defer src="/assets/${jsFileName}"></script>`;
@@ -1017,6 +1047,7 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
       workerMinified: Boolean(minifyWorker),
       cssFileName,
       lightCssFileName,
+      cyberpunkCssFileName,
       tvCssFileName,
       cryptoFileName,
       jsFileName,
@@ -1027,6 +1058,8 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
       cssBytes,
       lightCssRawBytes,
       lightCssBytes,
+      cyberpunkCssRawBytes,
+      cyberpunkCssBytes,
       tvCssRawBytes,
       tvCssBytes,
       cryptoRawBytes,

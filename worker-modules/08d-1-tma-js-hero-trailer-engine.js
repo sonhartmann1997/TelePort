@@ -1850,14 +1850,22 @@
           stopHeroBackgroundVideoTeaserClient();
           heroBgTeaserActiveSlideKey = slideKey;
         }
+        const heroNetConn = (typeof navigator !== "undefined" && (navigator.connection || navigator.mozConnection || navigator.webkitConnection)) || null;
+        const isHeroLowPowerOrSaveData = Boolean(
+          (typeof isTeleportLitePerfClient === "function" && isTeleportLitePerfClient()) ||
+          (typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient()) ||
+          (document.body && (document.body.getAttribute("data-perf") === "lite" || document.body.getAttribute("data-device") === "tv")) ||
+          (heroNetConn && (heroNetConn.saveData || heroNetConn.effectiveType === "slow-2g" || heroNetConn.effectiveType === "2g"))
+        );
         const previewDisabled = !immediateForeground && (
           (typeof trailerPreviewEnabled !== "undefined" && !trailerPreviewEnabled) ||
+          isHeroLowPowerOrSaveData ||
           Boolean(typeof window.isPhoneControllingTvClient === "function" && window.isPhoneControllingTvClient())
         );
         if (hero._trailerChecked) {
           syncHeroTrailerAvailabilityButtonClient(hero._hasEmbeddableTrailer ? "available" : "none", hero._trailerCount || 0);
         } else if (previewDisabled) {
-          // Wenn Hintergrund-Vorschau aus ist (oder Handy gerade einen TV steuert), KEINEN /details-Worker-Call bei jeder Slide-Rotation feuern –
+          // Wenn Hintergrund-Vorschau aus ist (oder TV / Lite-Modus / Save-Data / TV-Remote aktiv), KEINEN /details-Worker-Call & keinen versteckten YouTube-Iframe bei jeder Slide-Rotation feuern –
           // Trailer-Button bleibt direkt klickbar und lädt bei Klick on-demand!
           syncHeroTrailerAvailabilityButtonClient("available", 1);
           return;

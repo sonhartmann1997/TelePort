@@ -1515,9 +1515,33 @@
               action: { label: "Anmelden", onclick: "focusAccountLoginBoxClient()", cls: "blue" }
             };
 
-        // 2. Server-Schlüssel / TOFU
+        const tgApi = st.tgApiStatus || { source: "none", fetched: false, effective_api_id: null };
+        const hasCount = typeof activeDevCount === "number" && Number.isFinite(activeDevCount);
+        const hasVipOrKeyDiagCtx = Boolean(
+          !isAuth ||
+          u.isVip ||
+          u.isAdmin ||
+          u.isV1Session ||
+          st.keyReady ||
+          devRegistered === true ||
+          (hasCount && activeDevCount > 0) ||
+          (krSnap && krSnap.hasUserPsk) ||
+          (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ||
+          (typeof hasLocalLiveAppKeyClient === "function" && hasLocalLiveAppKeyClient()) ||
+          (typeof getPendingK3MagicInviteClient === "function" && getPendingK3MagicInviteClient())
+        );
+
+        // 2. Server-Schlüssel / TOFU (Zero-Knowledge neutral für reguläre Nutzer)
         let item2;
-        if (
+        if (!hasVipOrKeyDiagCtx) {
+          item2 = {
+            num: 2,
+            title: "Verbindung & Server",
+            status: st.serverOnline ? "ok" : "warn",
+            detail: st.serverOnline ? "Online & erreichbar" : "Offline — lokaler Modus",
+            action: null
+          };
+        } else if (
           krTofuMismatch ||
           (lastTofuDiag && lastTofuDiag.kind === "tofu_mismatch") ||
           (obConflict && obConflict.errorCode === "TOFU_ADMIN_KEY_MISMATCH")
@@ -1570,8 +1594,6 @@
         }
 
         // 3. Dieses Gerät & Telegram
-        const tgApi = st.tgApiStatus || { source: "none", fetched: false, effective_api_id: null };
-        const hasCount = typeof activeDevCount === "number" && Number.isFinite(activeDevCount);
         const countSuffix = hasCount ? (" (" + activeDevCount + "/" + maxDevices + " aktiv)") : "";
         let devPart = "Wird geprüft";
         let devOk = false;
@@ -1653,18 +1675,34 @@
           item3Action = { label: "Prüfen", onclick: "refreshServerTgApiConfigStatusClient(true)", cls: "blue" };
         }
 
-        const item3 = {
-          num: 3,
-          title: "Dieses Gerät & Telegram",
-          status: item3Status,
-          detail: devPart + " · " + tgPart,
-          action: item3Action
-        };
+        const item3 = hasVipOrKeyDiagCtx
+          ? {
+              num: 3,
+              title: "Dieses Gerät & Telegram",
+              status: item3Status,
+              detail: devPart + " · " + tgPart,
+              action: item3Action
+            }
+          : {
+              num: 3,
+              title: "Sitzung & Gerät",
+              status: "ok",
+              detail: "Angemeldet · Sitzung aktiv",
+              action: null
+            };
 
-        // 4. Katalog-Schlüssel & Bibliothek
+        // 4. Katalog-Schlüssel & Bibliothek (Zero-Knowledge neutral für reguläre Nutzer)
         const countFormatted = Number(st.catalogItemsCount || 0).toLocaleString("de-DE");
         let item4;
-        if (kcommitDiag) {
+        if (!hasVipOrKeyDiagCtx) {
+          item4 = {
+            num: 4,
+            title: "Katalog & Metadaten",
+            status: st.serverOnline ? "ok" : "warn",
+            detail: st.serverOnline ? "Metadaten & Suche bereit" : "Offline — lokaler Cache aktiv",
+            action: null
+          };
+        } else if (kcommitDiag) {
           item4 = {
             num: 4,
             title: "Katalog-Schlüssel & Bibliothek",
@@ -1768,6 +1806,7 @@
           errCount,
           summaryTone,
           summaryLabel,
+          hasVipOrKeyDiagCtx,
           safeMeta: {
             timestampIso: new Date().toISOString(),
             deviceName: String(deviceName || "Browser").replace(/[\\r\\n\\t]+/g, " ").trim().slice(0, 64),
@@ -1797,16 +1836,25 @@
         const diag = buildTelePortAccountDiagnosticsClient();
         const m = diag.safeMeta;
         const iconOf = (s) => (s === "ok" ? "[OK]" : (s === "err" ? "[FEHLER]" : "[HINWEIS]"));
-        const lines = [
-          "TelePort Verbindungs-Check (ohne Secrets)",
-          "Zeitpunkt: " + m.timestampIso + (m.clockSkewDetected ? " (Uhrzeit-Drift erkannt)" : ""),
-          "Gesamtstatus: " + diag.summaryLabel + " (" + diag.okCount + "/4 OK)",
-          "Gerät: " + m.deviceName + " (" + m.platform + ", " + m.deviceTrustRole + ")",
-          "Geräte-ID (gekürzt): " + m.deviceIdShort + " | PubKey: " + m.devicePubKeyShort,
-          "Server-TOFU (gekürzt): " + m.pinnedAdminKeyShort + " | DB-Epoch: " + m.dbEpochShort,
-          "Umgebung: " + (m.isNativeApk ? "Android APK" : "Web/TMA") + " | Online: " + (m.serverOnline ? "Ja" : "Nein") + " | SW: " + (m.swActive ? "Aktiv" : "Inaktiv") + " | TG-API: " + m.tgApiSource,
-          ""
-        ];
+        const lines = diag.hasVipOrKeyDiagCtx
+          ? [
+              "TelePort Verbindungs-Check (ohne Secrets)",
+              "Zeitpunkt: " + m.timestampIso + (m.clockSkewDetected ? " (Uhrzeit-Drift erkannt)" : ""),
+              "Gesamtstatus: " + diag.summaryLabel + " (" + diag.okCount + "/4 OK)",
+              "Gerät: " + m.deviceName + " (" + m.platform + ", " + m.deviceTrustRole + ")",
+              "Geräte-ID (gekürzt): " + m.deviceIdShort + " | PubKey: " + m.devicePubKeyShort,
+              "Server-TOFU (gekürzt): " + m.pinnedAdminKeyShort + " | DB-Epoch: " + m.dbEpochShort,
+              "Umgebung: " + (m.isNativeApk ? "Android APK" : "Web/TMA") + " | Online: " + (m.serverOnline ? "Ja" : "Nein") + " | SW: " + (m.swActive ? "Aktiv" : "Inaktiv") + " | TG-API: " + m.tgApiSource,
+              ""
+            ]
+          : [
+              "TelePort Verbindungs-Check",
+              "Zeitpunkt: " + m.timestampIso,
+              "Gesamtstatus: " + diag.summaryLabel + " (" + diag.okCount + "/4 OK)",
+              "Gerät: " + m.deviceName + " (" + m.platform + ")",
+              "Umgebung: " + (m.isNativeApk ? "Android APK" : "Web/TMA") + " | Online: " + (m.serverOnline ? "Ja" : "Nein") + " | SW: " + (m.swActive ? "Aktiv" : "Inaktiv"),
+              ""
+            ];
         for (let i = 0; i < diag.items.length; i++) {
           const it = diag.items[i];
           lines.push(it.num + ". " + it.title + ": " + iconOf(it.status) + " " + it.detail);

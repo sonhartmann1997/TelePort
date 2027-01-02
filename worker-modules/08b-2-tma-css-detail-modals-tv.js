@@ -3291,8 +3291,8 @@
       }
       .ep-name-wrap.is-marquee-overflow,
       .inline-marquee-wrap.is-marquee-overflow {
-        mask-image: linear-gradient(to right, transparent 0%, #000 3%, #000 95%, transparent 100%);
-        -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 3%, #000 95%, transparent 100%);
+        mask-image: linear-gradient(to right, #000 0%, #000 94%, transparent 100%);
+        -webkit-mask-image: linear-gradient(to right, #000 0%, #000 94%, transparent 100%);
       }
       .ep-name-wrap.is-marquee-overflow .ep-name-text,
       .inline-marquee-wrap.is-marquee-overflow .inline-marquee-text {

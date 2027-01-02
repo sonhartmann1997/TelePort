@@ -731,9 +731,19 @@
           try { window.onTelePortAuthChanged(); } catch (_e) {}
         }
         if (state && state.isAuthenticated && state.authUser && typeof refreshServerTgApiConfigStatusClient === "function") {
-          const cfgSt = window._tpServerTgApiConfigState || {};
-          if (!cfgSt.fetched || cfgSt.auth_required) {
-            try { refreshServerTgApiConfigStatusClient(true); } catch (_e) {}
+          const authU = state.authUser;
+          const canFetchServerTgApi = Boolean(
+            authU.isVip ||
+            authU.isAdmin ||
+            authU.isV1Session ||
+            (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ||
+            (typeof hasLocalLiveAppKeyClient === "function" && hasLocalLiveAppKeyClient())
+          );
+          if (canFetchServerTgApi) {
+            const cfgSt = window._tpServerTgApiConfigState || {};
+            if (!cfgSt.fetched || cfgSt.auth_required) {
+              try { refreshServerTgApiConfigStatusClient(true); } catch (_e) {}
+            }
           }
         }
         if (typeof updateHeaderVipBadgeClient === "function") {

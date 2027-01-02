@@ -373,12 +373,14 @@ test('Assembled TMA & offloaded assets contain unbiased full-pool filtered rando
   const tmaAppFile = assetFiles.find((f) => /^tma-app\.[a-f0-9]+\.js$/.test(f));
   const tmaStyleFile = assetFiles.find((f) => /^tma-style\.[a-f0-9]+\.css$/.test(f));
   const tmaLightFile = assetFiles.find((f) => /^tma-theme-light\.[a-f0-9]+\.css$/.test(f));
+  const tmaCyberFile = assetFiles.find((f) => /^tma-theme-cyberpunk\.[a-f0-9]+\.css$/.test(f));
   const tmaTvFile = assetFiles.find((f) => /^tma-device-tv\.[a-f0-9]+\.css$/.test(f));
   assert.ok(tmaAppFile, 'Expected offloaded tma-app.*.js in dist/assets/');
   assert.ok(tmaStyleFile, 'Expected offloaded tma-style.*.css in dist/assets/');
+  assert.ok(tmaCyberFile, 'Expected lazy-split tma-theme-cyberpunk.*.css in dist/assets/');
 
   const tmaJs = fs.readFileSync(path.join(assetsDir, tmaAppFile), 'utf8');
-  const tmaCss = [tmaStyleFile, tmaLightFile, tmaTvFile]
+  const tmaCss = [tmaStyleFile, tmaLightFile, tmaCyberFile, tmaTvFile]
     .filter(Boolean)
     .map((f) => fs.readFileSync(path.join(assetsDir, f!), 'utf8'))
     .join('\n');
@@ -1063,6 +1065,208 @@ test('Zero-Knowledge Round-3 (cross-account localStorage strip & Erweitert guard
     'External Telegram SDK script must use fetchpriority="low"'
   );
 });
+
+test('VIP Zero-Knowledge Round 4, Cyberpunk Lazy-Split CSS, Hero Next-Slide Idle Preload & Lite Card 60fps Polish', () => {
+  const iconsJs = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08c-1b-tma-js-icons-share-qr.js'), 'utf8');
+  const vaultAuthJs = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08c-3-tma-js-vault-auth-profiles.js'), 'utf8');
+  const heroSliderJs = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08d-2-tma-js-hero-slider-controls.js'), 'utf8');
+  const polishCss = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08b-3-tma-css-polish-body-shell.js'), 'utf8');
+  const buildWorkerSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'build-worker.mjs'), 'utf8');
+  const assetsDir = path.join(REPO_ROOT, 'dist', 'assets');
+  const assetFiles = fs.existsSync(assetsDir) ? fs.readdirSync(assetsDir) : [];
+  const tmaStyleFile = assetFiles.find((f) => /^tma-style\.[a-f0-9]+\.css$/.test(f));
+  const tmaCyberFile = assetFiles.find((f) => /^tma-theme-cyberpunk\.[a-f0-9]+\.css$/.test(f));
+
+  // 1. VIP Zero-Knowledge Round 4: No /api/tma/vault/config on normal user login & gated allowVipUnionMatch
+  assert.ok(
+    iconsJs.includes('const canFetchServerTgApi = Boolean(') &&
+      iconsJs.includes('if (canFetchServerTgApi) {'),
+    '08c-1b updateSyncBadge must gate refreshServerTgApiConfigStatusClient behind VIP/Admin/V1/local-key context'
+  );
+  assert.ok(
+    vaultAuthJs.includes('const canUseVipUnionSrch = Boolean(') &&
+      vaultAuthJs.includes('const allowVipUnionMatch = Boolean(canUseVipUnionSrch && s.ownedVipUnion'),
+    '08c-3 allowVipUnionMatch must be gated by VIP eligibility to prevent leaking VIP-Katalog fallback labels'
+  );
+
+  // 2. Cyberpunk Theme CSS lazy-split out of initial tma-style.*.css
+  assert.ok(
+    buildWorkerSrc.includes('tma-theme-cyberpunk.') &&
+      buildWorkerSrc.includes('tpThemeCyberpunkCss') &&
+      buildWorkerSrc.includes('__TMA_THEME_CYBERPUNK_CSS_URL__'),
+    'build-worker.mjs must split and lazy-load Cyberpunk CSS via tpThemeCyberpunkCss'
+  );
+  assert.ok(tmaStyleFile && tmaCyberFile, 'dist/assets must contain both tma-style.*.css and lazy tma-theme-cyberpunk.*.css');
+  const baseStyleCss = fs.readFileSync(path.join(assetsDir, tmaStyleFile!), 'utf8');
+  const cyberStyleCss = fs.readFileSync(path.join(assetsDir, tmaCyberFile!), 'utf8');
+  assert.ok(cyberStyleCss.length > 5000, 'Expected substantial Cyberpunk CSS rules split into tma-theme-cyberpunk.*.css');
+  assert.ok(
+    !baseStyleCss.includes('body[data-theme=cyberpunk]') && !baseStyleCss.includes('body[data-theme="cyberpunk"]'),
+    'Base tma-style.*.css must not bundle body[data-theme="cyberpunk"] rules anymore'
+  );
+
+  // 3. Full-Mode Hero next-slide idle backdrop preloader (auto-skipped in Lite/TV/Save-Data)
+  assert.ok(
+    heroSliderJs.includes('function scheduleHeroNextSlideImagePreloadClient()') &&
+      heroSliderJs.includes('__tpHeroPreloadedSlideUrls') &&
+      heroSliderJs.includes('img.referrerPolicy = "no-referrer"') &&
+      heroSliderJs.includes('ds.device === "tv" || ds.perf === "lite"'),
+    '08d-2 must include Lite/TV/Save-Data-safe idle next-slide Hero backdrop preloader'
+  );
+
+  // 4. Lite Mode 60fps smartphone card transform/transition suppression
+  assert.ok(
+    polishCss.includes('body[data-perf="lite"]:not([data-device="tv"]) .card-poster-wrap img {\n        transition: none !important;') &&
+      polishCss.includes('body[data-perf="lite"]:not([data-device="tv"]) .card.spatial-focus .card-poster-wrap img {\n        transform: none !important;'),
+    '08b-3 Lite Mode CSS must suppress card poster scale transforms & transitions on smartphones'
+  );
+});
+
+test('VIP Zero-Knowledge Round 5, Lite 18-Card Chunk Cap, Calm 15s Hero, Save-Data Waterfall & Zero-Reflow Sheen Cache', () => {
+  const gridJs = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08e-2-tma-js-search-collections-grid.js'), 'utf8');
+  const detailSeasonsJs = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08e-4-tma-js-detail-similar-seasons.js'), 'utf8');
+  const heroSliderJs = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08d-2-tma-js-hero-slider-controls.js'), 'utf8');
+  const wishlistGridJs = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08c-5-tma-js-wishlist-grid-catalog.js'), 'utf8');
+
+  // 1. VIP Zero-Knowledge Round 5: guard VIP-Archiv title, VIP empty states, VIP fallback labels & owned-platform VIP labels
+  assert.ok(
+    gridJs.includes('((state.settings?.onlyVipStreams && isCurrentUserVip()) ? "VIP-Archiv" : "Stream-Archiv")') &&
+      gridJs.includes('const canShowVipFallbackLabel = Boolean(isOnlyVipSearch && typeof isCurrentUserVip === "function" && isCurrentUserVip());') &&
+      gridJs.includes('const isOnlyVipEmptyView = Boolean(!state.bypassFilters && isCurrentUserVip() && state.settings && state.settings.onlyVipStreams && !isSpecialEmpty);'),
+    '08e-2 must gate VIP-Archiv header, VIP fallback labels, and VIP empty-state cards behind isCurrentUserVip()'
+  );
+  assert.ok(
+    detailSeasonsJs.includes('const list = canUseVipOwned ? rawList : rawList.filter(id => id !== "vip");') &&
+      detailSeasonsJs.includes('if (canUseVipOwned && (s.onlyVipStreams || s.ownedVipUnion)) curInc.unshift("vip");'),
+    '08e-4 must strip/prevent vip entries for non-VIPs in owned-platform dropdown labels and saving'
+  );
+
+  // 2. Lite Mode 18-card initial & progressive chunk cap (55% less initial DOM mount vs 40)
+  assert.ok(
+    gridJs.includes('const chunkCapByDevice = isFireTvChunk ? 16 : (isLiteChunk ? 18 : (isTvChunk ? 20 : 40));') &&
+      gridJs.includes('const tailChunkCapByDevice = isFireTvTailChunk ? 16 : (isLiteTailChunk ? 18 : (isTvTailChunk ? 20 : 40));'),
+    '08e-2 must cap initial and progressive catalog chunks to 18 cards in Lite Mode'
+  );
+
+  // 3. Calm 15s Hero auto-rotation in Lite Mode + Save-Data/Lite 1-slide Hero waterfall cap
+  assert.ok(
+    heroSliderJs.includes('document.body.getAttribute("data-device") === "tv" || document.body.getAttribute("data-perf") === "lite"') &&
+      heroSliderJs.includes('const intervalMs = isCalmHeroMode ? 15000 : 7000;'),
+    '08d-2 must extend calm 15s Hero rotation interval to Lite Mode smartphones'
+  );
+  assert.ok(
+    wishlistGridJs.includes('const saveDataHeroWf = Boolean(connHeroWf && (connHeroWf.saveData || connHeroWf.effectiveType === "slow-2g" || connHeroWf.effectiveType === "2g"));') &&
+      wishlistGridJs.includes('const maxWaterfallSlides = (saveDataHeroWf || isLiteHeroWf)'),
+    '08c-5 must cap Hero waterfall preloads to 1 slide in Lite Mode or Save-Data/2G networks'
+  );
+
+  // 4. Desktop specular sheen caches DOMRect to prevent per-pixel layout reflows on pointermove
+  assert.ok(
+    detailSeasonsJs.includes('let _tpSheenRect = null;') &&
+      detailSeasonsJs.includes('if (wrap !== _tpSheenTarget || !_tpSheenRect) {') &&
+      detailSeasonsJs.includes('window.addEventListener("scroll", clearSheenRectCache, { passive: true });'),
+    '08e-4 specular sheen must cache DOMRect and invalidate on target change/scroll/resize'
+  );
+
+  // 5. Hero/Episode marquee mask must stay opaque at 0% so the first letter is never clipped/faded
+  const detailModalsCss = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08b-2-tma-css-detail-modals-tv.js'), 'utf8');
+  assert.ok(
+    detailModalsCss.includes('mask-image: linear-gradient(to right, #000 0%, #000 94%, transparent 100%);') &&
+      !detailModalsCss.includes('mask-image: linear-gradient(to right, transparent 0%, #000 3%'),
+    '08b-2 marquee mask-image must start opaque at 0% to prevent clipping the leading Hero/Episode title character'
+  );
+});
+
+test('VIP Zero-Knowledge Round 6 (Account Modal), Lite/Save-Data Observers & Fast-Scroll Dwell, Detail Lite Poster/Ambilight', () => {
+  const sidebarAccountJs = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08c-2-tma-js-sidebar-filters-media.js'), 'utf8');
+  const diagJs = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08c-1d-tma-js-sync-ampel-diagnostics.js'), 'utf8');
+  const wishlistGridJs = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08c-5-tma-js-wishlist-grid-catalog.js'), 'utf8');
+  const detailStageJs = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08f-1-tma-js-detail-stage-episodes.js'), 'utf8');
+
+  // 1. Account Modal & Diagnostics hide VIP pairing, Film-Schlüssel card, Bürgschaft referrals, Telegram Client-API & key wording for normal authenticated non-VIP users
+  assert.ok(
+    sidebarAccountJs.includes('const canShowVipAccountTools = Boolean(') &&
+      sidebarAccountJs.includes('} else if (obCtx.activeDeviceCount > 0 || isVipOrInviteContext) {') &&
+      sidebarAccountJs.includes('if (canShowVipAccountTools) {\n            bodyHtml += \'<div class="tp-acc-quick-grid">') &&
+      sidebarAccountJs.includes('if (canShowVipAccountTools) {\n            bodyHtml += \'<details id="tpAccRefDrawer"') &&
+      sidebarAccountJs.includes("canShowVipAccountTools ? 'Erweitert &amp; API' : 'Erweitert'") &&
+      sidebarAccountJs.includes("canShowVipAccountResetCopy ? 'Probleme bei Login oder Schlüssel?' : 'Probleme bei Login oder Cache?'") &&
+      diagJs.includes('const hasVipOrKeyDiagCtx = Boolean(') &&
+      diagJs.includes('title: "Katalog & Metadaten"'),
+    '08c-2 & 08c-1d Account Modal/Diagnostics must gate VIP pairing, Film-Schlüssel card, Bürgschaft referrals, Client-API, and key wording behind VIP/V1 eligibility'
+  );
+
+  // 2. Lite Mode / Save-Data tightened IntersectionObservers, fast-scroll dwell, and smaller preload batches
+  assert.ok(
+    wishlistGridJs.includes('? "25% 0px 30% 0px"') &&
+      wishlistGridJs.includes('const isFastScrollingNow = (isTvMode || isLiteModeNow) && _tvLastScrollMoveTs > 0') &&
+      wishlistGridJs.includes('const listToLoad = rawList.slice(0, (isLiteMode || isSaveDataPre) ? 6 : (isTvMode ? 8 : 12));') &&
+      wishlistGridJs.includes('? "0px 0px 220px 0px" : "0px 0px 450px 0px"') &&
+      wishlistGridJs.includes('document.body.getAttribute("data-device") === "tv" || document.body.getAttribute("data-perf") === "lite"'),
+    '08c-5 must apply Lite/Save-Data observer margins, fast-scroll dwell debounce, and smaller cover preload batches'
+  );
+
+  // 3. Detail Page Lite Mode downscales poster to w342 and skips healed-background ambilight canvas extraction
+  assert.ok(
+    detailStageJs.includes('const posterW780 = resolveTmdbImageUrl(rawDetailPoster, isLitePerfNow ? "w342" : "w500");') &&
+      detailStageJs.includes('if (!isLitePerfNow && typeof applyDynamicHeroAmbilightClient === "function") applyDynamicHeroAmbilightClient(healedUrl);'),
+    '08f-1 Detail Stage must use w342 posters and skip ambilight canvas sampling in Lite Mode'
+  );
+});
+
+test('Zero-Knowledge Diagnostics Report, Hero/Detail Lite/TV/Save-Data Trailer Preload Skip, Exhaustive Lite Blur Sweep & Detail Carousel Cap', () => {
+  const diagJs = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08c-1d-tma-js-sync-ampel-diagnostics.js'), 'utf8');
+  const heroTrailerJs = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08d-1-tma-js-hero-trailer-engine.js'), 'utf8');
+  const detailTrailerJs = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08e-3-tma-js-detail-stage-trailer.js'), 'utf8');
+  const polishCss = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08b-3-tma-css-polish-body-shell.js'), 'utf8');
+  const detailStageJs = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08f-1-tma-js-detail-stage-episodes.js'), 'utf8');
+  const detailSimJs = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules', '08e-4-tma-js-detail-similar-seasons.js'), 'utf8');
+
+  // 1. Diagnostics uses real state.authUser (u) and strips TOFU/DB-Epoch/TG-API from copied report for non-VIP normal users
+  assert.ok(
+    !diagJs.includes('state.user') &&
+      diagJs.includes('u.isVip ||') &&
+      diagJs.includes('title: "Verbindung & Server"') &&
+      diagJs.includes('const lines = diag.hasVipOrKeyDiagCtx'),
+    '08c-1d must use state.authUser (u) and omit VIP/crypto/TOFU lines in diagnostics items & copied report for normal non-VIP users'
+  );
+
+  // 2. Hero & Detail skip background YouTube iframe / /details preloads in Lite Mode, TV Mode, and Save-Data/2G
+  assert.ok(
+    heroTrailerJs.includes('const isHeroLowPowerOrSaveData = Boolean(') &&
+      heroTrailerJs.includes('heroNetConn.saveData || heroNetConn.effectiveType === "slow-2g"') &&
+      heroTrailerJs.includes('isHeroLowPowerOrSaveData ||'),
+    '08d-1 Hero trailer engine must skip automatic background /details & YouTube preloads on Lite, TV, and Save-Data/2G'
+  );
+  assert.ok(
+    detailTrailerJs.includes('detailNetConn.saveData || detailNetConn.effectiveType === "slow-2g"'),
+    '08e-3 Detail trailer engine must skip automatic background YouTube preloads on Save-Data/2G alongside TV/Lite'
+  );
+
+  // 3. Lite Mode CSS removes remaining blurred overlays and backdrops
+  assert.ok(
+    polishCss.includes('.tp-overlay-backdrop, .tp-kb-help-backdrop') &&
+      polishCss.includes('.tp-status-ampel-banner, .tp-device-onboarding-card, .tp-antispam-hud-card') &&
+      polishCss.includes('#busyOverlayBar, #topUnifiedBar') &&
+      polishCss.includes('.detail-hero-stage.is-poster-blur-backdrop::before'),
+    '08b-3 Lite Mode CSS must eliminate lingering backdrop-filter blurs on overlays, top bar, hero dots, and modal backdrops'
+  );
+
+  // 4. Detail Lite Mode skips duplicate backdrop Image() probe and shrinks Similar/Collection carousels
+  assert.ok(
+    detailStageJs.includes('} else if (!(isLitePerfNow && hasRealBackdrop && String(stageBgProbeUrl).startsWith("https://image.tmdb.org/"))) {'),
+    '08f-1 must skip duplicate backdrop probe image in Lite Mode when valid TMDB backdrop URL exists'
+  );
+  assert.ok(
+    detailSimJs.includes('const isLiteSim = Boolean(document.body && document.body.getAttribute("data-perf") === "lite");') &&
+      detailSimJs.includes('const simLimit = isLiteSim ? 10 : 16;') &&
+      detailSimJs.includes('const isLiteCol = Boolean(document.body && document.body.getAttribute("data-perf") === "lite");'),
+    '08e-4 must downscale Similar & Collection posters to w185 and cap Similar carousel to 10 cards in Lite Mode'
+  );
+});
+
+
+
 
 
 

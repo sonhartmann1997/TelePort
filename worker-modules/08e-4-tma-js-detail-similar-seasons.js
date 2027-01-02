@@ -139,9 +139,11 @@
             return;
           }
           if (wrap) wrap.style.display = "flex";
-          const isCompactSim = !!(document.body && document.body.dataset && document.body.dataset.device === "tv") || (window.innerWidth || 1024) <= 640;
+          const isLiteSim = Boolean(document.body && document.body.getAttribute("data-perf") === "lite");
+          const isCompactSim = isLiteSim || !!(document.body && document.body.dataset && document.body.dataset.device === "tv") || (window.innerWidth || 1024) <= 640;
           const simPosterSize = isCompactSim ? "w185" : "w342";
-          tpMountSafeTemplateClient(track, items.slice(0, 16).map(it => {
+          const simLimit = isLiteSim ? 10 : 16;
+          tpMountSafeTemplateClient(track, items.slice(0, simLimit).map(it => {
             const tc = (it.media_type === "tv" || it.media_type === "s" || it.type === "s" || it.typeCode === "s")
               ? "s"
               : ((it.media_type === "movie" || it.media_type === "m" || it.type === "m" || it.typeCode === "m") ? "m" : type);
@@ -218,7 +220,8 @@
             return;
           }
           if (wrap) wrap.style.display = "flex";
-          const isCompactCol = !!(document.body && document.body.dataset && document.body.dataset.device === "tv") || (window.innerWidth || 1024) <= 640;
+          const isLiteCol = Boolean(document.body && document.body.getAttribute("data-perf") === "lite");
+          const isCompactCol = isLiteCol || !!(document.body && document.body.dataset && document.body.dataset.device === "tv") || (window.innerWidth || 1024) <= 640;
           const colPosterSize = isCompactCol ? "w185" : "w342";
           tpMountSafeTemplateClient(track, items.map(it => {
             const tc = (it.media_type === "tv" || it.media_type === "s" || it.type === "s" || it.typeCode === "s") ? "s" : "m";
@@ -2154,7 +2157,12 @@
       window.isCurrentSettingsMatchingOwnedStandardClient = isCurrentSettingsMatchingOwnedStandardClient;
 
       function formatOwnedStandardDropdownLabelClient(ownedList) {
-        const list = Array.isArray(ownedList) ? ownedList : getOwnedPlatformsClient();
+        const rawList = Array.isArray(ownedList) ? ownedList : getOwnedPlatformsClient();
+        const canUseVipOwned = Boolean(
+          (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ||
+          hasVipCatalogUnlockedForDefaultClient()
+        );
+        const list = canUseVipOwned ? rawList : rawList.filter(id => id !== "vip");
         if (list.length === 0) return "Alle Anbieter";
         const lblFor = (id) => {
           if (id === "vip") return "VIP";
@@ -2227,7 +2235,11 @@
       async function saveCurrentProvidersAsOwnedStandardClient() {
         const s = state.settings || (state.settings = {});
         const curInc = Array.isArray(s.includedPlatforms) ? s.includedPlatforms.slice() : [];
-        if (s.onlyVipStreams || s.ownedVipUnion) curInc.unshift("vip");
+        const canUseVipOwned = Boolean(
+          (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ||
+          hasVipCatalogUnlockedForDefaultClient()
+        );
+        if (canUseVipOwned && (s.onlyVipStreams || s.ownedVipUnion)) curInc.unshift("vip");
         const saved = saveOwnedPlatformsClient(curInc);
         window._tpProviderExplicitOverride = false;
         applyOwnedPlatformsSelectionToSettingsClient(saved, s);
@@ -3593,6 +3605,7 @@
       let _tpSheenBound = false;
       let _tpSheenRaf = 0;
       let _tpSheenTarget = null;
+      let _tpSheenRect = null;
       let _tpSheenX = 50;
       let _tpSheenY = 20;
 
@@ -3604,13 +3617,23 @@
         const appRootEl = document.getElementById("appRoot");
         if (!appRootEl) return;
         _tpSheenBound = true;
+        const clearSheenRectCache = () => { _tpSheenRect = null; };
+        window.addEventListener("scroll", clearSheenRectCache, { passive: true });
+        window.addEventListener("resize", clearSheenRectCache, { passive: true });
         appRootEl.addEventListener("pointermove", (ev) => {
           if (isTeleportTvDeviceClient() || (document.body && document.body.getAttribute("data-perf") === "lite") || ev.pointerType !== "mouse") return;
           const wrap = ev.target && ev.target.closest ? ev.target.closest(".card-poster-wrap") : null;
-          if (!wrap) return;
-          const rect = wrap.getBoundingClientRect();
+          if (!wrap) {
+            _tpSheenTarget = null;
+            _tpSheenRect = null;
+            return;
+          }
+          if (wrap !== _tpSheenTarget || !_tpSheenRect) {
+            _tpSheenTarget = wrap;
+            _tpSheenRect = wrap.getBoundingClientRect();
+          }
+          const rect = _tpSheenRect;
           if (!rect || rect.width <= 0 || rect.height <= 0) return;
-          _tpSheenTarget = wrap;
           _tpSheenX = Math.max(0, Math.min(100, ((ev.clientX - rect.left) / rect.width) * 100));
           _tpSheenY = Math.max(0, Math.min(100, ((ev.clientY - rect.top) / rect.height) * 100));
           if (!_tpSheenRaf) {

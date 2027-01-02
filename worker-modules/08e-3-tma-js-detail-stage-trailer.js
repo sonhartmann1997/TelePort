@@ -1438,11 +1438,14 @@
           return;
         }
 
-        // Auf TV / Lite-Geräten keinen versteckten YouTube-Iframe nach 320ms im Hintergrund vorladen:
-        // hält Hauptthread, RAM & Klick-Reaktion auf der Detailseite sofort frei (expliziter Klick auf „Trailer“ lädt direkt on-demand).
+        // Auf TV-, Lite- und Datenspar-Geräten keinen versteckten YouTube-Iframe nach 320ms im Hintergrund vorladen:
+        // hält Hauptthread, RAM, Traffic & Klick-Reaktion auf der Detailseite sofort frei (expliziter Klick auf „Trailer“ lädt direkt on-demand).
+        const detailNetConn = (typeof navigator !== "undefined" && (navigator.connection || navigator.mozConnection || navigator.webkitConnection)) || null;
         const isTvOrLiteNoBgPreload = Boolean(
           (typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient()) ||
-          (document.body && document.body.getAttribute("data-perf") === "lite")
+          (typeof isTeleportLitePerfClient === "function" && isTeleportLitePerfClient()) ||
+          (document.body && document.body.getAttribute("data-perf") === "lite") ||
+          (detailNetConn && (detailNetConn.saveData || detailNetConn.effectiveType === "slow-2g" || detailNetConn.effectiveType === "2g"))
         );
         if (isTvOrLiteNoBgPreload) {
           return;

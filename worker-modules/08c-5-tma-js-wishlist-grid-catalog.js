@@ -1597,10 +1597,18 @@
 
       function ensureLazyCoverIntersectionObserverClient() {
         if (lazyCoverObserver || typeof IntersectionObserver === "undefined") return lazyCoverObserver;
+        const connObs = navigator && (navigator.connection || navigator.mozConnection || navigator.webkitConnection);
+        const isSaveDataObs = Boolean(connObs && (connObs.saveData || connObs.effectiveType === "slow-2g" || connObs.effectiveType === "2g"));
+        const isLiteObs = Boolean(document.body && document.body.getAttribute("data-perf") === "lite");
+        const isTvObs = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+        const lazyRootMargin = (isLiteObs || isSaveDataObs)
+          ? "25% 0px 30% 0px"
+          : (isTvObs ? "40% 0px 40% 0px" : "65% 0px 65% 0px");
         lazyCoverObserver = new IntersectionObserver(
           (entries) => {
             const isTvMode = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
-            const isTvFastScrolling = isTvMode && _tvLastScrollMoveTs > 0 && (Date.now() - _tvLastScrollMoveTs) < 220;
+            const isLiteModeNow = Boolean(document.body && document.body.getAttribute("data-perf") === "lite");
+            const isFastScrollingNow = (isTvMode || isLiteModeNow) && _tvLastScrollMoveTs > 0 && (Date.now() - _tvLastScrollMoveTs) < 220;
             for (const entry of entries) {
               const img = entry.target;
               if (!img) continue;
@@ -1610,7 +1618,7 @@
                   pendingIntersectedCoversSet.add(img);
                   continue;
                 }
-                if (isTvFastScrolling) {
+                if (isFastScrollingNow) {
                   const parentCard = img.closest ? img.closest(".card") : null;
                   if (parentCard && parentCard.classList.contains("spatial-focus")) {
                     hydrateLazyCoverImageClient(img);
@@ -1619,7 +1627,7 @@
                       img._dwellTimer = null;
                       if (!img._isIntersectingViewportZone || !catalogCoversUnlocked) return;
                       hydrateLazyCoverImageClient(img);
-                    }, 140);
+                    }, isTvMode ? 140 : 110);
                   }
                 } else {
                   hydrateLazyCoverImageClient(img);
@@ -1636,7 +1644,7 @@
           },
           {
             root: null,
-            rootMargin: (document.body && document.body.getAttribute("data-device") === "tv") ? "40% 0px 40% 0px" : "65% 0px 65% 0px",
+            rootMargin: lazyRootMargin,
             threshold: 0.01
           }
         );
@@ -1645,6 +1653,9 @@
 
       function preloadCatalogPageCoversClient(pageNum) {
         const isTvMode = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+        const isLiteMode = Boolean(document.body && document.body.getAttribute("data-perf") === "lite");
+        const connPre = navigator && (navigator.connection || navigator.mozConnection || navigator.webkitConnection);
+        const isSaveDataPre = Boolean(connPre && (connPre.saveData || connPre.effectiveType === "slow-2g" || connPre.effectiveType === "2g"));
         const targetPageStr = String(pageNum || state.startPage || 1);
         const imgs = Array.from(
           document.querySelectorAll(
@@ -1654,9 +1665,9 @@
         const rawList = imgs.length > 0
           ? imgs
           : Array.from(document.querySelectorAll("#resultsGridContainer img.lazy-cover-img[data-lazy-src]")).slice(0, 20);
-        const listToLoad = rawList.slice(0, isTvMode ? 8 : 12);
+        const listToLoad = rawList.slice(0, (isLiteMode || isSaveDataPre) ? 6 : (isTvMode ? 8 : 12));
         if (!listToLoad.length) return;
-        const batchSize = isTvMode ? 4 : 6;
+        const batchSize = (isLiteMode || isSaveDataPre) ? 3 : (isTvMode ? 4 : 6);
         let idx = 0;
         const loadBatch = () => {
           if (!catalogCoversUnlocked) return;
@@ -1818,7 +1829,10 @@
           },
           {
             root: null,
-            rootMargin: "0px 0px 450px 0px",
+            rootMargin: (
+              (document.body && document.body.getAttribute("data-perf") === "lite") ||
+              Boolean(navigator && (navigator.connection || navigator.mozConnection || navigator.webkitConnection) && (navigator.connection || navigator.mozConnection || navigator.webkitConnection).saveData)
+            ) ? "0px 0px 220px 0px" : "0px 0px 450px 0px",
             threshold: 0.01
           }
         );
@@ -2304,11 +2318,13 @@
         // Stufe 2: Ab Slide 2 parallel die sichtbaren Katalog-Cover vorladen + IntersectionObserver freischalten,
         // während weitere Slides nacheinander geladen werden (universal begrenzt: max. 3 Slides vorab auf Desktop/Mobil, 2 auf TV).
         unlockCatalogCoversLoadingClient(true);
-        const isTvOrLiteHeroWaterfall = Boolean(
-          document.body &&
-          (document.body.getAttribute("data-device") === "tv" || document.body.getAttribute("data-perf") === "lite")
-        );
-        const maxWaterfallSlides = Math.min(slidesSnapshot.length, isTvOrLiteHeroWaterfall ? 2 : 3);
+        const connHeroWf = navigator && (navigator.connection || navigator.mozConnection || navigator.webkitConnection);
+        const saveDataHeroWf = Boolean(connHeroWf && (connHeroWf.saveData || connHeroWf.effectiveType === "slow-2g" || connHeroWf.effectiveType === "2g"));
+        const isLiteHeroWf = Boolean(document.body && document.body.getAttribute("data-perf") === "lite");
+        const isTvHeroWf = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+        const maxWaterfallSlides = (saveDataHeroWf || isLiteHeroWf)
+          ? 1
+          : Math.min(slidesSnapshot.length, isTvHeroWf ? 2 : 3);
         for (let i = 1; i < maxWaterfallSlides; i++) {
           if (mySeq !== heroWaterfallSeq) return;
           if (heroCurtainScrolledToCatalog || isHeroEffectivelyHiddenClient() || !isHeroStageAvailableForCurrentViewClient()) return;
@@ -2318,7 +2334,7 @@
 
       let catalogWindowScrollRafPending = false;
       window.addEventListener("scroll", () => {
-        if (document.body && document.body.getAttribute("data-device") === "tv") {
+        if (document.body && (document.body.getAttribute("data-device") === "tv" || document.body.getAttribute("data-perf") === "lite")) {
           _tvLastScrollMoveTs = Date.now();
         }
         if (catalogWindowScrollRafPending) return;

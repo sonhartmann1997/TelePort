@@ -83,7 +83,7 @@
         const rawDetailPoster = typeof pickTmdbPosterRawClient === "function" ? pickTmdbPosterRawClient(d) : (d.poster_path || d.poster || d.poster_url || d.external_poster_url || "");
         const rawDetailBackdrop = typeof pickTmdbBackdropRawClient === "function" ? pickTmdbBackdropRawClient(d) : (d.backdrop_path || d.backdrop || d.backdrop_url || "");
         const posterOrig = resolveTmdbImageUrl(rawDetailPoster, "original");
-        const posterW780 = resolveTmdbImageUrl(rawDetailPoster, isTvModeNow ? "w342" : "w500");
+        const posterW780 = resolveTmdbImageUrl(rawDetailPoster, isLitePerfNow ? "w342" : "w500");
         const useTvGridPosterSz = Boolean(isTvModeNow && typeof uiScale !== "undefined" && uiScale && Number(uiScale.cover || 100) <= 135);
         const posterThumb = resolveTmdbImageUrl(rawDetailPoster, useTvGridPosterSz ? "w185" : "w342");
         if (posterThumb && !isSeedOnly) {
@@ -117,7 +117,7 @@
                 liveStage.setAttribute("data-has-backdrop", "1");
                 liveStage.classList.remove("is-poster-blur-backdrop");
               }
-              if (typeof applyDynamicHeroAmbilightClient === "function") applyDynamicHeroAmbilightClient(healedUrl);
+              if (!isLitePerfNow && typeof applyDynamicHeroAmbilightClient === "function") applyDynamicHeroAmbilightClient(healedUrl);
             }
           };
           if (!stageBgProbeUrl) {
@@ -127,7 +127,7 @@
               size: "w780",
               brokenUrl: ""
             }).then(applyDetailStageHealedBg);
-          } else if (!(isTvModeNow && hasRealBackdrop && String(stageBgProbeUrl).startsWith("https://image.tmdb.org/"))) {
+          } else if (!(isLitePerfNow && hasRealBackdrop && String(stageBgProbeUrl).startsWith("https://image.tmdb.org/"))) {
             const detailBgProbe = new Image();
             detailBgProbe.decoding = "async";
             detailBgProbe.referrerPolicy = "no-referrer";

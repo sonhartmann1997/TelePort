@@ -6,8 +6,12 @@
         const isEffHidden = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
         if (isEffHidden || (typeof heroCurtainScrolledToCatalog !== "undefined" && heroCurtainScrolledToCatalog)) return;
         if (!Array.isArray(state.heroSlides) || state.heroSlides.length <= 1) return;
-        const isTvHeroCalm = Boolean(typeof document !== "undefined" && document.body && document.body.getAttribute("data-device") === "tv");
-        const intervalMs = isTvHeroCalm ? 15000 : 7000;
+        const isCalmHeroMode = Boolean(
+          typeof document !== "undefined" &&
+          document.body &&
+          (document.body.getAttribute("data-device") === "tv" || document.body.getAttribute("data-perf") === "lite")
+        );
+        const intervalMs = isCalmHeroMode ? 15000 : 7000;
         heroRotationTimer = setInterval(() => {
           if (typeof document !== "undefined" && document.hidden) return;
           if (typeof window !== "undefined" && (window._tmaAppDeactivated || window._tpAppSleeping)) return;
@@ -1620,6 +1624,9 @@
               }
             } catch (_preErr) {}
           }
+          if (typeof scheduleHeroNextSlideImagePreloadClient === "function") {
+            scheduleHeroNextSlideImagePreloadClient();
+          }
           requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient());
           setTimeout(() => {
             const heroDescNow = document.getElementById("heroDescEl");
@@ -2035,6 +2042,67 @@
       }
       window.triggerHeroSlidePrimaryPlayClient = triggerHeroSlidePrimaryPlayClient;
 
+      let _tpHeroNextSlideIdleTimer = null;
+      let _tpHeroNextSlideIdleKind = "";
+      function scheduleHeroNextSlideImagePreloadClient() {
+        try {
+          if (_tpHeroNextSlideIdleTimer) {
+            if (_tpHeroNextSlideIdleKind === "ric" && typeof cancelIdleCallback === "function") {
+              cancelIdleCallback(_tpHeroNextSlideIdleTimer);
+            } else {
+              clearTimeout(_tpHeroNextSlideIdleTimer);
+            }
+            _tpHeroNextSlideIdleTimer = null;
+            _tpHeroNextSlideIdleKind = "";
+          }
+          if (typeof document === "undefined" || document.hidden) return;
+          if (!state || !Array.isArray(state.heroSlides) || state.heroSlides.length < 2) return;
+          const isHiddenNow = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
+          if (isHiddenNow || heroCurtainScrolledToCatalog) return;
+          const ds = document.body && document.body.dataset;
+          if (ds && (ds.device === "tv" || ds.perf === "lite")) return;
+          const conn = navigator && (navigator.connection || navigator.mozConnection || navigator.webkitConnection);
+          if (conn && (conn.saveData || conn.effectiveType === "slow-2g" || conn.effectiveType === "2g" || conn.effectiveType === "3g")) return;
+
+          const curIdx = Number(state.heroIndex) || 0;
+          const nextIdx = (curIdx + 1) % state.heroSlides.length;
+          const nextSlide = state.heroSlides[nextIdx];
+          if (!nextSlide) return;
+          const isDesktopLandscape = (window.innerWidth || 1024) >= 1024 && (window.innerWidth || 1024) >= (window.innerHeight || 768);
+          const nextBackdrop = typeof resolveHeroSlideBackdropUrlClient === "function" ? resolveHeroSlideBackdropUrlClient(nextSlide) : "";
+          const nextPoster = typeof resolveHeroSlidePosterUrlClient === "function" ? resolveHeroSlidePosterUrlClient(nextSlide, "w780") : "";
+          const nextUrl = String(isDesktopLandscape ? (nextBackdrop || nextPoster) : (nextPoster || nextBackdrop)).trim();
+          if (!nextUrl || (!nextUrl.startsWith("https://") && !nextUrl.startsWith("http://"))) return;
+
+          const cacheSet = window.__tpHeroPreloadedSlideUrls || (window.__tpHeroPreloadedSlideUrls = new Set());
+          if (cacheSet.has(nextUrl)) return;
+
+          const runPreload = () => {
+            _tpHeroNextSlideIdleTimer = null;
+            _tpHeroNextSlideIdleKind = "";
+            if (typeof document === "undefined" || document.hidden) return;
+            const liveDs = document.body && document.body.dataset;
+            if (liveDs && (liveDs.device === "tv" || liveDs.perf === "lite")) return;
+            if (cacheSet.size >= 32) cacheSet.clear();
+            cacheSet.add(nextUrl);
+            try {
+              const img = new Image();
+              img.referrerPolicy = "no-referrer";
+              img.decoding = "async";
+              img.src = nextUrl;
+            } catch (_imgErr) {}
+          };
+
+          if (typeof requestIdleCallback === "function") {
+            _tpHeroNextSlideIdleKind = "ric";
+            _tpHeroNextSlideIdleTimer = requestIdleCallback(runPreload, { timeout: 1800 });
+          } else {
+            _tpHeroNextSlideIdleKind = "to";
+            _tpHeroNextSlideIdleTimer = setTimeout(runPreload, 650);
+          }
+        } catch (_err) {}
+      }
+
       function updateHeroBannerDomOnly(forceFullRebuild) {
         syncHeroExpandedBodyClass();
         syncHeroSearchPlaceholderAndToggleBtnClient();
@@ -2112,6 +2180,7 @@
               nextLayer.classList.add("active-layer");
               activeLayer.classList.remove("active-layer");
               verifyAndSelfHealHeroStageCoverClient(hero, heroType, backdropUrl, posterUrl);
+              scheduleHeroNextSlideImagePreloadClient();
             });
 
             // 2. Content, Kicker, Genres, HD-Badge & Merkliste-Button sanft aktualisieren

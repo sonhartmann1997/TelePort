@@ -2790,7 +2790,11 @@
           const excStudios = filtersOn && Array.isArray(s.excludedStudios) ? s.excludedStudios.filter(Boolean) : [];
           const needsStudiosCheck = incStudios.length > 0 || excStudios.length > 0;
           const needsProvCheck = incPlats.length > 0 || excPlats.length > 0 || needsStudiosCheck;
-          const allowVipUnionMatch = Boolean(s.ownedVipUnion && !hasLocalStreamSrch && incPlats.length > 0);
+          const canUseVipUnionSrch = Boolean(
+            (typeof canDisplayVipGreenDotClient === "function" && canDisplayVipGreenDotClient()) ||
+            (typeof isCurrentUserVip === "function" && isCurrentUserVip())
+          );
+          const allowVipUnionMatch = Boolean(canUseVipUnionSrch && s.ownedVipUnion && !hasLocalStreamSrch && incPlats.length > 0);
           if (needsProvCheck) appliedStrictSearchFilter = true;
 
           if (needsProvCheck && items.length > 0) {
