@@ -3832,7 +3832,17 @@
 
       function resolveTmdbImageUrl(raw, size = "w342") {
         const rawSz = String(size || "w342").trim();
-        const sz = /^(?:w\\d+|h\\d+|original)$/i.test(rawSz) ? rawSz : "w342";
+        let sz = /^(?:w\\d+|h\\d+|original)$/i.test(rawSz) ? rawSz : "w342";
+        if (typeof window !== "undefined" && typeof window.isTeleportLitePerfClient === "function" && window.isTeleportLitePerfClient()) {
+          const szLow = sz.toLowerCase();
+          if (szLow === "original" || szLow === "w1280") {
+            sz = (window.innerWidth || 1024) <= 640 ? "w500" : "w780";
+          } else if (szLow === "w780" && (window.innerWidth || 1024) <= 520) {
+            sz = "w500";
+          } else if (szLow === "w500") {
+            sz = "w342";
+          }
+        }
         const val = String(raw || "").trim();
         if (!val || val.length > 700000 || isInvalidPosterTokenClient(val)) return "";
         const low = val.toLowerCase();

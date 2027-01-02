@@ -69,29 +69,45 @@
         }
       }
 
-      /* Automatischer Lite-Performance-Modus für schwache Smartphones, Tablets & ältere Desktops (data-perf="lite", ohne TV anzutasten) */
+      /* Automatischer & optionaler Lite-Performance-Modus (wie am TV: 0 Blur, 0 Schatten, 60fps auf schwachen Smartphones/Tablets) */
       body[data-perf="lite"]:not([data-device="tv"]) header,
-      body[data-perf="lite"]:not([data-device="tv"]) :is(.sidebar-drawer, .sidebar-right-subpanel, .sidebar-backdrop, .sidebar-section, .floating-filter-bar, .catalog-focus-info-bar, .catalog-edge-trigger-left, .catalog-edge-trigger-right, .modal-backdrop, .submodal-backdrop, .lightbox-backdrop, .elevator-backdrop, .page-jump-modal-backdrop, .person-spotlight-backdrop, .tv-quick-jump-elevator, .tv-elevator-subpanel, .hero-btn-info, .hero-btn-wishlist, .hero-circle-arrow, .hero-scroll-down-hint, .detail-btn-glass, .detail-carousel-side-btn, .detail-cinema-player-dock, .detail-credits-glass-strip, .detail-kicker-link, .detail-seek-ripple-badge, .detail-sticky-mini-header, .detail-delivery-popover, .detail-version-select, .person-spotlight-card, .submodal-box, .cinema-dock-btn, .cinema-end-overlay, .cinema-overlay-btn, .cinema-pause-bottom-curtain, .cinema-top-hud-close, .cinema-vol-popover, .search-autocomplete-box, .search-genre-dropdown-overlay, .season-toolbar-row),
+      body[data-perf="lite"]:not([data-device="tv"]) :is(.sidebar-drawer, .sidebar-right-subpanel, .sidebar-backdrop, .sidebar-section, .floating-filter-bar, .catalog-focus-info-bar, .catalog-edge-trigger-left, .catalog-edge-trigger-right, .modal-backdrop, .submodal-backdrop, .lightbox-backdrop, .elevator-backdrop, .page-jump-modal-backdrop, .person-spotlight-backdrop, .tv-quick-jump-elevator, .tv-elevator-subpanel, .hero-btn-info, .hero-btn-wishlist, .hero-circle-arrow, .hero-scroll-down-hint, .detail-btn-glass, .detail-carousel-side-btn, .detail-cinema-player-dock, .detail-credits-glass-strip, .detail-kicker-link, .detail-seek-ripple-badge, .detail-sticky-mini-header, .detail-delivery-popover, .detail-version-select, .person-spotlight-card, .submodal-box, .cinema-dock-btn, .cinema-end-overlay, .cinema-overlay-btn, .cinema-pause-bottom-curtain, .cinema-top-hud-close, .cinema-vol-popover, .search-autocomplete-box, .search-genre-dropdown-overlay, .season-toolbar-row, .tp-vip-alert-banner, .tp-k3-onboard-card, .tp-k3-sheet-backdrop, .tp-select-popover, .tp-random-pull-card),
       body[data-perf="lite"]:not([data-device="tv"]) :is(#tvSofaRemoteDock, #controllerHudBar, #hudToast, #liveZoomBadgeEl, #smartPageIndicatorBtn),
       body[data-perf="lite"]:not([data-device="tv"]) .expandable-desc-box.is-expanded {
         backdrop-filter: none !important;
         -webkit-backdrop-filter: none !important;
       }
-      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) header,
-      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) :is(.sidebar-drawer, .sidebar-right-subpanel, .tv-quick-jump-elevator, .tv-elevator-subpanel, .floating-filter-bar, .detail-sticky-mini-header, .detail-delivery-popover, .search-autocomplete-box, .search-genre-dropdown-overlay) {
-        background: rgba(17, 19, 24, 0.96);
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]):not([data-theme="cyberpunk"]) header,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]):not([data-theme="cyberpunk"]) :is(.sidebar-drawer, .sidebar-right-subpanel, .tv-quick-jump-elevator, .tv-elevator-subpanel, .floating-filter-bar, .detail-sticky-mini-header, .detail-delivery-popover, .search-autocomplete-box, .search-genre-dropdown-overlay, .tp-select-popover, .tp-random-pull-card) {
+        background: rgba(17, 19, 24, 0.97);
+      }
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]):not([data-theme="cyberpunk"]) .tp-vip-alert-banner {
+        background: #0a241d;
+        box-shadow: none !important;
+      }
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="cyberpunk"] header,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="cyberpunk"] :is(.sidebar-drawer, .sidebar-right-subpanel, .tv-quick-jump-elevator, .tv-elevator-subpanel, .floating-filter-bar, .detail-sticky-mini-header, .detail-delivery-popover, .search-autocomplete-box, .search-genre-dropdown-overlay, .tp-select-popover, .tp-random-pull-card) {
+        background: #0a0e1a;
+        border-color: rgba(0, 216, 240, 0.34);
+      }
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="cyberpunk"] :is(.modal, .tp-overlay-card, .tp-acc-modal, .tp-acc-drawer, .panel-box, .tp-vip-alert-banner, .btn, .hero-btn-play, .detail-btn-glass) {
+        box-shadow: none !important;
       }
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .hero-btn-info,
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .hero-btn-wishlist:not(.saved),
       body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .detail-btn-glass:not(.saved):not(.is-trailer-unavailable):not(.is-alert-active) {
-        background: rgba(24, 27, 34, 0.92);
+        background: rgba(24, 27, 34, 0.94);
       }
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] header,
-      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] :is(.sidebar-drawer, .sidebar-right-subpanel, .tv-quick-jump-elevator, .tv-elevator-subpanel, .floating-filter-bar, .detail-sticky-mini-header, .detail-delivery-popover, .search-autocomplete-box) {
-        background: rgba(248, 250, 252, 0.96);
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] :is(.sidebar-drawer, .sidebar-right-subpanel, .tv-quick-jump-elevator, .tv-elevator-subpanel, .floating-filter-bar, .detail-sticky-mini-header, .detail-delivery-popover, .search-autocomplete-box, .tp-select-popover, .tp-random-pull-card) {
+        background: rgba(248, 250, 252, 0.98);
       }
       body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .search-genre-dropdown-overlay {
         background: #ffffff;
+      }
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .tp-vip-alert-banner {
+        background: #ecfdf5;
+        box-shadow: none !important;
       }
       /* Ultraleichte Open-Animation auf schwachen Geräten: reines 110ms Opacity-Fade ohne Vertikal-Slide oder Glow-Layer */
       body[data-perf="lite"]:not([data-device="tv"]) .modal-backdrop {
@@ -102,8 +118,11 @@
         animation: none !important;
       }
       body[data-perf="lite"]:not([data-device="tv"]) :is(.detail-ambilight-glow, .detail-scroll-dim-overlay),
-      body[data-perf="lite"]:not([data-device="tv"]) .card-poster-wrap::after {
+      body[data-perf="lite"]:not([data-device="tv"]) .card-poster-wrap::after,
+      body[data-perf="lite"]:not([data-device="tv"]) .skeleton-poster::after,
+      body[data-perf="lite"]:not([data-device="tv"]) .skeleton-line::after {
         display: none !important;
+        animation: none !important;
       }
       /* Energiespar-Ruhemodus im Hintergrund: sämtliche CSS-Animationen & Übergänge einfrieren (0 GPU/CPU-Last) */
       body.tp-app-sleeping *,
@@ -115,16 +134,16 @@
       body[data-perf="lite"]:not([data-device="tv"]) :is(.hero-scroll-dim-overlay, .hero-backdrop-layer, .hero-inner, .detail-backdrop-layer) {
         will-change: auto !important;
       }
-      body[data-perf="lite"]:not([data-device="tv"]) :is(.grid .card, .carousel .card) {
+      body[data-perf="lite"]:not([data-device="tv"]) :is(.grid .card, .carousel .card, .detail-cast-card, .detail-sim-card, .rm-entry-row) {
         content-visibility: auto;
         contain: layout style;
         contain-intrinsic-size: auto 220px;
       }
-      body[data-perf="lite"]:not([data-device="tv"]) :is(.grid .card, .carousel .card).spatial-focus {
+      body[data-perf="lite"]:not([data-device="tv"]) :is(.grid .card, .carousel .card, .detail-cast-card, .detail-sim-card).spatial-focus {
         content-visibility: visible;
       }
       @media (hover: hover) {
-        body[data-perf="lite"]:not([data-device="tv"]) :is(.grid .card, .carousel .card):hover {
+        body[data-perf="lite"]:not([data-device="tv"]) :is(.grid .card, .carousel .card, .detail-cast-card, .detail-sim-card):hover {
           content-visibility: visible;
         }
       }
@@ -132,8 +151,34 @@
         content-visibility: auto;
         contain-intrinsic-size: auto 320px;
       }
-      body[data-perf="lite"]:not([data-device="tv"]) .card:not(.spatial-focus):not(:hover) .card-poster-wrap {
+      body[data-perf="lite"]:not([data-device="tv"]) :is(.card:not(.spatial-focus):not(:hover) .card-poster-wrap, .panel-box, .shortcut-cheat-card, .tp-k3-onboard-card) {
         box-shadow: none !important;
+      }
+      .tp-perf-status-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 3px 9px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 700;
+        border: 1px solid rgba(148, 163, 184, 0.32);
+        background: rgba(148, 163, 184, 0.12);
+        color: var(--text);
+        white-space: nowrap;
+      }
+      .tp-perf-status-pill.is-lite {
+        border-color: rgba(16, 185, 129, 0.48);
+        background: rgba(16, 185, 129, 0.15);
+        color: #6ee7b7;
+      }
+      body[data-theme="light"] .tp-perf-status-pill.is-lite {
+        color: #047857;
+      }
+      body[data-theme="cyberpunk"] .tp-perf-status-pill.is-lite {
+        border-color: rgba(0, 229, 160, 0.55);
+        background: rgba(0, 229, 160, 0.14);
+        color: #00e5a0;
       }
 
       /* ===== CINEMA-EDITORIAL FEINSCHLIFF (DESKTOP & MOBILE, STRIKT DEAKTIVIERT AUF TV) ===== */
@@ -157,9 +202,9 @@
         background-image: none;
       }
 
-      /* 3. Dezenter Apple-TV Specular-Lichtglanz auf Desktop-Posterkarten (nur Maus/Fine-Pointer, nie TV) */
+      /* 3. Dezenter Apple-TV Specular-Lichtglanz auf Desktop-Posterkarten (nur Maus/Fine-Pointer, nie TV oder Lite-Modus) */
       @media (hover: hover) and (pointer: fine) {
-        body:not([data-device="tv"]):not(.kb-nav-active):not(.touch-nav-active) .card-poster-wrap::after {
+        body:not([data-device="tv"]):not([data-perf="lite"]):not(.kb-nav-active):not(.touch-nav-active) .card-poster-wrap::after {
           content: "";
           position: absolute;
           inset: 0;
@@ -175,7 +220,7 @@
           );
           transition: opacity 0.16s cubic-bezier(0.16, 1, 0.3, 1);
         }
-        body:not([data-device="tv"]):not(.kb-nav-active):not(.touch-nav-active) .card:hover .card-poster-wrap::after {
+        body:not([data-device="tv"]):not([data-perf="lite"]):not(.kb-nav-active):not(.touch-nav-active) .card:hover .card-poster-wrap::after {
           opacity: 1;
         }
       }
@@ -888,7 +933,7 @@
       }
       .tp-status-ampel-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(225px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 225px), 1fr));
         gap: 10px;
         margin-top: 8px;
       }
@@ -1515,7 +1560,7 @@
       }
       .tp-onboard-more-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
         gap: 10px;
         padding: 4px 0 10px 0;
       }
@@ -2013,7 +2058,7 @@
         transform: translateX(-50%);
         z-index: 999999;
         max-width: calc(100vw - 20px - var(--tg-safe-left, env(safe-area-inset-left, 0px)) - var(--tg-safe-right, env(safe-area-inset-right, 0px)));
-        width: 540px;
+        width: min(540px, 100%);
         background: var(--surface, #13151a);
         color: var(--text, #f3f4f6);
         border: 1px solid rgba(245, 158, 11, 0.72);
@@ -2023,8 +2068,9 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 12px;
-        font-size: 13px;
+        flex-wrap: wrap;
+        gap: 10px 12px;
+        font-size: clamp(11.5px, calc(12.5px * var(--scale-text)), 14.5px);
         font-weight: 700;
         box-sizing: border-box;
       }
@@ -3651,12 +3697,12 @@
           width: auto;
           flex: 0 0 auto;
           min-width: 0;
-          min-height: calc(40px * var(--scale-menu));
-          height: calc(40px * var(--scale-menu));
+          min-height: clamp(38px, calc(40px * var(--scale-menu)), 48px);
+          height: clamp(38px, calc(40px * var(--scale-menu)), 48px);
           padding-left: 11px;
           padding-right: 11px;
           border-radius: 11px;
-          font-size: calc(13px * var(--scale-menu));
+          font-size: clamp(11.5px, calc(13px * var(--scale-menu)), 16px);
           font-weight: 700;
           justify-content: center;
           white-space: nowrap;
@@ -3667,15 +3713,15 @@
           gap: 5px;
         }
         .ff-controls-grid > select {
-          padding-left: calc(11px * var(--scale-menu));
-          padding-right: calc(25px * var(--scale-menu));
-          line-height: calc(40px * var(--scale-menu) - 2px);
+          padding-left: clamp(10px, calc(11px * var(--scale-menu)), 14px);
+          padding-right: clamp(22px, calc(25px * var(--scale-menu)), 30px);
+          line-height: calc(clamp(38px, calc(40px * var(--scale-menu)), 48px) - 2px);
           text-align: left;
           text-align-last: left;
         }
         .ff-tab-btn {
-          min-height: calc(40px * var(--scale-menu));
-          padding: calc(8px * var(--scale-menu)) calc(12px * var(--scale-menu));
+          min-height: clamp(38px, calc(40px * var(--scale-menu)), 48px);
+          padding: clamp(7px, calc(8px * var(--scale-menu)), 10px) clamp(10px, calc(12px * var(--scale-menu)), 16px);
         }
         .worlds-search-input {
           font-size: 16px;
@@ -3683,10 +3729,10 @@
         .sort-select,
         .mode-filter-select,
         .new-filter-select {
-          font-size: calc(13px * var(--scale-menu));
-          min-height: calc(40px * var(--scale-menu));
-          height: calc(40px * var(--scale-menu));
-          line-height: calc(40px * var(--scale-menu) - 2px);
+          font-size: clamp(11.5px, calc(13px * var(--scale-menu)), 16px);
+          min-height: clamp(38px, calc(40px * var(--scale-menu)), 48px);
+          height: clamp(38px, calc(40px * var(--scale-menu)), 48px);
+          line-height: calc(clamp(38px, calc(40px * var(--scale-menu)), 48px) - 2px);
         }
         .tp-header-vip-badge {
           height: 22px;
@@ -3769,7 +3815,7 @@
           height: 38px;
           min-width: 38px;
           padding: 0 9px;
-          font-size: calc(11.5px * var(--scale-text));
+          font-size: clamp(10px, calc(11.5px * var(--scale-text)), 14px);
         }
         #heroCinemaPlayBtn,
         #heroCinemaRestartBtn,
@@ -3794,7 +3840,7 @@
           height: 15px;
         }
         .cinema-dock-time {
-          font-size: calc(11px * var(--scale-text));
+          font-size: clamp(9.5px, calc(11px * var(--scale-text)), 13.5px);
           padding-left: 2px;
         }
         #heroCinemaModeBtn span,
@@ -4811,6 +4857,11 @@
         border-color: rgba(5, 150, 105, 0.38);
         color: #047857;
       }
+      body[data-theme="light"] .detail-sticky-mini-header .detail-btn-glass.teaser-active {
+        background: #e0f2fe;
+        border-color: #0284c7;
+        color: #0369a1;
+      }
       @media (hover: hover) {
         body[data-theme="light"] .hero-btn-play:not(.is-trailer-unavailable):hover,
         body[data-theme="light"] .detail-hero-stage .detail-btn-play-white:not(.is-trailer-unavailable):hover {
@@ -5066,6 +5117,74 @@
       }
       body[data-theme="light"] .rm-entry-meta-eps {
         color: #0369a1;
+      }
+      body[data-theme="light"] :is(.sidebar-subpanel-title, .right-sidebar-header-title, .sidebar-section-title, .sidebar-collapse-btn, .scale-label) {
+        color: #0f172a;
+      }
+      body[data-theme="light"] .sidebar-account-btn.is-auth {
+        background: #ecfdf5;
+        border-color: rgba(16, 185, 129, 0.45);
+        color: #065f46;
+      }
+      body[data-theme="light"] .sidebar-account-btn.is-guest {
+        background: #f0f9ff;
+        border-color: rgba(2, 132, 199, 0.36);
+        color: #075985;
+      }
+      body[data-theme="light"] .sidebar-profile-btn.is-kids {
+        background: linear-gradient(135deg, #ecfdf5, #e0f2fe);
+        border-color: rgba(16, 185, 129, 0.50);
+        color: #065f46;
+      }
+      body[data-theme="light"] .sidebar-profile-btn.has-pin {
+        background: #f0f9ff;
+        border-color: rgba(2, 132, 199, 0.38);
+        color: #075985;
+      }
+      body[data-theme="light"] .sidebar-profile-btn.is-standard {
+        background: #f8fafc;
+        border-color: rgba(15, 23, 42, 0.12);
+        color: #0f172a;
+      }
+      body[data-theme="light"] .sidebar-profile-btn .sidebar-profile-cta {
+        background: rgba(15, 23, 42, 0.08);
+        color: #334155;
+      }
+      body[data-theme="light"] .sidebar-profile-btn.is-kids .sidebar-profile-cta {
+        background: rgba(16, 185, 129, 0.20);
+        color: #065f46;
+      }
+      body[data-theme="light"] .sidebar-profile-btn.has-pin .sidebar-profile-cta {
+        background: rgba(2, 132, 199, 0.14);
+        color: #0369a1;
+      }
+      body[data-theme="light"] .sidebar-fsk-guard-card {
+        background: #f8fafc;
+        border-color: rgba(15, 23, 42, 0.11);
+      }
+      body[data-theme="light"] .sidebar-fsk-guard-card.is-kids {
+        background: linear-gradient(135deg, #ecfdf5, #f0f9ff);
+        border-color: rgba(16, 185, 129, 0.45);
+      }
+      body[data-theme="light"] .sidebar-fsk-guard-title {
+        color: #0f172a;
+      }
+      body[data-theme="light"] .sidebar-fsk-guard-card.is-kids .sidebar-fsk-guard-title {
+        color: #065f46;
+      }
+      body[data-theme="light"] .rm-empty-state {
+        background: #f8fafc;
+        border-color: rgba(15, 23, 42, 0.16);
+        color: #475569;
+      }
+      body[data-theme="light"] .tv-elev-count-badge {
+        background: rgba(2, 132, 199, 0.10);
+        border-color: rgba(2, 132, 199, 0.26);
+        color: #0369a1;
+      }
+      body[data-theme="light"] :is(.rm-year-clear-btn, .rm-query-clear-btn) {
+        background: rgba(15, 23, 42, 0.12);
+        color: #0f172a;
       }
       @media (hover: hover) {
         body[data-theme="light"] .ff-controls-grid > .btn:not(.red):not(.danger):not(.blue):not(.green):not(.purple):not(.amber):not(.active):not(.ff-quick-reset-btn):hover,
@@ -5392,8 +5511,30 @@
         border-color: #00e5ff !important;
         color: #ffffff !important;
       }
-      body[data-theme="cyberpunk"] :is(.sidebar-section-title, .right-sidebar-header-title) {
+      body[data-theme="cyberpunk"] :is(.sidebar-section-title, .right-sidebar-header-title, .sidebar-subpanel-title) {
         color: #7df4ff;
+      }
+      body[data-theme="cyberpunk"] :is(.sidebar-collapse-btn, .scale-label) {
+        color: #e6ebff;
+      }
+      body[data-theme="cyberpunk"] .sidebar-account-btn.is-auth {
+        background: rgba(0, 229, 160, 0.12);
+        border-color: rgba(0, 229, 160, 0.44);
+        color: #86efac;
+      }
+      body[data-theme="cyberpunk"] .sidebar-account-btn.is-guest {
+        background: rgba(0, 229, 255, 0.12);
+        border-color: rgba(0, 229, 255, 0.40);
+        color: #a5f3fc;
+      }
+      body[data-theme="cyberpunk"] .sidebar-profile-btn.is-standard {
+        background: #150f29;
+        border-color: rgba(148, 163, 255, 0.16);
+        color: #eef6ff;
+      }
+      body[data-theme="cyberpunk"] .sidebar-fsk-guard-card {
+        background: #120c26;
+        border-color: rgba(148, 163, 255, 0.16);
       }
       body[data-theme="cyberpunk"] .sidebar-menu-row,
       body[data-theme="cyberpunk"] .tv-elevator-btn {
@@ -5567,6 +5708,14 @@
           color: #ffffff !important;
         }
       }
+      body[data-theme="cyberpunk"] .worlds-portal-tray {
+        border-top-color: rgba(0, 216, 240, 0.22);
+      }
+      body[data-theme="cyberpunk"] .worlds-search-input {
+        background: #0d081c;
+        border-color: rgba(0, 216, 240, 0.30);
+        color: #f4f6ff;
+      }
       body[data-theme="cyberpunk"] .world-portal-card {
         background: #100b21;
         border-color: rgba(148, 163, 255, 0.16);
@@ -5580,6 +5729,31 @@
           border-color: rgba(0, 229, 255, 0.56);
           background: rgba(0, 229, 255, 0.10);
         }
+      }
+      body[data-theme="cyberpunk"] .shortcut-cheat-card {
+        background: #100b21;
+        border-color: rgba(0, 216, 240, 0.24);
+        color: #e6ebff;
+      }
+      body[data-theme="cyberpunk"] .shortcut-cheat-card b {
+        color: #7df4ff;
+      }
+      body[data-theme="cyberpunk"] .shortcut-cheat-card code {
+        background: rgba(0, 216, 240, 0.11);
+        border-color: rgba(0, 216, 240, 0.30);
+        color: #93f4ff;
+      }
+      body[data-theme="cyberpunk"] .tp-antispam-hud-card {
+        background: rgba(10, 7, 22, 0.96);
+        border-color: rgba(0, 216, 240, 0.44);
+        color: #eef6ff;
+      }
+      body[data-theme="cyberpunk"] .rm-filter-toggle-btn.is-active,
+      body[data-theme="cyberpunk"] .rm-filter-toggle-btn.is-open,
+      body[data-theme="cyberpunk"] .rm-az-toggle-btn.is-active {
+        background: rgba(0, 216, 240, 0.16) !important;
+        border-color: rgba(0, 216, 240, 0.58) !important;
+        color: #93f4ff !important;
       }
 
       /* 5. Seitenanzeige unten rechts & Page-Jump-Popup */
@@ -5796,9 +5970,58 @@
         border-color: rgba(0, 229, 255, 0.36);
         color: #93f4ff;
       }
+      body[data-theme="cyberpunk"] :is(.detail-credits-drawer, .detail-credits-glass-strip, .tp-kb-help-section) {
+        background: #100b21;
+        border-color: rgba(148, 163, 255, 0.16);
+      }
+      body[data-theme="cyberpunk"] .detail-facts-head {
+        background: #0d081c;
+        border-bottom-color: rgba(148, 163, 255, 0.13);
+      }
+      body[data-theme="cyberpunk"] .detail-focus-box-hint {
+        background: rgba(0, 216, 240, 0.15);
+        border-color: rgba(0, 216, 240, 0.50);
+        color: #93f4ff;
+      }
+      body[data-theme="cyberpunk"] :is(.detail-credit-pill.detail-provider-launch-btn, .tp-kb-keys, .ep-ghost-btn) {
+        background: #150f29;
+        border-color: rgba(148, 163, 255, 0.20);
+        color: #eef6ff;
+      }
+      body[data-theme="cyberpunk"] .ep-ghost-btn.admin-remap-btn {
+        background: rgba(0, 216, 240, 0.14);
+        border-color: rgba(0, 216, 240, 0.45);
+        color: #93f4ff;
+      }
+      body[data-theme="cyberpunk"] :is(.ep-unavailable-badge, .season-unavailable-banner) {
+        background: rgba(148, 163, 255, 0.08);
+        border-color: rgba(148, 163, 255, 0.24);
+        color: #b4b0d6;
+      }
+      body[data-theme="cyberpunk"] :is(.ac-item.spatial-focus, .ac-item.ac-kb-active) {
+        background: rgba(0, 216, 240, 0.18);
+        border-color: #00d8f0 !important;
+        box-shadow: inset 0 0 0 1px rgba(0, 216, 240, 0.45), 0 2px 10px rgba(0, 216, 240, 0.16) !important;
+      }
+      body[data-theme="cyberpunk"] :is(.detail-cast-card, .detail-sim-card).spatial-focus {
+        border-color: #00d8f0 !important;
+        outline: 2px solid #00d8f0 !important;
+        outline-offset: -2px !important;
+      }
+      @media (hover: hover) and (pointer: fine) {
+        body[data-theme="cyberpunk"]:not(.kb-nav-active):not(.touch-nav-active) .ac-item:hover {
+          background: rgba(0, 216, 240, 0.14);
+          border-color: rgba(0, 216, 240, 0.62) !important;
+        }
+        body[data-theme="cyberpunk"]:not(.kb-nav-active):not(.touch-nav-active) :is(.detail-cast-card, .detail-sim-card):hover {
+          border-color: rgba(0, 216, 240, 0.85) !important;
+          outline: 2px solid rgba(0, 216, 240, 0.82) !important;
+          outline-offset: -2px !important;
+        }
+      }
 
       /* 9. Fire TV GPU-Schutz für alle Cyberpunk-Elemente (100% flach, 0 Blur, 0 Schatten, maximale 60fps-Lesbarkeit) */
-      body[data-theme="cyberpunk"][data-device="tv"] :is(header#topUnifiedBar, header#topUnifiedBar *, .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .hero-scroll-down-hint, .hero-dot, .sidebar-drawer, .tv-quick-jump-elevator, .sidebar-right-subpanel, .tv-elevator-subpanel, .floating-filter-bar, .sort-select, .mode-filter-select, .new-filter-select, .ff-controls-grid > .btn, #smartPageIndicatorBtn, .page-jump-modal-box, .submodal-box, .person-spotlight-card, .tp-kb-help-card, .panel-box, .tp-device-onboarding-card, .tp-k3-onboard-card, .tp-vip-empty-state-card, .tp-vault-banner, .catalog-focus-info-bar, .cfi-vip-dot, .catalog-edge-trigger-left, .catalog-edge-trigger-right, .rm-ctrl-select, .rm-ctrl-input, .rm-az-chip, .rm-entry-card) {
+      body[data-theme="cyberpunk"][data-device="tv"] :is(header#topUnifiedBar, header#topUnifiedBar *, .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .hero-scroll-down-hint, .hero-dot, .sidebar-drawer, .tv-quick-jump-elevator, .sidebar-right-subpanel, .tv-elevator-subpanel, .floating-filter-bar, .sort-select, .mode-filter-select, .new-filter-select, .ff-controls-grid > .btn, #smartPageIndicatorBtn, .page-jump-modal-box, .submodal-box, .person-spotlight-card, .tp-kb-help-card, .tp-kb-help-section, .detail-credits-drawer, .ac-item, .panel-box, .tp-device-onboarding-card, .tp-k3-onboard-card, .tp-vip-empty-state-card, .tp-vault-banner, .catalog-focus-info-bar, .cfi-vip-dot, .catalog-edge-trigger-left, .catalog-edge-trigger-right, .rm-ctrl-select, .rm-ctrl-input, .rm-az-chip, .rm-entry-card) {
         box-shadow: none !important;
       }
       body[data-theme="cyberpunk"][data-device="tv"] {
@@ -5930,14 +6153,14 @@
         display: inline-flex;
         align-items: center;
         gap: 5px;
-        min-height: calc(31px * var(--scale-menu));
+        min-height: clamp(30px, calc(31px * var(--scale-menu)), 40px);
         padding: 4px 11px;
         border-radius: 9px;
         border: 1px solid rgba(255, 255, 255, 0.10);
         background: rgba(255, 255, 255, 0.04);
         background-clip: padding-box;
         color: #cbd5e1;
-        font-size: calc(11.5px * var(--scale-text));
+        font-size: clamp(10.5px, calc(11.5px * var(--scale-text)), 14.5px);
         font-weight: 700;
         white-space: nowrap;
         cursor: pointer;
@@ -5976,7 +6199,7 @@
         align-items: center;
         gap: 4px;
         padding: 4px 9px;
-        min-height: calc(31px * var(--scale-menu));
+        min-height: clamp(30px, calc(31px * var(--scale-menu)), 40px);
         border-radius: 9px;
         border: 1px solid rgba(148, 163, 184, 0.20);
         background: rgba(255, 255, 255, 0.04);
@@ -6290,10 +6513,22 @@
         padding: 4px clamp(7px, calc(9px * var(--scale-menu)), 12px);
         background-clip: padding-box;
       }
-      /* Harmonized typography for compact bars, status strips & chips across all scale settings */
+      /* Harmonized typography for compact bars, status strips, chips & overlays across 65%–160% scale */
       .tp-status-slim-title,
       .tp-status-ampel-title,
-      .detail-sticky-mini-title {
+      .detail-sticky-mini-title,
+      .right-sidebar-header-title,
+      .rm-entry-title,
+      .world-portal-name,
+      .df-label,
+      .catalog-focus-info-bar,
+      .season-tab-btn,
+      .season-unavailable-banner,
+      .btn-action-glass,
+      .btn-cd-part,
+      .stream-flat-meta-line,
+      .page-step-btn,
+      #smartPageIndicatorBtn {
         font-size: var(--tp-fs-sm, clamp(11.5px, calc(12.5px * var(--scale-text)), 16.5px));
       }
       .tp-status-slim-sub,
@@ -6301,14 +6536,42 @@
       .tp-status-slim-btn,
       .rm-pl-chip,
       .rm-pl-edit-inline,
+      .rm-quiet-count,
+      .rm-entry-meta,
+      .rm-rating-label,
+      .rm-empty-state,
       .hero-scroll-down-label,
+      .hero-hide-btn,
+      .world-portal-sub,
+      .df-btn,
+      .f-pill,
+      .sort-chip,
+      .page-counter-pill,
+      .page-jump-btn,
+      .wl-az-btn,
+      .recent-chip,
+      .cfi-meta,
+      .cfi-hint-btn,
+      .stream-raw-filename,
+      .stream-row-drawer .stream-raw-filename-full,
+      .stream-more-btn,
+      .season-options-toggle-btn,
+      .btn-cd-part .cd-size-sub,
+      .tp-skeleton-status-row,
       .detail-sticky-mini-actions .detail-btn-play-white,
       .detail-sticky-mini-actions .detail-btn-glass {
         font-size: var(--tp-fs-xs, clamp(10.5px, calc(11.5px * var(--scale-text)), 15.5px));
       }
       .rm-pl-chip-count,
       .top-filter-count-badge,
-      .tp-header-vip-badge {
+      .tp-header-vip-badge,
+      .tv-elev-count-badge,
+      .stream-meta-pill,
+      .ep-progress-badge,
+      .cfi-hint-btn kbd,
+      .card-vip-added-line,
+      .detail-active-filter-chip.muted,
+      .return-last-detail-chip {
         font-size: var(--tp-fs-2xs, clamp(9.5px, calc(10px * var(--scale-badge, 1)), 13px));
       }
       /* Bleed-safe scroll padding & inset focus rings inside overflow containers */
@@ -6401,17 +6664,33 @@
         outline: 2px solid var(--tp-focus-ring, #38bdf8) !important;
         outline-offset: -2px !important;
       }
-      /* Prevent any long badge/meta/heading from causing horizontal page bleed at 160% text scale */
+      /* Prevent any long badge/meta/heading/pill from causing horizontal page bleed at 160% text scale */
       .card-sub-meta,
       .rm-entry-title,
       .rm-entry-meta,
       .sidebar-menu-row-left,
+      .sidebar-subpanel-title,
+      .right-sidebar-header-title,
       .tv-elev-label,
-      .detail-sticky-mini-title {
+      .detail-sticky-mini-title,
+      .world-portal-name,
+      .world-portal-sub,
+      .ac-item-title,
+      .ac-item-sub,
+      .f-pill,
+      .recent-chip,
+      .page-counter-pill,
+      .stream-raw-filename {
         min-width: 0;
+        max-width: 100%;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
+      }
+      :is(.tp-status-ampel-item, .tp-onboard-step, .stream-row-main-col, .ac-item-left, .ac-item-text, .tp-kb-help-section, .person-spotlight-bio, .stream-row-drawer .stream-raw-filename-full) {
+        min-width: 0;
+        max-width: 100%;
+        overflow-wrap: anywhere;
       }
       /* Responsive topbar breathing room at high menu/topbar scale on mid-width viewports */
       @media (max-width: 960px) {

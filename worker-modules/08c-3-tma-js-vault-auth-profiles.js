@@ -2246,7 +2246,39 @@
         return hasRestrictiveFilter;
       }
 
-      async function fetchLocalTmdbDiscoverFallbackClient(typeCode, genreId, mode, sort, pageNum, companyId, bypassFilters) {
+      function tpCryptoRandomIntClient(maxExclusive) {
+        const limit = Math.floor(Number(maxExclusive) || 0);
+        if (limit <= 1) return 0;
+        try {
+          if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+            const buf = new Uint32Array(1);
+            const maxUnbiased = Math.floor(0x100000000 / limit) * limit;
+            for (let attempt = 0; attempt < 8; attempt++) {
+              crypto.getRandomValues(buf);
+              if (buf[0] < maxUnbiased) return buf[0] % limit;
+            }
+            return buf[0] % limit;
+          }
+        } catch (_rngErr) {}
+        return Math.floor(Math.random() * limit);
+      }
+      if (typeof window !== "undefined") window.tpCryptoRandomIntClient = tpCryptoRandomIntClient;
+
+      function tpCryptoShuffleArrayClient(arr) {
+        if (!Array.isArray(arr) || arr.length <= 1) return arr;
+        for (let i = arr.length - 1; i > 0; i--) {
+          const j = tpCryptoRandomIntClient(i + 1);
+          const tmp = arr[i];
+          arr[i] = arr[j];
+          arr[j] = tmp;
+        }
+        return arr;
+      }
+      if (typeof window !== "undefined") window.tpCryptoShuffleArrayClient = tpCryptoShuffleArrayClient;
+
+      const _tpLocalTmdbRandomMetaCache = new Map();
+
+      async function fetchLocalTmdbDiscoverFallbackClient(typeCode, genreId, mode, sort, pageNum, companyId, bypassFilters, randomOpts) {
         const tc = typeCode === "s" ? "s" : "m";
         const pathType = tc === "s" ? "tv" : "movie";
         const uiPage = Math.max(1, Number(pageNum) || 1);
@@ -2280,11 +2312,17 @@
         const hasCompany = Boolean(cStr && /^\\d+$/.test(cStr));
         const isRandomMode = mStr === "random";
         const hasUserFilters = applyUserSettingsToLocalTmdbDiscoverParamsClient(params, tc, genreId, companyId, Boolean(bypassFilters));
+        const isNarrowFiltered = Boolean(hasGenre || hasCompany || hasUserFilters);
 
         if (isRandomMode) {
-          params.page = uiPage > 1 ? uiPage : (1 + Math.floor(Math.random() * 5));
-          params.sort_by = sortMap[effectiveSort] || "popularity.desc";
-          params["vote_count.gte"] = 50;
+          const randomSortPool = tc === "s"
+            ? ["popularity.desc", "vote_count.desc", "vote_average.desc", "first_air_date.desc"]
+            : ["popularity.desc", "vote_count.desc", "vote_average.desc", "primary_release_date.desc"];
+          params.sort_by = sortMap[effectiveSort] || randomSortPool[tpCryptoRandomIntClient(randomSortPool.length)];
+          params["vote_count.gte"] = isNarrowFiltered ? 15 : 40;
+          if (params.sort_by === "vote_average.desc" && !isNarrowFiltered) {
+            params["vote_count.gte"] = 120;
+          }
         } else if (mStr === "trend" && !hasGenre && !hasCompany && !hasUserFilters && (!effectiveSort || effectiveSort === "default" || effectiveSort === "pop_desc")) {
           endpoint = "/trending/" + pathType + "/week";
           delete params["primary_release_date.lte"];
@@ -2323,14 +2361,41 @@
 
         // Im direkten Browser-TMDB-Modus (0 Cloudflare-Worker-Requests!) laden wir 2 TMDB-Seiten parallel (= 40 Titel pro Ladevorgang,
         // TMDB liefert 20 Titel/Seite bis Seite 500 = 10.000 Titel).
+        // Im Random-Modus samplen wir echt zufällig über alle verfügbaren TMDB-Seiten (bis Tiefe 45) statt nur Seite 1..5!
         const batchFactor = isRandomMode ? 1 : 2;
-        const tmdbPageStart = isRandomMode ? params.page : (((uiPage - 1) * batchFactor) + 1);
+        let tmdbPageStart = (((uiPage - 1) * batchFactor) + 1);
+        let randomMetaKey = "";
+        let randomMetaEntry = null;
+        if (isRandomMode) {
+          const sigParams = { ...params };
+          delete sigParams.page;
+          randomMetaKey = endpoint + "|" + Object.keys(sigParams).sort().map(k => k + "=" + String(sigParams[k])).join("&");
+          const cachedMeta = _tpLocalTmdbRandomMetaCache.get(randomMetaKey);
+          if (cachedMeta && (Date.now() - cachedMeta.ts) < (10 * 60 * 1000) && cachedMeta.totalPages >= 1) {
+            randomMetaEntry = cachedMeta;
+          }
+          if (uiPage > 1) {
+            tmdbPageStart = uiPage;
+          } else if (randomMetaEntry) {
+            const maxDepth = Math.max(1, Math.min(randomMetaEntry.totalPages, isNarrowFiltered ? 25 : 45));
+            const recentPages = Array.isArray(randomMetaEntry.recentPages) ? randomMetaEntry.recentPages : [];
+            const freshPages = [];
+            for (let p = 1; p <= maxDepth; p++) {
+              if (!recentPages.includes(p)) freshPages.push(p);
+            }
+            const pagePool = freshPages.length > 0 ? freshPages : Array.from({ length: maxDepth }, (_, idx) => idx + 1);
+            tmdbPageStart = pagePool[tpCryptoRandomIntClient(pagePool.length)];
+          } else {
+            tmdbPageStart = 1;
+          }
+        }
+
         if (tmdbPageStart > 500) {
           return { ok: true, _fromLocalTmdbFallback: true, items: [], totalPages: Math.ceil(500 / batchFactor), totalResults: 0, hasMore: false };
         }
         const firstParams = { ...params, page: tmdbPageStart };
         const secondPageNum = (!isRandomMode && (tmdbPageStart + 1) <= 500) ? (tmdbPageStart + 1) : 0;
-        const reqTtlMs = isRandomMode ? (30 * 1000) : (5 * 60 * 1000);
+        const reqTtlMs = isRandomMode ? (20 * 1000) : (5 * 60 * 1000);
         const [data1, data2] = await Promise.all([
           tpDirectTmdbFetchJsonClient(endpoint, firstParams, { ttlMs: reqTtlMs }),
           secondPageNum > 0
@@ -2338,12 +2403,36 @@
             : Promise.resolve(null)
         ]);
         let data = data1;
+        if (isRandomMode && data && Number(data.total_pages || 0) >= 1) {
+          const learnedTotal = Math.min(500, Math.max(1, Number(data.total_pages || 1)));
+          const maxDepth = Math.max(1, Math.min(learnedTotal, isNarrowFiltered ? 25 : 45));
+          const recentPages = (randomMetaEntry && Array.isArray(randomMetaEntry.recentPages)) ? randomMetaEntry.recentPages.slice() : [];
+          // Wenn das der erste Probe-Aufruf auf Seite 1 war und es mehr als 1 Seite gibt, ziehe direkt eine echte zufällige Seite!
+          if (!randomMetaEntry && tmdbPageStart === 1 && maxDepth > 1) {
+            const deepPage = 1 + tpCryptoRandomIntClient(maxDepth);
+            if (deepPage > 1) {
+              const deepData = await tpDirectTmdbFetchJsonClient(endpoint, { ...params, page: deepPage }, { ttlMs: 15 * 1000 }).catch(() => null);
+              if (deepData && Array.isArray(deepData.results) && deepData.results.length > 0) {
+                data = deepData;
+                tmdbPageStart = deepPage;
+              }
+            }
+          }
+          recentPages.push(tmdbPageStart);
+          while (recentPages.length > Math.min(12, Math.max(2, maxDepth - 1))) recentPages.shift();
+          if (_tpLocalTmdbRandomMetaCache.size > 40) {
+            const oldestKey = _tpLocalTmdbRandomMetaCache.keys().next().value;
+            if (oldestKey) _tpLocalTmdbRandomMetaCache.delete(oldestKey);
+          }
+          _tpLocalTmdbRandomMetaCache.set(randomMetaKey, { totalPages: learnedTotal, recentPages, ts: Date.now() });
+        }
         if (isRandomMode && (!data || !Array.isArray(data.results) || data.results.length === 0) && firstParams.page > 1) {
-          data = await tpDirectTmdbFetchJsonClient(endpoint, { ...params, page: 1 }, { ttlMs: 30 * 1000 });
+          data = await tpDirectTmdbFetchJsonClient(endpoint, { ...params, page: 1 }, { ttlMs: 20 * 1000 });
         }
         if (!data || !Array.isArray(data.results)) return null;
         const rawMerged = [];
         const seenLocalIds = new Set();
+        const excludeSet = (randomOpts && randomOpts.excludeKeys instanceof Set) ? randomOpts.excludeKeys : null;
         const appendUnique = (arr) => {
           if (!Array.isArray(arr)) return;
           for (let i = 0; i < arr.length; i++) {
@@ -2357,13 +2446,12 @@
         if (data2 && Array.isArray(data2.results) && tmdbPageStart < Math.min(500, Number(data.total_pages || 1))) {
           appendUnique(data2.results);
         }
-        const items = rawMerged.map(r => mapLocalTmdbListItemClient(r, tc)).filter(Boolean);
+        let items = rawMerged.map(r => mapLocalTmdbListItemClient(r, tc)).filter(Boolean);
         if (isRandomMode && items.length > 1) {
-          for (let i = items.length - 1; i > 0; i--) {
-            const j = Math.floor(Math.random() * (i + 1));
-            const tmp = items[i];
-            items[i] = items[j];
-            items[j] = tmp;
+          tpCryptoShuffleArrayClient(items);
+          if (excludeSet && excludeSet.size > 0) {
+            const freshItems = items.filter(it => !excludeSet.has(tc + "_" + it.id));
+            if (freshItems.length > 0) items = freshItems;
           }
         }
         const rawTmdbTotalPages = Math.min(500, Math.max(1, Number(data.total_pages || 1)));

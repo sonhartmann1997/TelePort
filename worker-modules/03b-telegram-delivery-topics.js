@@ -1054,7 +1054,8 @@
       },
 
       // Telegram Bot API 7.0+: copyMessages kopiert bis zu 100 Nachrichten aus demselben Quell-Chat in 1 einzigen API-Aufruf.
-      // Nur bündeln, wenn keine Custom-Caption / kein Correlation-Tag nötig ist — sonst einzeln per copyMessage senden
+      // Beachtet Telegram-Bot-Limits (max. 100 IDs/Call im DM, max. 18 IDs/Call in Gruppen/Kanälen wegen 20/Min.-Limit)
+      // und bündelt NUR, wenn keine Custom-Caption / kein Correlation-Tag nötig ist — sonst einzeln per copyMessage senden
       // (keine Original-Quell-Captions leaken).
       async copyMessagesBatch(targetChatId, fromChatId, messageIds, extraOpts = {}) {
         if (!targetChatId || !fromChatId || !Array.isArray(messageIds) || messageIds.length === 0) {
@@ -1072,7 +1073,7 @@
           messageIds
             .map(n => parseInt(String(n), 10))
             .filter(n => Number.isInteger(n) && n > 0)
-        )).sort((a, b) => a - b).slice(0, 100);
+        )).sort((a, b) => a - b);
         if (cleanIds.length === 0) {
           return { ok: false, error: "Keine gültigen message_ids für copyMessages." };
         }
@@ -1098,7 +1099,7 @@
           try {
             for (const msgId of cleanIds) {
               trackStat("telegramCalls");
-              recordActualTelegramSendSlot(targetChatId);
+              recordActualTelegramSendSlot(targetChatId, 1);
               const baseCap = captionByMsgId.has(msgId)
                 ? String(captionByMsgId.get(msgId) || "")
                 : (hasSingleCaption ? String(extraOpts.caption || "") : "");
@@ -1216,72 +1217,155 @@
           }
         }
 
-        const payload = {
-          chat_id: targetChatId,
-          from_chat_id: fromChatId,
-          message_ids: cleanIds,
-          remove_caption: extraOpts.removeCaption !== false
-        };
-        if (threadId) payload.message_thread_id = threadId;
-        if (extraOpts.disableNotification) payload.disable_notification = true;
-        if (extraOpts.protectContent) payload.protect_content = true;
+        const isGroupTarget = typeof isGroupOrChannelChatId === "function"
+          ? isGroupOrChannelChatId(targetChatId)
+          : String(targetChatId || "").trim().startsWith("-");
+        const defaultChunkCap = isGroupTarget
+          ? (typeof ANTI_SPAM_LIMITS !== "undefined" && ANTI_SPAM_LIMITS.COPY_MESSAGES_GROUP_SAFE_MAX ? ANTI_SPAM_LIMITS.COPY_MESSAGES_GROUP_SAFE_MAX : 18)
+          : (typeof ANTI_SPAM_LIMITS !== "undefined" && ANTI_SPAM_LIMITS.COPY_MESSAGES_API_MAX ? ANTI_SPAM_LIMITS.COPY_MESSAGES_API_MAX : 100);
+        const requestedCap = Number(extraOpts.maxPerCall);
+        const chunkCap = Number.isFinite(requestedCap) && requestedCap >= 1
+          ? Math.min(100, Math.floor(requestedCap))
+          : defaultChunkCap;
+
+        const allCopiedIds = [];
+        const allResults = [];
+        let topicFallbackTriggered = false;
+        let chunksSent = 0;
 
         try {
-          trackStat("telegramCalls");
-          recordActualTelegramSendSlot(targetChatId);
-          let topicFallbackTriggered = false;
-          let res = await fetchWithTimeout(`${apiBase}/copyMessages`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
-            _criticalSubrequest: true
-          }, 10000);
-          if (res.status === 429) {
-            const err429 = await res.json().catch(() => ({}));
-            const retryAfter = Number(err429?.parameters?.retry_after) || 5;
-            registerAntiSpam429FloodWait(retryAfter, targetChatId, activeToken);
-            return { ok: false, throttled429: true, retryAfter, error: `Telegram 429 (${retryAfter}s)` };
-          }
-          let json = await res.json().catch(() => ({}));
-          if (!res.ok && res.status === 400 && threadId && isTelegramThreadNotFoundError(String(json?.description || ""))) {
-            clearActiveChatThreadId(targetChatId);
-            topicFallbackTriggered = true;
-            const retryPayload = { ...payload };
-            delete retryPayload.message_thread_id;
-            res = await fetchWithTimeout(`${apiBase}/copyMessages`, {
+          for (let offset = 0; offset < cleanIds.length; offset += chunkCap) {
+            if (chunksSent > 0 && !extraOpts._skipChunkDelay) {
+              const interChunkMs = isGroupTarget ? 1200 : 350;
+              await new Promise(resolve => setTimeout(resolve, interChunkMs));
+            }
+            const chunkIds = cleanIds.slice(offset, offset + chunkCap);
+            const payload = {
+              chat_id: targetChatId,
+              from_chat_id: fromChatId,
+              message_ids: chunkIds,
+              remove_caption: extraOpts.removeCaption !== false
+            };
+            if (threadId) payload.message_thread_id = threadId;
+            if (extraOpts.disableNotification) payload.disable_notification = true;
+            if (extraOpts.protectContent) payload.protect_content = true;
+
+            trackStat("telegramCalls");
+            recordActualTelegramSendSlot(targetChatId, chunkIds.length);
+            let res = await fetchWithTimeout(`${apiBase}/copyMessages`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(retryPayload),
+              body: JSON.stringify(payload),
               _criticalSubrequest: true
             }, 10000);
             if (res.status === 429) {
-              const err429Retry = await res.json().catch(() => ({}));
-              const retryAfter = Number(err429Retry?.parameters?.retry_after) || 5;
+              const err429 = await res.json().catch(() => ({}));
+              const retryAfter = Number(err429?.parameters?.retry_after) || 5;
               registerAntiSpam429FloodWait(retryAfter, targetChatId, activeToken);
-              return { ok: false, throttled429: true, retryAfter, error: `Telegram 429 (${retryAfter}s)` };
+              return {
+                ok: false,
+                throttled429: true,
+                retryAfter,
+                copiedCount: allCopiedIds.length,
+                messageIds: allCopiedIds,
+                remainingMessageIds: cleanIds.slice(offset),
+                chunksSent,
+                error: `Telegram 429 (${retryAfter}s)`
+              };
             }
-            json = await res.json().catch(() => ({}));
-          }
-          if (res.ok && json?.ok && Array.isArray(json.result)) {
-            const copiedIds = json.result
-              .map(r => Number(r?.message_id || 0))
-              .filter(n => Number.isInteger(n) && n > 0);
-            return {
-              ok: true,
-              copiedCount: copiedIds.length || cleanIds.length,
-              messageIds: copiedIds,
-              firstMessageId: copiedIds[0] || null,
-              topicFallbackTriggered,
-              result: json.result
-            };
+            if (res.status === 403) {
+              const err403 = await res.json().catch(() => ({}));
+              return {
+                ok: false,
+                guestOrBlocked: true,
+                status: 403,
+                copiedCount: allCopiedIds.length,
+                messageIds: allCopiedIds,
+                remainingMessageIds: cleanIds.slice(offset),
+                chunksSent,
+                error: String(err403?.description || "Forbidden")
+              };
+            }
+            let json = await res.json().catch(() => ({}));
+            if (!res.ok && res.status === 400 && threadId && isTelegramThreadNotFoundError(String(json?.description || ""))) {
+              clearActiveChatThreadId(targetChatId);
+              threadId = undefined;
+              topicFallbackTriggered = true;
+              const retryPayload = { ...payload };
+              delete retryPayload.message_thread_id;
+              res = await fetchWithTimeout(`${apiBase}/copyMessages`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(retryPayload),
+                _criticalSubrequest: true
+              }, 10000);
+              if (res.status === 429) {
+                const err429Retry = await res.json().catch(() => ({}));
+                const retryAfter = Number(err429Retry?.parameters?.retry_after) || 5;
+                registerAntiSpam429FloodWait(retryAfter, targetChatId, activeToken);
+                return {
+                  ok: false,
+                  throttled429: true,
+                  retryAfter,
+                  copiedCount: allCopiedIds.length,
+                  messageIds: allCopiedIds,
+                  remainingMessageIds: cleanIds.slice(offset),
+                  chunksSent,
+                  error: `Telegram 429 (${retryAfter}s)`
+                };
+              }
+              if (res.status === 403) {
+                const err403Retry = await res.json().catch(() => ({}));
+                return {
+                  ok: false,
+                  guestOrBlocked: true,
+                  status: 403,
+                  copiedCount: allCopiedIds.length,
+                  messageIds: allCopiedIds,
+                  remainingMessageIds: cleanIds.slice(offset),
+                  chunksSent,
+                  error: String(err403Retry?.description || "Forbidden")
+                };
+              }
+              json = await res.json().catch(() => ({}));
+            }
+            if (res.ok && json?.ok && Array.isArray(json.result)) {
+              const copiedIds = json.result
+                .map(r => Number(r?.message_id || 0))
+                .filter(n => Number.isInteger(n) && n > 0);
+              allCopiedIds.push(...copiedIds);
+              allResults.push(...json.result);
+              chunksSent += 1;
+            } else {
+              return {
+                ok: false,
+                guestOrBlocked: res.status === 403,
+                status: res.status,
+                copiedCount: allCopiedIds.length,
+                messageIds: allCopiedIds,
+                remainingMessageIds: cleanIds.slice(offset),
+                chunksSent,
+                error: String(json?.description || `copyMessages HTTP ${res.status}`)
+              };
+            }
           }
           return {
-            ok: false,
-            status: res.status,
-            error: String(json?.description || `copyMessages HTTP ${res.status}`)
+            ok: true,
+            copiedCount: allCopiedIds.length || cleanIds.length,
+            messageIds: allCopiedIds,
+            firstMessageId: allCopiedIds[0] || null,
+            topicFallbackTriggered,
+            chunksSent,
+            result: allResults
           };
         } catch (err) {
-          return { ok: false, error: redactTelegramBotTokens(err?.message || "copyMessages Netzwerkfehler", activeToken) };
+          return {
+            ok: false,
+            copiedCount: allCopiedIds.length,
+            messageIds: allCopiedIds,
+            chunksSent,
+            error: redactTelegramBotTokens(err?.message || "copyMessages Netzwerkfehler", activeToken)
+          };
         }
       },
 

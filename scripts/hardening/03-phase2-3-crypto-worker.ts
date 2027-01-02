@@ -316,6 +316,7 @@ export async function testPhase2ZeroKnowledgeCryptoAndPairingHardening(): Promis
       prepare(sql: string) {
         let boundArgs: any[] = [];
         const stmtObj: any = {
+          _sql: sql,
           bind(...args: any[]) {
             boundArgs = args;
             return stmtObj;
@@ -339,7 +340,13 @@ export async function testPhase2ZeroKnowledgeCryptoAndPairingHardening(): Promis
         sqlite.exec('BEGIN');
         try {
           const out: any[] = [];
-          for (const st of stmts) out.push(await st.run());
+          for (const st of stmts) {
+            if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(String(st._sql || ''))) {
+              out.push(await st.all());
+            } else {
+              out.push(await st.run());
+            }
+          }
           sqlite.exec('COMMIT');
           return out;
         } catch (err) {

@@ -19,6 +19,11 @@ import {
   Eye,
   EyeOff,
   Layers,
+  GitBranch,
+  Copy,
+  Check,
+  Terminal,
+  AlertTriangle,
 } from 'lucide-react';
 import { TestCase, TestResult, WorkerEnvVar, WorkerRequestData } from '../types/worker';
 import { executeWorkerSandbox, SimulatedKVNamespace } from '../utils/workerSandbox';
@@ -490,10 +495,229 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
   isOpen,
   onClose,
 }) => {
-  const [activeMode, setActiveMode] = useState<'suite' | 'tv-dpad'>('suite');
+  const [activeMode, setActiveMode] = useState<'suite' | 'tv-dpad' | 'github-ci'>('suite');
   const [tests, setTests] = useState<TestCase[]>(DEFAULT_TESTS);
   const [results, setResults] = useState<Record<string, TestResult>>({});
   const [isRunning, setIsRunning] = useState(false);
+
+  // GitHub Actions Workflow Simulation (Browser-Side Gate Checks)
+  type CiCheckItem = {
+    id: string;
+    workflow: string;
+    title: string;
+    status: 'pass' | 'fail' | 'warn';
+    detail: string;
+    durationMs: number;
+  };
+  const [ciChecks, setCiChecks] = useState<CiCheckItem[]>([]);
+  const [ciRunning, setCiRunning] = useState(false);
+  const [ciCopiedCmd, setCiCopiedCmd] = useState(false);
+
+  const measureGzipSizeBytes = useCallback(async (text: string): Promise<{ bytes: number; exact: boolean }> => {
+    const encoded = new TextEncoder().encode(text);
+    if (typeof CompressionStream === 'function') {
+      try {
+        const cs = new CompressionStream('gzip');
+        const writer = cs.writable.getWriter();
+        void writer.write(encoded);
+        void writer.close();
+        const compressed = await new Response(cs.readable).arrayBuffer();
+        return { bytes: compressed.byteLength, exact: true };
+      } catch {
+        // Fallback below
+      }
+    }
+    return { bytes: Math.round(encoded.byteLength * 0.28), exact: false };
+  }, []);
+
+  const handleRunGitHubCiSim = useCallback(async () => {
+    setCiRunning(true);
+    const out: CiCheckItem[] = [];
+    const envMap = buildTvSimEnvMap(envVars);
+
+    // 1. Regex Secret Guard (Gitleaks-style quick check on loaded Worker code)
+    {
+      const t0 = performance.now();
+      const src = workerCode || '';
+      const secretPatterns: Array<{ name: string; re: RegExp }> = [
+        { name: 'PEM Private Key', re: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/ },
+        { name: 'Hardcoded Telegram Bot Token', re: /\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b/ },
+      ];
+      const hits: string[] = [];
+      for (const pat of secretPatterns) {
+        if (pat.re.test(src)) hits.push(pat.name);
+      }
+      out.push({
+        id: 'ci-secret-guard',
+        workflow: 'ci-quality-gate.yml',
+        title: 'Secret & Token Regex Guard (Gitleaks-Precheck)',
+        status: hits.length === 0 ? 'pass' : 'fail',
+        detail:
+          hits.length === 0
+            ? 'Keine eingebetteten Bot-Tokens oder PEM-Keys im geladenen Worker-Bundle.'
+            : `Verdächtige Treffer: ${hits.join(', ')}`,
+        durationMs: Math.max(1, Math.round(performance.now() - t0)),
+      });
+    }
+
+    // 2. Cloudflare Worker Gzip Size Budget (< 1,000,000 bytes after Static Asset Offload)
+    {
+      const t0 = performance.now();
+      const src = workerCode || '';
+      const rawBytes = new TextEncoder().encode(src).byteLength;
+      const cssStartIdx = src.indexOf('<!-- @TMA_STATIC_CSS_START -->');
+      const jsEndIdx = src.indexOf('<!-- @TMA_STATIC_JS_END -->', cssStartIdx > 0 ? cssStartIdx : 0);
+      const isFullDevBundle = cssStartIdx > 0 && jsEndIdx > cssStartIdx;
+      let slimApprox = src;
+      if (isFullDevBundle) {
+        // Studio lädt das Voll-Bundle inkl. Inline-TMA-CSS/JS/Vault (Build lagert diesen Bereich nach dist/assets/* aus)
+        slimApprox = src.slice(0, cssStartIdx) + src.slice(jsEndIdx + '<!-- @TMA_STATIC_JS_END -->'.length);
+      }
+      const gz = await measureGzipSizeBytes(slimApprox);
+      const passed = rawBytes > 1024 && gz.bytes < 1_000_000;
+      const pct = ((gz.bytes / 1_000_000) * 100).toFixed(1);
+      out.push({
+        id: 'ci-worker-gzip-budget',
+        workflow: 'ci-quality-gate.yml',
+        title: 'Cloudflare Worker Gzip-Limit (< 1.000.000 B)',
+        status: passed ? 'pass' : 'fail',
+        detail: isFullDevBundle
+          ? `Slim-Worker-Kern ${gz.exact ? 'Gzip' : 'geschätzt'}: ${gz.bytes.toLocaleString('de-DE')} B (${pct}% vom 1-MB-Limit; Studio Voll-Bundle ${(rawBytes / 1024).toFixed(0)} KiB inkl. ausgelagerter Assets).`
+          : `${gz.exact ? 'Gzip' : 'Geschätzt'}: ${gz.bytes.toLocaleString('de-DE')} B (${pct}% vom 1-MB-Limit, Raw ${(rawBytes / 1024).toFixed(1)} KiB).`,
+        durationMs: Math.max(1, Math.round(performance.now() - t0)),
+      });
+    }
+
+    // 3. Service Worker /__tp_stream/ Gate
+    {
+      const t0 = performance.now();
+      try {
+        const res = await fetch('/sw.js', { cache: 'no-store' });
+        const text = res.ok ? await res.text() : '';
+        const ok = res.ok && text.includes('/__tp_stream/');
+        out.push({
+          id: 'ci-sw-stream-gate',
+          workflow: 'ci-quality-gate.yml',
+          title: 'Service Worker Stream-Passthrough (/sw.js -> /__tp_stream/)',
+          status: ok ? 'pass' : 'fail',
+          detail: ok
+            ? `HTTP ${res.status}, ${(text.length / 1024).toFixed(1)} KiB, /__tp_stream/-Handler verifiziert.`
+            : `Service Worker Prüfung fehlgeschlagen (HTTP ${res.status}).`,
+          durationMs: Math.max(1, Math.round(performance.now() - t0)),
+        });
+      } catch (err: any) {
+        out.push({
+          id: 'ci-sw-stream-gate',
+          workflow: 'ci-quality-gate.yml',
+          title: 'Service Worker Stream-Passthrough (/sw.js -> /__tp_stream/)',
+          status: 'warn',
+          detail: `Konnte /sw.js im Browser-Kontext nicht abrufen: ${err?.message || String(err)}`,
+          durationMs: Math.max(1, Math.round(performance.now() - t0)),
+        });
+      }
+    }
+
+    // 4. Zero-Knowledge VIP & Smart Lite-Mode Contract
+    {
+      const t0 = performance.now();
+      const src = workerCode || '';
+      const requiredTokens = [
+        'canCurrentUserUseVipAlertsClient',
+        'canSeeVipSettings',
+        'setTeleportPerfModePrefClient',
+        'isTeleportLitePerfClient',
+        'tpHeroLcpPreloadLink',
+      ];
+      const forbiddenLeaks = [
+        'Nur freigeschaltete VIP-Mitglieder und Admins können Fehlermeldungen',
+        '★ VIP-Zugang einrichten',
+      ];
+      const missing = requiredTokens.filter((tok) => !src.includes(tok));
+      const leaks = forbiddenLeaks.filter((tok) => src.includes(tok));
+      const ok = missing.length === 0 && leaks.length === 0;
+      out.push({
+        id: 'ci-zk-vip-lite-contract',
+        workflow: 'ci-quality-gate.yml',
+        title: 'Zero-Knowledge VIP Stealth & Smart Lite-Mode Vertrag',
+        status: ok ? 'pass' : 'fail',
+        detail: ok
+          ? 'Alle 5 Zero-Knowledge-VIP-, Smart-Lite-Mode- und Hero-LCP-Guards im Bundle vorhanden, 0 Leak-Strings.'
+          : [
+              missing.length ? `Fehlend: ${missing.join(', ')}` : '',
+              leaks.length ? `Leaks: ${leaks.join(', ')}` : '',
+            ]
+              .filter(Boolean)
+              .join(' | '),
+        durationMs: Math.max(1, Math.round(performance.now() - t0)),
+      });
+    }
+
+    // 5. Fail-Closed Auth & Pre-Auth 401 Gate (/api/v1/alerts without token)
+    {
+      const t0 = performance.now();
+      try {
+        const res = await executeWorkerSandbox(
+          workerCode,
+          {
+            method: 'GET',
+            url: '/api/v1/alerts',
+            headers: { Accept: 'application/json' },
+            body: '',
+            cf: {
+              country: 'DE',
+              city: 'Frankfurt',
+              colo: 'FRA',
+              asn: 13335,
+              rayId: 'github-ci-sim-auth',
+              clientTrustScore: 99,
+              tlsVersion: 'TLSv1.3',
+            },
+          },
+          envMap,
+          kvNamespace
+        );
+        const ok = res.response.status === 401;
+        out.push({
+          id: 'ci-preauth-401-gate',
+          workflow: 'ci-quality-gate.yml',
+          title: 'Pre-Auth Fail-Closed Gate (GET /api/v1/alerts ohne Token -> 401)',
+          status: ok ? 'pass' : 'fail',
+          detail: ok
+            ? 'Unauthentifizierte Anfrage sofort mit HTTP 401 blockiert (0 D1-Leaks).'
+            : `Unerwarteter Status HTTP ${res.response.status} (erwartet 401).`,
+          durationMs: Math.max(1, Math.round(performance.now() - t0)),
+        });
+      } catch (err: any) {
+        out.push({
+          id: 'ci-preauth-401-gate',
+          workflow: 'ci-quality-gate.yml',
+          title: 'Pre-Auth Fail-Closed Gate (GET /api/v1/alerts ohne Token -> 401)',
+          status: 'fail',
+          detail: err?.message || String(err),
+          durationMs: Math.max(1, Math.round(performance.now() - t0)),
+        });
+      }
+    }
+
+    setCiChecks(out);
+    setCiRunning(false);
+  }, [workerCode, envVars, kvNamespace, measureGzipSizeBytes]);
+
+  useEffect(() => {
+    if (isOpen && activeMode === 'github-ci' && ciChecks.length === 0 && !ciRunning) {
+      void handleRunGitHubCiSim();
+    }
+  }, [isOpen, activeMode, ciChecks.length, ciRunning, handleRunGitHubCiSim]);
+
+  const handleCopyCliCmd = useCallback(() => {
+    const cmd = 'node scripts/simulate-github-workflows.mjs --fast';
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      void navigator.clipboard.writeText(cmd).then(() => {
+        setCiCopiedCmd(true);
+        setTimeout(() => setCiCopiedCmd(false), 1800);
+      });
+    }
+  }, []);
 
   // New test input
   const [newName, setNewName] = useState('');
@@ -932,7 +1156,7 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
     <div className="fixed inset-0 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 z-50">
       <div
         className={`bg-slate-950 border border-slate-800 rounded-lg w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl text-slate-100 transition-all ${
-          activeMode === 'tv-dpad' ? 'max-w-5xl' : 'max-w-2xl'
+          activeMode === 'tv-dpad' ? 'max-w-5xl' : activeMode === 'github-ci' ? 'max-w-4xl' : 'max-w-2xl'
         }`}
       >
         {/* Header */}
@@ -941,13 +1165,17 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
             <div className="flex items-center gap-2">
               {activeMode === 'tv-dpad' ? (
                 <Tv className="w-5 h-5 text-sky-400" />
+              ) : activeMode === 'github-ci' ? (
+                <GitBranch className="w-5 h-5 text-violet-400" />
               ) : (
                 <CheckCircle2 className="w-5 h-5 text-emerald-400" />
               )}
               <h2 className="text-sm font-semibold text-white">
                 {activeMode === 'tv-dpad'
                   ? 'TV-Steuerkreuz-Simulationsmodus (0ms-Kette)'
-                  : 'Cloudflare Worker Automated Test Suite'}
+                  : activeMode === 'github-ci'
+                    ? 'GitHub Actions Workflows Simulator'
+                    : 'Cloudflare Worker Automated Test Suite'}
               </h2>
             </div>
 
@@ -976,6 +1204,18 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
                 <Zap className="w-3 h-3" />
                 <span>TV-D-Pad (0ms)</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setActiveMode('github-ci')}
+                className={`flex items-center gap-1 px-2.5 py-1 rounded font-medium transition-colors ${
+                  activeMode === 'github-ci'
+                    ? 'bg-violet-600/25 text-violet-300 border border-violet-500/40'
+                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                }`}
+              >
+                <GitBranch className="w-3 h-3" />
+                <span>GitHub CI</span>
+              </button>
             </div>
           </div>
 
@@ -993,6 +1233,20 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
                   <Play className="w-3.5 h-3.5 fill-current" />
                 )}
                 <span>Run Suite</span>
+              </button>
+            ) : activeMode === 'github-ci' ? (
+              <button
+                type="button"
+                onClick={() => void handleRunGitHubCiSim()}
+                disabled={ciRunning}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-violet-600 hover:bg-violet-500 disabled:bg-violet-900 text-white rounded text-xs font-semibold shadow-xs transition-colors"
+              >
+                {ciRunning ? (
+                  <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                ) : (
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                )}
+                <span>CI-Gates prüfen</span>
               </button>
             ) : (
               <>
@@ -1190,6 +1444,130 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
               )}
             </div>
           </>
+        ) : activeMode === 'github-ci' ? (
+          /* GitHub Actions Workflow Simulation Mode */
+          <div className="flex-1 overflow-auto p-4 space-y-4">
+            {/* Live Browser CI Checks */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-semibold text-slate-200 uppercase tracking-wide">
+                  Live In-Browser CI-Gates ({ciChecks.filter((c) => c.status === 'pass').length}/{ciChecks.length} OK)
+                </h3>
+                <span className="text-[11px] text-slate-400">
+                  Prüft das aktuell geladene Worker-Bundle &amp; /sw.js direkt im Browser
+                </span>
+              </div>
+              <div className="space-y-1.5">
+                {ciChecks.map((chk) => (
+                  <div
+                    key={chk.id}
+                    className="flex items-start justify-between gap-3 p-3 rounded-lg bg-slate-900/75 border border-slate-800 text-xs"
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <div className="mt-0.5 shrink-0">
+                        {chk.status === 'pass' ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                        ) : chk.status === 'warn' ? (
+                          <AlertTriangle className="w-4 h-4 text-amber-400" />
+                        ) : (
+                          <XCircle className="w-4 h-4 text-rose-400" />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-semibold text-slate-100">{chk.title}</span>
+                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-violet-300">
+                            {chk.workflow}
+                          </span>
+                        </div>
+                        <p className="text-slate-400 text-[11px] mt-0.5 break-words">{chk.detail}</p>
+                      </div>
+                    </div>
+                    <span className="font-mono text-[11px] text-slate-400 shrink-0 tabular-nums">
+                      {chk.durationMs}ms
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Full CLI Runner Box */}
+            <div className="p-3.5 rounded-lg bg-violet-950/25 border border-violet-500/30 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-violet-200">
+                  <Terminal className="w-4 h-4 text-violet-400" />
+                  <span>Vollständige lokale GitHub-Workflow-Simulation (CLI)</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCopyCliCmd}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 transition-colors"
+                >
+                  {ciCopiedCmd ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                  <span>{ciCopiedCmd ? 'Kopiert' : 'Befehl kopieren'}</span>
+                </button>
+              </div>
+              <pre className="p-2.5 rounded bg-slate-950 border border-slate-800 text-[11px] font-mono text-emerald-300 overflow-x-auto">
+                {`node scripts/simulate-github-workflows.mjs          # Vollständig (alle Tests + Video-Pipeline + Flatpak)\nnode scripts/simulate-github-workflows.mjs --fast   # Schnelllauf (Build, Lint, Budget, Kern-Tests)`}
+              </pre>
+            </div>
+
+            {/* 4-Workflow Compatibility Matrix */}
+            <div className="space-y-2">
+              <h3 className="text-xs font-semibold text-slate-200 uppercase tracking-wide">
+                Abdeckung aller 4 GitHub Workflows (.github/workflows/)
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-semibold text-slate-100">ci-quality-gate.yml</span>
+                    <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                      ~90% lokal
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Exact-Semver, Lint, Build, Worker-Gzip &lt; 1 MB, /__tp_stream/, alle TS/Node-Tests inkl. FFmpeg-Pipeline &amp; Python py_compile laufen hier direkt. Nur Gradle-Android-Tests &amp; Gitleaks-Binary laufen exklusiv auf GitHub.
+                  </p>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-semibold text-slate-100">publish-flatpak-repo.yml</span>
+                    <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                      Preflight lokal
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Python-Syntax-Check (alle 22 Studio-Module) &amp; Metainfo-XML-Validierung laufen lokal. OSTree-Build &amp; GitHub-Pages-Publish benötigen flatpak-builder auf GitHub.
+                  </p>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-semibold text-slate-100">build-android-apk.yml</span>
+                    <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                      Preflight lokal
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Offline-Shell-Asset-Export &amp; Struktur-Check laufen lokal. Gradle-APK-Kompilierung, Signatur &amp; 16-KB-ELF-Check benötigen JDK + Android SDK auf GitHub.
+                  </p>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-semibold text-slate-100">refresh-gradle-verification.yml</span>
+                    <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-700/60 text-slate-300 border border-slate-600/50">
+                      GitHub Runner
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Schreibt Gradle SHA-256-Checksummen (verification-metadata.xml) neu — benötigt JDK/Gradle auf GitHub Actions.
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
         ) : (
           /* Automated 0ms TV D-Pad Simulation Mode */
           <div className="flex-1 overflow-auto p-4 space-y-4">

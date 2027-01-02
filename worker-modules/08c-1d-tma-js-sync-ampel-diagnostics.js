@@ -926,6 +926,35 @@
           if (kcommitDiagHtml) {
             return hardeningBannersHtml + kcommitDiagHtml;
           }
+          const hasPendingInviteHash = Boolean(
+            (typeof getPendingK3MagicInviteClient === "function" && getPendingK3MagicInviteClient()) ||
+            (typeof window !== "undefined" && window.location && /#(inv|cc|tp_invite)=/i.test(String(window.location.hash || "")))
+          );
+          const hasVipOrKeyContext = Boolean(
+            (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ||
+            (state.authUser && (state.authUser.isVip || state.authUser.isAdmin || state.authUser.isV1Session)) ||
+            st.keyReady ||
+            st.hasSavedPsk ||
+            st.deviceRegistered ||
+            hasPendingInviteHash ||
+            effectiveCatalogCount > 0 ||
+            syncActive
+          );
+          if (!hasVipOrKeyContext) {
+            if (!st.serverOnline) {
+              return hardeningBannersHtml + '<div class="tp-status-ampel-banner is-slim is-warn" role="status">' +
+                '<div class="tp-status-slim-row">' +
+                  '<button type="button" class="tp-status-slim-trigger" onclick="loadSettingsView()" title="Verbindungsstatus &amp; Einstellungen öffnen">' +
+                    '<span class="tp-status-dot is-warn" aria-hidden="true"></span>' +
+                    '<span class="tp-status-slim-title">Offline-Modus</span>' +
+                    '<span class="tp-status-slim-sep" aria-hidden="true">·</span>' +
+                    '<span class="tp-status-slim-detail">Lokale Daten aktiv</span>' +
+                  '</button>' +
+                '</div>' +
+              '</div>';
+            }
+            return hardeningBannersHtml;
+          }
           if (st.loggedInAwaitingKey && !syncActive) {
             if (window._tpStatusBannerDismissed) return hardeningBannersHtml;
             return hardeningBannersHtml + renderDeviceKeyOnboardingCardHtmlClient(st);

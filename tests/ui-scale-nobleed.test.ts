@@ -137,3 +137,62 @@ test('Unified per-theme hover borders, status trigger border, theme-aware skelet
   assert.ok(m8b2.includes('.btn-stream-clean:hover {') && m8b2.includes('border-color: var(--tp-hover-border'), 'stream button hover must use unified token');
 });
 
+test('Zero unsafe fixed-px grid tracks and full Light/Cyberpunk contrast + text-bleed guards', () => {
+  const cssFiles = [
+    'worker-modules/08a-1-tma-auth-shell-base.js',
+    'worker-modules/08a-2-tma-css-cinema-vars.js',
+    'worker-modules/08b-1-tma-css-hero-player.js',
+    'worker-modules/08b-2-tma-css-detail-modals-tv.js',
+    'worker-modules/08b-3-tma-css-polish-body-shell.js',
+  ];
+  for (const f of cssFiles) {
+    const content = readMod(f);
+    assert.ok(
+      !/minmax\(\s*\d+px\s*,/.test(content),
+      `${f} contains an unclamped minmax(fixedPx, ...) grid track that can overflow narrow viewports`
+    );
+  }
+
+  const m8a1 = readMod('worker-modules/08a-1-tma-auth-shell-base.js');
+  const m8a2 = readMod('worker-modules/08a-2-tma-css-cinema-vars.js');
+  const m8b1 = readMod('worker-modules/08b-1-tma-css-hero-player.js');
+  const m8b2 = readMod('worker-modules/08b-2-tma-css-detail-modals-tv.js');
+  const m8b3 = readMod('worker-modules/08b-3-tma-css-polish-body-shell.js');
+
+  // Light Mode readability fixes for banners, autocomplete typo, translated toggle, delivery chips & facts
+  assert.ok(m8a2.includes('body[data-theme="light"] .search-typo-banner'), 'missing Light Mode .search-typo-banner');
+  assert.ok(m8a2.includes('body[data-theme="light"] .ac-item-typo-word'), 'missing Light Mode .ac-item-typo-word');
+  assert.ok(m8a2.includes('body[data-theme="light"] .tp-vip-alert-banner'), 'missing Light Mode .tp-vip-alert-banner');
+  assert.ok(m8b1.includes('body[data-theme="light"] .desc-translate-btn.is-translated'), 'missing Light Mode .desc-translate-btn.is-translated');
+  assert.ok(m8b1.includes('body[data-theme="light"] .detail-delivery-chip-btn.is-open'), 'missing Light Mode .detail-delivery-chip-btn.is-open');
+  assert.ok(m8b2.includes('body[data-theme="light"] .detail-fact-status {'), 'missing Light Mode plain .detail-fact-status');
+  assert.ok(m8b2.includes('body[data-theme="light"] .detail-sticky-mini-left .hero-badge'), 'missing Light Mode sticky mini-header .hero-badge');
+  assert.ok(m8b2.includes('body[data-theme="light"] .ep-ghost-btn.admin-remap-btn'), 'missing Light Mode .ep-ghost-btn.admin-remap-btn');
+  assert.ok(m8b3.includes('body[data-theme="light"] .detail-sticky-mini-header .detail-btn-glass.teaser-active'), 'missing Light Mode sticky teaser-active');
+  assert.ok(m8a1.includes('.tp-overlay-card, .tp-acc-modal') && m8a1.includes('[style*="color:#bae6fd"]'), 'inline Light Mode guard must cover overlay cards & #bae6fd');
+
+  // Cyberpunk consistency overrides + Fire TV 0-shadow preservation
+  assert.ok(m8a2.includes('body[data-theme="cyberpunk"] .tp-vip-alert-banner'), 'missing Cyberpunk .tp-vip-alert-banner');
+  assert.ok(m8b1.includes('body[data-theme="cyberpunk"] .detail-delivery-chip-btn.is-open'), 'missing Cyberpunk .detail-delivery-chip-btn.is-open');
+  assert.ok(m8b3.includes('body[data-theme="cyberpunk"] :is(.detail-credits-drawer, .detail-credits-glass-strip, .tp-kb-help-section)'), 'missing Cyberpunk detail-credits & kb-help');
+  assert.ok(m8b3.includes('.tp-kb-help-section, .detail-credits-drawer, .ac-item'), 'Fire TV Cyberpunk 0-shadow guard must cover newly styled Cyberpunk panels');
+
+  // Clamped 2:3 card overlay fonts, sidebar rail badges, settings cards & universal wrapping/bleed guards
+  assert.ok(m8a2.includes('.sidebar-drawer.has-subpanel .sidebar-body .sidebar-menu-row.active .sidebar-menu-row-right'), 'active sidebar rail badge must be clamped');
+  assert.ok(m8a2.includes('.sidebar-menu-row-right {\n        display: inline-flex;') && m8a2.includes('font-size: clamp(9.5px, calc(11px * var(--scale-text)), 13.5px);'), 'sidebar-menu-row-right font-size must be clamped');
+  assert.ok(m8a2.includes('body[data-theme="light"] .rm-filter-toggle-btn.is-active'), 'missing Light Mode .rm-filter-toggle-btn.is-active');
+  assert.ok(m8a2.includes('body[data-theme="light"] .rm-az-toggle-btn.is-active'), 'missing Light Mode .rm-az-toggle-btn.is-active');
+  assert.ok(m8a2.includes('body[data-theme="light"] .rm-az-chip.active'), 'missing Light Mode .rm-az-chip.active');
+  assert.ok(m8b1.includes('.shortcut-cheat-grid {') && m8b1.includes('.shortcut-cheat-card {'), 'missing base CSS for .shortcut-cheat-grid/.shortcut-cheat-card');
+  assert.ok(m8b1.includes('.panel-box .btn {') && m8b1.includes('white-space: normal;'), '.panel-box .btn must wrap to prevent narrow smartphone bleed');
+  assert.ok(m8b2.includes('.detail-sticky-mini-left .hero-badge {\n        font-size: clamp('), 'sticky mini-header hero-badge must be clamped');
+  assert.ok(m8b2.includes('.detail-cast-name {\n        font-size: clamp('), 'detail-cast-name font-size must be clamped');
+  assert.ok(m8b2.includes('.detail-sim-title {\n        font-size: clamp('), 'detail-sim-title font-size must be clamped');
+  assert.ok(m8b3.includes('width: min(540px, 100%);'), 'tp-vault-banner must use responsive min(540px, 100%) width');
+  assert.ok(m8b3.includes('body[data-theme="cyberpunk"] .shortcut-cheat-card'), 'missing Cyberpunk .shortcut-cheat-card');
+  assert.ok(m8b3.includes('body[data-theme="cyberpunk"] .worlds-portal-tray'), 'missing Cyberpunk .worlds-portal-tray');
+  assert.ok(m8b3.includes('body[data-theme="cyberpunk"] .tp-antispam-hud-card'), 'missing Cyberpunk .tp-antispam-hud-card');
+  assert.ok(m8b3.includes('overflow-wrap: anywhere;') && m8b3.includes('.stream-raw-filename'), 'universal no-bleed guard must cover stream filenames & wrapping containers');
+});
+
+

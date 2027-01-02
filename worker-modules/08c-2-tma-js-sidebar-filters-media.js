@@ -1720,21 +1720,64 @@
           devLabel = "📱 Mobil";
         }
         document.body.setAttribute("data-device", devType);
-        // Automatische Leistungsstufe (Lite-Profil für schwache Geräte, wenig RAM/CPU, Datensparmodus, Reduced Motion oder TV)
-        let isLitePerf = devType === "tv";
-        if (!isLitePerf) {
+        // Smarte Leistungsstufe (optional: auto | lite | full) mit automatischer Erkennung wie am TV
+        // (TV, Datensparmodus, langsames Netz 2G/3G, Akku <= 20%, Reduced Motion, <=4 Kerne / <=4 GB RAM)
+        let perfPref = "auto";
+        try {
+          const savedPref = String(localStorage.getItem("tma_perf_mode") || "auto").toLowerCase();
+          if (savedPref === "lite" || savedPref === "full" || savedPref === "auto") perfPref = savedPref;
+        } catch (_e) {}
+        let autoLite = false;
+        let autoReasonCode = "full";
+        let autoReasonLabel = "Voll-Modus aktiv";
+        if (devType === "tv") {
+          autoLite = true;
+          autoReasonCode = "tv";
+          autoReasonLabel = "Smart-TV Lite aktiv";
+        } else {
           try {
             const reducedMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
             const cpuCores = Number(navigator.hardwareConcurrency || 0);
             const devMemGb = Number(navigator.deviceMemory || 0);
-            const saveData = Boolean(navigator.connection && navigator.connection.saveData);
-            if (reducedMotion || saveData || (cpuCores > 0 && cpuCores <= 4) || (devMemGb > 0 && devMemGb <= 4)) {
-              isLitePerf = true;
+            const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection || null;
+            const saveData = Boolean(conn && conn.saveData);
+            const effType = String((conn && conn.effectiveType) || "").toLowerCase();
+            const isSlowNet = effType === "slow-2g" || effType === "2g" || effType === "3g";
+            const isLowBattery = Boolean(window.__tpBatteryLowDischarging === true);
+            if (saveData) {
+              autoLite = true;
+              autoReasonCode = "save_data";
+              autoReasonLabel = "Auto-Lite · Datensparmodus";
+            } else if (isSlowNet) {
+              autoLite = true;
+              autoReasonCode = "slow_net";
+              autoReasonLabel = "Auto-Lite · Netz (" + effType.toUpperCase() + ")";
+            } else if (isLowBattery) {
+              autoLite = true;
+              autoReasonCode = "low_battery";
+              autoReasonLabel = "Auto-Lite · Akku ≤ 20%";
+            } else if (reducedMotion) {
+              autoLite = true;
+              autoReasonCode = "reduced_motion";
+              autoReasonLabel = "Auto-Lite · Reduzierte Bewegung";
+            } else if ((cpuCores > 0 && cpuCores <= 4) || (devMemGb > 0 && devMemGb <= 4)) {
+              autoLite = true;
+              autoReasonCode = "low_hw";
+              autoReasonLabel = "Auto-Lite · Kompakte Hardware";
             }
           } catch (_e) {}
         }
+        const isLitePerf = perfPref === "lite" ? true : (perfPref === "full" ? (devType === "tv") : autoLite);
+        const effReasonLabel = perfPref === "lite"
+          ? "Lite-Modus (Manuell aktiv)"
+          : (perfPref === "full" && devType !== "tv"
+              ? "Voll-Modus (Manuell aktiv)"
+              : autoReasonLabel);
         document.body.setAttribute("data-perf", isLitePerf ? "lite" : "full");
-        if (devType === "tv") {
+        document.body.setAttribute("data-perf-pref", perfPref);
+        document.body.setAttribute("data-perf-reason", perfPref === "auto" ? autoReasonCode : perfPref);
+        window.__tpPerfStatusLabel = effReasonLabel;
+        if (devType === "tv" || isLitePerf) {
           try {
             if (localStorage.getItem("tma_trailer_preview_enabled") === null) {
               trailerPreviewEnabled = false;
@@ -1757,6 +1800,29 @@
         if (b) b.textContent = devLabel;
         applyUiScaleToDom();
       }
+      function getTeleportPerfModePrefClient() {
+        try {
+          const v = String(localStorage.getItem("tma_perf_mode") || "auto").toLowerCase();
+          if (v === "lite" || v === "full" || v === "auto") return v;
+        } catch (_e) {}
+        return "auto";
+      }
+      function getTeleportPerfStatusLabelClient() {
+        return String(window.__tpPerfStatusLabel || (isTeleportLitePerfClient() ? "Lite-Modus aktiv" : "Voll-Modus aktiv"));
+      }
+      function setTeleportPerfModePrefClient(mode) {
+        const clean = (mode === "lite" || mode === "full") ? mode : "auto";
+        try { localStorage.setItem("tma_perf_mode", clean); } catch (_e) {}
+        detectClientDeviceAndAdapt();
+        if (typeof showHudToast === "function") {
+          const msg = clean === "lite"
+            ? "Lite-Modus aktiviert (schneller & akkuschonend)"
+            : (clean === "full"
+                ? "Voll-Modus aktiviert (Kino-Effekte)"
+                : ("Leistungsmodus: Automatisch (" + getTeleportPerfStatusLabelClient() + ")"));
+          showHudToast(msg);
+        }
+      }
       function isTeleportLitePerfClient() {
         return Boolean(
           document.body &&
@@ -1764,13 +1830,43 @@
         );
       }
       window.isTeleportLitePerfClient = isTeleportLitePerfClient;
+      window.getTeleportPerfModePrefClient = getTeleportPerfModePrefClient;
+      window.setTeleportPerfModePrefClient = setTeleportPerfModePrefClient;
+      window.getTeleportPerfStatusLabelClient = getTeleportPerfStatusLabelClient;
       detectClientDeviceAndAdapt();
-      if (!window.__tpReducedMotionListenerBound && typeof window.matchMedia === "function") {
+      if (!window.__tpReducedMotionListenerBound) {
         window.__tpReducedMotionListenerBound = true;
         try {
-          const rmMq = window.matchMedia("(prefers-reduced-motion: reduce)");
-          if (rmMq && typeof rmMq.addEventListener === "function") {
-            rmMq.addEventListener("change", detectClientDeviceAndAdapt);
+          if (typeof window.matchMedia === "function") {
+            const rmMq = window.matchMedia("(prefers-reduced-motion: reduce)");
+            if (rmMq && typeof rmMq.addEventListener === "function") {
+              rmMq.addEventListener("change", detectClientDeviceAndAdapt);
+            }
+          }
+        } catch (_e) {}
+        try {
+          const connObj = navigator.connection || navigator.mozConnection || navigator.webkitConnection || null;
+          if (connObj && typeof connObj.addEventListener === "function") {
+            connObj.addEventListener("change", detectClientDeviceAndAdapt);
+          }
+        } catch (_e) {}
+        try {
+          if (typeof navigator.getBattery === "function") {
+            navigator.getBattery().then((bat) => {
+              if (!bat) return;
+              const syncBatteryState = () => {
+                const nextLow = Boolean(!bat.charging && typeof bat.level === "number" && bat.level <= 0.20);
+                if (window.__tpBatteryLowDischarging !== nextLow) {
+                  window.__tpBatteryLowDischarging = nextLow;
+                  detectClientDeviceAndAdapt();
+                }
+              };
+              syncBatteryState();
+              if (typeof bat.addEventListener === "function") {
+                bat.addEventListener("levelchange", syncBatteryState);
+                bat.addEventListener("chargingchange", syncBatteryState);
+              }
+            }).catch(() => {});
           }
         } catch (_e) {}
       }
@@ -2617,7 +2713,11 @@
             } else if (curTab === "platforms") {
               subTitle = "Streaming-Anbieter";
               catActiveCount = pCount;
-              const isOnlyVipPlatHint = Boolean(s.onlyVipStreams);
+              const canShowVipSidebarHint = Boolean(
+                (typeof canDisplayVipGreenDotClient === "function" && canDisplayVipGreenDotClient()) ||
+                (typeof isCurrentUserVip === "function" && isCurrentUserVip())
+              );
+              const isOnlyVipPlatHint = Boolean(canShowVipSidebarHint && s.onlyVipStreams);
               const hasAnyTmdbSourceSb = Boolean(
                 (typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient()) ||
                 !state._v1OnlyDiscoverMode
@@ -2651,7 +2751,11 @@
             } else if (curTab === "studios") {
               subTitle = "Studios & Produktion";
               catActiveCount = stCount;
-              const isOnlyVipStudioHint = Boolean(s.onlyVipStreams);
+              const canShowVipStudioHint = Boolean(
+                (typeof canDisplayVipGreenDotClient === "function" && canDisplayVipGreenDotClient()) ||
+                (typeof isCurrentUserVip === "function" && isCurrentUserVip())
+              );
+              const isOnlyVipStudioHint = Boolean(canShowVipStudioHint && s.onlyVipStreams);
               const hasAnyTmdbSourceStudioSb = Boolean(
                 (typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient()) ||
                 !state._v1OnlyDiscoverMode
@@ -3966,20 +4070,27 @@
               '</div>';
             } else if (obCtx.activeDeviceCount === 0) {
               const hasSavedPskInAccount = Boolean(obCtx.krState && obCtx.krState.hasUserPsk);
-              accountOnboardingHtml = '<div class="tp-acc-card">' +
-                '<div class="tp-acc-card-head">' +
-                  '<div class="tp-acc-card-title">★ VIP-Zugang einrichten · Schritt 1 von 2</div>' +
-                  '<p class="tp-acc-card-desc">' + (hasSavedPskInAccount
-                    ? 'Einladungs-Schlüssel liegt lokal bereit — jetzt mit 1 Klick aktivieren.'
-                    : 'Füge deinen ★ VIP-Zugangscode bzw. Einladungslink ein oder kopple per 6-stelligem Code.') + '</p>' +
-                '</div>' +
-                '<div class="tp-acc-quick-grid">' +
-                  (hasSavedPskInAccount
-                    ? '<button type="button" class="btn green ui-inline" onclick="closeAccountModalClient(false);retryDeviceOnboardingBootstrapClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Jetzt aktivieren</span></button>'
-                    : '<button type="button" class="btn green ui-inline" onclick="switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>★ VIP-Code eingeben</span></button>') +
-                  '<button type="button" class="btn ui-inline" onclick="switchToOnboardingOption1CodeClient()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Per Code koppeln</span></button>' +
-                '</div>' +
-              '</div>';
+              const isVipOrInviteContext = Boolean(
+                u.isVip || u.isAdmin || u.isV1Session || hasSavedPskInAccount ||
+                (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ||
+                (typeof getPendingK3MagicInviteClient === "function" && getPendingK3MagicInviteClient())
+              );
+              if (isVipOrInviteContext) {
+                accountOnboardingHtml = '<div class="tp-acc-card">' +
+                  '<div class="tp-acc-card-head">' +
+                    '<div class="tp-acc-card-title">Zugang einrichten · Schritt 1 von 2</div>' +
+                    '<p class="tp-acc-card-desc">' + (hasSavedPskInAccount
+                      ? 'Einladungs-Schlüssel liegt lokal bereit — jetzt mit 1 Klick aktivieren.'
+                      : 'Füge deinen Zugangscode bzw. Einladungslink ein oder kopple per 6-stelligem Code.') + '</p>' +
+                  '</div>' +
+                  '<div class="tp-acc-quick-grid">' +
+                    (hasSavedPskInAccount
+                      ? '<button type="button" class="btn green ui-inline" onclick="closeAccountModalClient(false);retryDeviceOnboardingBootstrapClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Jetzt aktivieren</span></button>'
+                      : '<button type="button" class="btn green ui-inline" onclick="switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Code eingeben</span></button>') +
+                    '<button type="button" class="btn ui-inline" onclick="switchToOnboardingOption1CodeClient()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Per Code koppeln</span></button>' +
+                  '</div>' +
+                '</div>';
+              }
             } else {
               accountOnboardingHtml = '<div class="tp-acc-card">' +
                 '<div class="tp-acc-card-head">' +
@@ -4176,11 +4287,11 @@
               bodyHtml += '<div class="tp-acc-card">' +
                 '<div class="tp-acc-card-head">' +
                   '<div class="tp-acc-card-title">Schnell-Start im Browser</div>' +
-                  '<p class="tp-acc-card-desc">Verbinde dieses Gerät per 6-Ziffern-Code oder löse deinen VIP-Einladungslink direkt ein — ohne Telegram-Login.</p>' +
+                  '<p class="tp-acc-card-desc">Verbinde dieses Gerät per 6-Ziffern-Code oder löse deinen Einladungslink direkt ein — ohne Telegram-Login.</p>' +
                 '</div>' +
                 '<div class="tp-acc-quick-grid">' +
                   '<button type="button" class="btn green ui-inline tp-acc-primary-cta" onclick="openK3DirectOnboardingFromAccountClient(\\'live\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>6-Ziffern-Code</span></button>' +
-                  '<button type="button" class="btn blue ui-inline tp-acc-primary-cta" onclick="openK3DirectOnboardingFromAccountClient(\\'code\\')">' + uiIcoClient("key", "ui-ico-sm") + '<span>VIP-Link / Code</span></button>' +
+                  '<button type="button" class="btn blue ui-inline tp-acc-primary-cta" onclick="openK3DirectOnboardingFromAccountClient(\\'code\\')">' + uiIcoClient("key", "ui-ico-sm") + '<span>Einladung / Code</span></button>' +
                 '</div>' +
               '</div>';
             }

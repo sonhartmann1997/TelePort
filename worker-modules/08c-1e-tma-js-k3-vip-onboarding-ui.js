@@ -1680,12 +1680,12 @@
             "id": "tpK3AccessCodeInput",
             "type": initialMasked ? "password" : "text",
             "class": "tp-k3-code-input",
-            "placeholder": "★ VIP-Einladungslink, Zugangscode, Clubkarte oder TPR1-…",
+            "placeholder": "Einladungslink, Zugangscode, Clubkarte oder TPR1-…",
             "autocomplete": "off",
             "autocorrect": "off",
             "autocapitalize": "off",
             "spellcheck": "false",
-            "aria-label": "VIP-Einladungslink, Zugangscode oder Schlüssel"
+            "aria-label": "Einladungslink, Zugangscode oder Schlüssel"
           });
           inputEl.value = _tpK3OnboardingState.codeValue || "";
 
@@ -1852,7 +1852,7 @@
           const inputWrapEl = tpElClient("div", { "class": "tp-k3-input-wrap" }, [inputEl, eyeBtn]);
           const panelChildren = [
             tpElClient("p", { "class": "tp-k3-path-desc" }, [
-              "Füge deinen ★ VIP-Einladungslink, Zugangscode, deine Clubkarte oder dein TPR1-Backup ein — oder ziehe eine Schlüssel-Datei direkt hierher."
+              "Füge deinen Einladungslink, Zugangscode, deine Clubkarte oder dein TPR1-Backup ein — oder ziehe eine Schlüssel-Datei direkt hierher."
             ]),
             tpElClient("div", { "class": "tp-k3-code-row" }, [inputWrapEl]),
             tpElClient("div", { "class": "tp-k3-toolbar-row" }, toolbarChildren),

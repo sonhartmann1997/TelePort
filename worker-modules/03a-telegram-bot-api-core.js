@@ -8,7 +8,10 @@
     GLOBAL_MAX_PER_SEC: 25,            // Max 25 Nachrichten pro Sek. global über alle Chats (Telegram-Limit: 30/Sek.)
     GLOBAL_WINDOW_MS: 1000,
     RETRY_AFTER_BUFFER_MS: 1000,
-    MAX_RETRY_AFTER_SEC: 120           // Obergrenze gegen DoS/Fehl-Header (max. 120s pro Scope)
+    MAX_RETRY_AFTER_SEC: 120,          // Obergrenze gegen DoS/Fehl-Header (max. 120s pro Scope)
+    COPY_MESSAGES_API_MAX: 100,        // Telegram Bot API 7.0+ Hartlimit für copyMessages (1..100 IDs/Call)
+    COPY_MESSAGES_DM_SAFE_MAX: 50,     // Konservative Batch-Größe im 1:1-DM-Chat gegen plötzliche FloodWaits
+    COPY_MESSAGES_GROUP_SAFE_MAX: 18   // Gruppen-/Kanal-Limit: max. 18 Msgs/Batch (Telegram-Limit: 20/Min.)
   };
 
   const antiSpamState = {
@@ -313,19 +316,40 @@
     };
   }
 
-  function recordActualTelegramSendSlot(chatId) {
+  function getSafeCopyMessagesBatchCap(chatId) {
     const now = Date.now();
     pruneAntiSpamSlidingWindows(now);
     const key = String(chatId || "default").trim() || "default";
-    antiSpamState.globalTimestamps.push(now);
-    antiSpamState.chatLastSentMap.set(key, now);
-    const prevNext = antiSpamState.chatNextSlotMap.get(key) || 0;
-    if (prevNext < now + ANTI_SPAM_LIMITS.SINGLE_CHAT_MIN_INTERVAL_MS) {
-      antiSpamState.chatNextSlotMap.set(key, now + ANTI_SPAM_LIMITS.SINGLE_CHAT_MIN_INTERVAL_MS);
-    }
     if (isGroupOrChannelChatId(key)) {
       const gArr = antiSpamState.groupTimestampsMap.get(key) || [];
-      gArr.push(now);
+      const remaining = Math.max(0, ANTI_SPAM_LIMITS.GROUP_MAX_PER_MIN - gArr.length);
+      return Math.min(ANTI_SPAM_LIMITS.COPY_MESSAGES_GROUP_SAFE_MAX, remaining);
+    }
+    return Math.min(ANTI_SPAM_LIMITS.COPY_MESSAGES_API_MAX, ANTI_SPAM_LIMITS.COPY_MESSAGES_DM_SAFE_MAX);
+  }
+
+  function recordActualTelegramSendSlot(chatId, messageCount = 1) {
+    const now = Date.now();
+    pruneAntiSpamSlidingWindows(now);
+    const key = String(chatId || "default").trim() || "default";
+    const count = Math.max(1, Math.min(ANTI_SPAM_LIMITS.COPY_MESSAGES_API_MAX, Math.floor(Number(messageCount) || 1)));
+    const isGroup = isGroupOrChannelChatId(key);
+    for (let i = 0; i < count; i++) {
+      antiSpamState.globalTimestamps.push(now);
+    }
+    antiSpamState.chatLastSentMap.set(key, now);
+    const prevNext = antiSpamState.chatNextSlotMap.get(key) || 0;
+    const pacingIntervalMs = (isGroup && count > 1)
+      ? Math.max(ANTI_SPAM_LIMITS.SINGLE_CHAT_MIN_INTERVAL_MS, Math.min(8000, count * 450))
+      : ANTI_SPAM_LIMITS.SINGLE_CHAT_MIN_INTERVAL_MS;
+    if (prevNext < now + pacingIntervalMs) {
+      antiSpamState.chatNextSlotMap.set(key, now + pacingIntervalMs);
+    }
+    if (isGroup) {
+      const gArr = antiSpamState.groupTimestampsMap.get(key) || [];
+      for (let i = 0; i < count; i++) {
+        gArr.push(now);
+      }
       antiSpamState.groupTimestampsMap.set(key, gArr);
     }
   }
@@ -933,9 +957,11 @@
         const firstRef = parseTgExportRef(firstJob?.fileId, env, firstJob?.sourceBridgeChatId);
         const firstToken = getBotToken(env, firstJob?.customBotToken);
         const firstScopeKey = buildFloodWaitScopeKey(firstToken, firstJob?.chatId);
+        const safeCopyBatchCap = getSafeCopyMessagesBatchCap(firstJob?.chatId);
         if (
           firstRef &&
           firstToken &&
+          safeCopyBatchCap >= 2 &&
           !floodHitScopes.has(firstScopeKey) &&
           canBatchWithCopyMessages(firstJob) &&
           !String(firstJob.fileId || "").startsWith("sim_burst_")
@@ -943,7 +969,7 @@
           const group = [firstJob];
           const msgIds = [firstRef.messageId];
           let look = idx + 1;
-          while (look < dueJobs.length && group.length < 100) {
+          while (look < dueJobs.length && group.length < safeCopyBatchCap) {
             const nextJob = dueJobs[look];
             const nextRef = parseTgExportRef(nextJob?.fileId, env, nextJob?.sourceBridgeChatId);
             const nextToken = getBotToken(env, nextJob?.customBotToken);

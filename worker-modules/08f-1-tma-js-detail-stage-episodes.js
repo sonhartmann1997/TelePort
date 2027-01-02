@@ -586,10 +586,14 @@
         const canShowVipAlertBtnNow = Boolean(
           !hasVipStreams &&
           !isSeedOnly &&
-          !(state.authUser && (state.authUser.isGuestPass || state.authUser.is_guest)) &&
+          typeof canCurrentUserUseVipAlertsClient === "function" &&
+          canCurrentUserUseVipAlertsClient() &&
           typeof isVipWatchAlertActiveClient === "function"
         );
         const isVipAlertActiveNow = canShowVipAlertBtnNow && isVipWatchAlertActiveClient(type, d.id || id);
+        const vipAlertBellIconSvg = isVipAlertActiveNow
+          ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/><path d="m9.5 11.5 1.8 1.8 3.5-3.8"/></svg>'
+          : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>';
         const primaryActionButtonsHtml =
           '<button type="button" id="detailPrimaryPlayBtn" class="detail-btn-play-white act-btn-primary-pair" data-act-order="0" data-full-label="' + esc(primaryPlayBtnLabel) + '" data-short-label="' + esc(primaryPlayBtnShortLabel) + '"' + (hasVipStreams ? '' : (' data-trailer-status="' + detailTrailerStatusAttr + '"')) + ' onclick="' + primaryClickJs + '" title="' + primaryTrailerTitleAttr + '" aria-label="' + esc(primaryPlayBtnLabel) + '">' +
             primaryPlayBtnHtml +
@@ -597,7 +601,7 @@
           (hasVipStreams ? (
             '<button type="button" id="detailTrailerBtn" class="detail-btn-glass act-btn-primary-pair" data-act-order="1" data-trailer-status="' + detailTrailerStatusAttr + '" onclick="enterDetailForegroundTrailerModeClient(event)" title="' + secondaryTrailerTitleAttr + '" aria-label="Trailer"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg><span class="act-btn-label">Trailer</span></button>'
           ) : (canShowVipAlertBtnNow ? (
-            '<button type="button" id="detailVipAlertBtn" class="detail-btn-glass tp-vip-alert-btn act-btn-secondary' + (isVipAlertActiveNow ? ' is-alert-active' : '') + '" data-act-order="1" aria-pressed="' + (isVipAlertActiveNow ? 'true' : 'false') + '" aria-label="' + (isVipAlertActiveNow ? 'VIP-Benachrichtigung aktiv' : 'Benachrichtigen, sobald im VIP-Katalog') + '" title="' + (isVipAlertActiveNow ? 'Benachrichtigung aktiv — tippen zum Ausschalten' : 'Benachrichtigen, sobald dieser Titel im VIP-Katalog verfügbar ist') + '" onclick="toggleVipWatchAlertClient(\\'' + type + '\\',' + Number(d.id || id) + ',\\'' + escJs(d.title || '') + '\\',\\'' + escJs(d.year || '') + '\\')"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg><span class="act-btn-label">' + (isVipAlertActiveNow ? 'Benachrichtigung aktiv' : 'Benachrichtigen') + '</span></button>'
+            '<button type="button" id="detailVipAlertBtn" class="detail-btn-glass tp-vip-alert-btn act-btn-secondary' + (isVipAlertActiveNow ? ' is-alert-active' : '') + '" data-act-order="1" data-alert-state="' + (isVipAlertActiveNow ? 'active' : 'idle') + '" aria-pressed="' + (isVipAlertActiveNow ? 'true' : 'false') + '" aria-label="' + (isVipAlertActiveNow ? 'Benachrichtigung aktiv — tippen zum Ausschalten' : 'Benachrichtigen, sobald im VIP-Katalog verfügbar') + '" title="' + (isVipAlertActiveNow ? 'Benachrichtigung aktiv — tippen zum Ausschalten' : 'Benachrichtigen, sobald dieser Titel im VIP-Katalog verfügbar ist') + '" onclick="toggleVipWatchAlertClient(\\'' + type + '\\',' + Number(d.id || id) + ',\\'' + escJs(d.title || '') + '\\',\\'' + escJs(d.year || '') + '\\')">' + vipAlertBellIconSvg + '<span class="act-btn-label">' + (isVipAlertActiveNow ? 'Erinnerung aktiv' : 'Benachrichtigen') + '</span></button>'
           ) : '')) +
           '<button type="button" id="modalWishlistBtn" class="detail-btn-glass act-btn-secondary ' + (d.isSaved ? "saved" : "") + '" data-act-order="2" aria-pressed="' + (d.isSaved ? "true" : "false") + '" aria-label="' + (d.isSaved ? "Gespeichert" : "Speichern") + '" title="' + (d.isSaved ? "Aus Merkliste entfernen" : "In Merkliste speichern") + '" onclick="toggleWishlistItem(\\'' + type + '\\',' + Number(d.id) + ')">' +
             (d.isSaved
@@ -652,7 +656,7 @@
         const contentBodyInnerHtml = isSeedOnly
           ? (
               '<div style="padding:18px 4px;font-size:13px;color:var(--muted);display:flex;align-items:center;gap:8px">' +
-                '<span>Lade Besetzung, Streams & Empfehlungen...</span>' +
+                '<span>' + (vipAllowed ? 'Lade Besetzung, Streams &amp; Empfehlungen...' : 'Lade Besetzung &amp; Empfehlungen...') + '</span>' +
               '</div>' +
               similarSectionHtml
             )
@@ -979,8 +983,8 @@
                   '</div>' +
                 '</div>' +
                 '<div class="hero-bottom-bar">' +
-                  '<button type="button" id="detailScrollDownHintBtn" tabindex="-1" class="hero-scroll-down-hint" onclick="scrollToDetailBelowFoldClient(event)" title="Nach unten zu Streams, Cast & Empfehlungen wechseln" aria-label="Nach unten zu Streams, Cast & Empfehlungen wechseln">' +
-                    '<span class="hero-scroll-down-label">' + (type === "s" ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg>Staffeln, Cast & Infos' : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Streams, Cast & Infos') + '</span>' +
+                  '<button type="button" id="detailScrollDownHintBtn" tabindex="-1" class="hero-scroll-down-hint" onclick="scrollToDetailBelowFoldClient(event)" title="' + (vipAllowed ? 'Nach unten zu Streams, Cast &amp; Empfehlungen wechseln' : 'Nach unten zu Cast &amp; Empfehlungen wechseln') + '" aria-label="' + (vipAllowed ? 'Nach unten zu Streams, Cast &amp; Empfehlungen wechseln' : 'Nach unten zu Cast &amp; Empfehlungen wechseln') + '">' +
+                    '<span class="hero-scroll-down-label">' + (type === "s" ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg>Staffeln, Cast &amp; Infos' : (vipAllowed ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Streams, Cast &amp; Infos' : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>Cast &amp; Infos')) + '</span>' +
                     '<svg class="hero-scroll-down-chevron" viewBox="0 0 24 13" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
                       '<path d="M2.5 2.25L12 10.75L21.5 2.25" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>' +
                     '</svg>' +
@@ -1960,9 +1964,7 @@
           ? d.allStreamFiles
           : (Array.isArray(d.files) ? d.files : []);
         if (!vipAllowed && !isAdminUser) {
-          return '<div class="panel-box" style="margin:6px 0;text-align:center;color:var(--muted);font-size:12.5px">' +
-            '<span class="ui-inline">' + uiIcoClient("lock", "ui-ico-sm") + 'Die detaillierte Versions- &amp; Schnittfassungs-Übersicht ist exklusiv für freigeschaltete <b>VIP-Mitglieder</b> und Administratoren verfügbar.</span>' +
-          '</div>';
+          return "";
         }
         if (allFiles.length === 0) {
           return '<div class="panel-box" style="margin:6px 0;text-align:center;color:var(--muted);font-size:12.5px">' +

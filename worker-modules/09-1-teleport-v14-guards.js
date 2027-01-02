@@ -424,6 +424,11 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         `CREATE INDEX IF NOT EXISTS idx_guest_passes_created ON guest_passes (created_at DESC)`,
       ],
       [
+        "idx_guest_passes_owner_created",
+        "guest_passes",
+        `CREATE INDEX IF NOT EXISTS idx_guest_passes_owner_created ON guest_passes (owner_user_hash, created_at DESC)`,
+      ],
+      [
         "idx_media_wishes_status_created",
         "media_wishes",
         `CREATE INDEX IF NOT EXISTS idx_media_wishes_status_created ON media_wishes (status, created_at DESC)`,
@@ -432,6 +437,11 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         "idx_media_wishes_created",
         "media_wishes",
         `CREATE INDEX IF NOT EXISTS idx_media_wishes_created ON media_wishes (created_at DESC)`,
+      ],
+      [
+        "idx_media_wishes_user_status",
+        "media_wishes",
+        `CREATE INDEX IF NOT EXISTS idx_media_wishes_user_status ON media_wishes (user_hash, status)`,
       ],
       [
         "vip_watch_alerts",
@@ -463,6 +473,31 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         `CREATE INDEX IF NOT EXISTS idx_vip_watch_alerts_due ON vip_watch_alerts (status, notify_bot, bot_notified_at, next_attempt_at, available_at)`,
       ],
       [
+        "idx_vip_watch_alerts_user_status",
+        "vip_watch_alerts",
+        `CREATE INDEX IF NOT EXISTS idx_vip_watch_alerts_user_status ON vip_watch_alerts (user_hash, status, available_at DESC, created_at DESC)`,
+      ],
+      [
+        "idx_storage_channels_role_active",
+        "storage_channels",
+        `CREATE INDEX IF NOT EXISTS idx_storage_channels_role_active ON storage_channels (role, is_active, health_status, fail_count ASC, created_at ASC)`,
+      ],
+      [
+        "idx_delivery_bots_active_zone",
+        "delivery_bots",
+        `CREATE INDEX IF NOT EXISTS idx_delivery_bots_active_zone ON delivery_bots (is_active, zone, flood_until)`,
+      ],
+      [
+        "idx_users_custom_username_lower",
+        "users",
+        `CREATE INDEX IF NOT EXISTS idx_users_custom_username_lower ON users (LOWER(custom_username))`,
+      ],
+      [
+        "idx_episode_files_series_fid",
+        "episode_files",
+        `CREATE INDEX IF NOT EXISTS idx_episode_files_series_fid ON episode_files (series_id, telegram_file_id)`,
+      ],
+      [
         "idx_ingest_inbox_status_created",
         "channel_ingest_inbox",
         `CREATE INDEX IF NOT EXISTS idx_ingest_inbox_status_created ON channel_ingest_inbox (status, chat_id, created_at)`,
@@ -480,10 +515,12 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
     ];
 
     const missingCreateStmts = [];
+    const plannedObjects = new Set(existingObjects);
     for (const [objName, requiredTable, sql] of createTableDefs) {
-      if (existingObjects.has(objName)) continue;
-      if (requiredTable && !existingObjects.has(requiredTable)) continue;
+      if (plannedObjects.has(objName)) continue;
+      if (requiredTable && !plannedObjects.has(requiredTable)) continue;
       missingCreateStmts.push(rawDb.prepare(sql));
+      plannedObjects.add(objName);
     }
     if (missingCreateStmts.length > 0) {
       if (typeof rawDb.batch === "function") {
@@ -768,16 +805,33 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
           .run();
       } catch {}
     }
-    try {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      await rawDb
-        .prepare("CREATE INDEX IF NOT EXISTS idx_referral_invites_sponsor ON referral_invites (sponsor_user_hash, status, created_at_ms DESC)")
-        .run();
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      await rawDb
-        .prepare("CREATE INDEX IF NOT EXISTS idx_allowed_users_invited_by ON allowed_users (invited_by_user_hash)")
-        .run();
-    } catch {}
+    const missingRefIndexStmts = [];
+    if (!existingObjects.has("idx_referral_invites_sponsor")) {
+      missingRefIndexStmts.push(
+        rawDb.prepare(
+          "CREATE INDEX IF NOT EXISTS idx_referral_invites_sponsor ON referral_invites (sponsor_user_hash, status, created_at_ms DESC)"
+        )
+      );
+    }
+    if (existingObjects.has("allowed_users") && !existingObjects.has("idx_allowed_users_invited_by")) {
+      missingRefIndexStmts.push(
+        rawDb.prepare(
+          "CREATE INDEX IF NOT EXISTS idx_allowed_users_invited_by ON allowed_users (invited_by_user_hash)"
+        )
+      );
+    }
+    if (missingRefIndexStmts.length > 0) {
+      try {
+        if (typeof rawDb.batch === "function") {
+          await tpV1RunD1BatchWithRetry(rawDb, missingRefIndexStmts);
+        } else {
+          for (const stmt of missingRefIndexStmts) {
+            if (typeof countD1Subrequest === "function") countD1Subrequest();
+            await stmt.run();
+          }
+        }
+      } catch {}
+    }
 
     if (existingObjects.has("schema_migrations")) {
       try {
@@ -4093,13 +4147,21 @@ async function tpV14HandlePairingLookup(request, url, env) {
       403
     );
   }
+  const now = Date.now();
   if (typeof countD1Subrequest === "function") countD1Subrequest();
-  const phoneDevice = await rawDb
-    .prepare(
-      "SELECT device_id, device_pubkey_b64u FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL LIMIT 1"
-    )
-    .bind(caller.user_hash, phoneDeviceId)
-    .first();
+  const [phoneDevLookupRes, sessionLookupRes] = await rawDb.batch([
+    rawDb
+      .prepare(
+        "SELECT device_id, device_pubkey_b64u FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL LIMIT 1"
+      )
+      .bind(caller.user_hash, phoneDeviceId),
+    rawDb
+      .prepare(
+        "SELECT device_id, device_name, platform, device_pubkey_b64u, device_enc_pub_key, enc_key_sig_b64u, user_hash, status, attempts, expires_at FROM pairing_sessions WHERE pairing_code = ?1 LIMIT 1"
+      )
+      .bind(pairingCode),
+  ]);
+  const phoneDevice = phoneDevLookupRes?.results?.[0] || null;
   if (!phoneDevice) {
     return tpV1JsonResponse(
       request,
@@ -4109,13 +4171,7 @@ async function tpV14HandlePairingLookup(request, url, env) {
       403
     );
   }
-
-  const now = Date.now();
-  if (typeof countD1Subrequest === "function") countD1Subrequest();
-  const session = await rawDb
-    .prepare("SELECT * FROM pairing_sessions WHERE pairing_code = ?1")
-    .bind(pairingCode)
-    .first();
+  const session = sessionLookupRes?.results?.[0] || null;
 
   if (!session || Number(session.expires_at || 0) < now || session.status === "expired") {
     return tpV1JsonResponse(
@@ -4379,7 +4435,11 @@ async function tpV14HandlePairingCommit(request, url, env) {
   const now = Date.now();
   if (typeof countD1Subrequest === "function") countD1Subrequest();
   const [sessionRes, phoneDevRes] = await rawDb.batch([
-    rawDb.prepare("SELECT * FROM pairing_sessions WHERE pairing_code = ?1").bind(pairingCode),
+    rawDb
+      .prepare(
+        "SELECT device_id, device_name, platform, device_pubkey_b64u, device_enc_pub_key, enc_key_sig_b64u, phone_device_id, user_hash, status, expires_at FROM pairing_sessions WHERE pairing_code = ?1 LIMIT 1"
+      )
+      .bind(pairingCode),
     rawDb
       .prepare(
         "SELECT device_id, device_pubkey_b64u FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL LIMIT 1"

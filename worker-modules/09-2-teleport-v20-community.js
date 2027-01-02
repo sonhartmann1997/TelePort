@@ -1437,21 +1437,6 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     const wantBot = body?.notify_bot === true || body?.notify_bot === 1;
     const wantApp = body?.notify_app !== false && body?.notify_app !== 0;
 
-    // Check if title is already present in media_catalog
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const inCatalog = await rawDb
-      .prepare("SELECT 1 AS ok FROM media_catalog WHERE media_id = ?1 AND is_deleted = 0 LIMIT 1")
-      .bind(mediaId)
-      .first();
-    if (inCatalog) {
-      return tpV1JsonResponse(request, url, env, {
-        ok: true,
-        media_id: mediaId,
-        active: false,
-        already_available: true,
-      });
-    }
-
     // Cryptographically verify Telegram chat_id ONLY via signed initData matching caller.user_hash
     // (or reuse existing encrypted bot_chat_id_enc for the same caller.user_hash) — NEVER trust raw client chat_id!
     let botChatIdEnc = "";
@@ -1479,18 +1464,47 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
           }
         } catch {}
       }
-      if (!effectiveNotifyBot) {
-        if (typeof countD1Subrequest === "function") countD1Subrequest();
-        const prevChatRow = await rawDb
+    }
+
+    // Alle unabhängigen Lese-Checks in einem einzigen D1-Batch (1 Round-Trip statt bis zu 4)
+    const needPrevBotChat = wantBot && !effectiveNotifyBot;
+    const preReadStmts = [
+      rawDb
+        .prepare("SELECT 1 AS ok FROM media_catalog WHERE media_id = ?1 AND is_deleted = 0 LIMIT 1")
+        .bind(mediaId),
+      rawDb
+        .prepare("SELECT status FROM vip_watch_alerts WHERE user_hash = ?1 AND media_id = ?2 LIMIT 1")
+        .bind(caller.user_hash, mediaId),
+      rawDb
+        .prepare("SELECT COUNT(1) AS cnt FROM vip_watch_alerts WHERE user_hash = ?1 AND status = 'watching'")
+        .bind(caller.user_hash),
+    ];
+    if (needPrevBotChat) {
+      preReadStmts.push(
+        rawDb
           .prepare(
             "SELECT bot_chat_id_enc FROM vip_watch_alerts WHERE user_hash = ?1 AND bot_chat_id_enc != '' LIMIT 1"
           )
           .bind(caller.user_hash)
-          .first();
-        if (prevChatRow?.bot_chat_id_enc && String(prevChatRow.bot_chat_id_enc).startsWith("d1enc:v1:")) {
-          botChatIdEnc = String(prevChatRow.bot_chat_id_enc);
-          effectiveNotifyBot = 1;
-        }
+      );
+    }
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const preReadRes = await rawDb.batch(preReadStmts);
+    const inCatalog = preReadRes?.[0]?.results?.[0] || null;
+    if (inCatalog) {
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        media_id: mediaId,
+        active: false,
+        already_available: true,
+      });
+    }
+
+    if (needPrevBotChat) {
+      const prevChatRow = preReadRes?.[3]?.results?.[0] || null;
+      if (prevChatRow?.bot_chat_id_enc && String(prevChatRow.bot_chat_id_enc).startsWith("d1enc:v1:")) {
+        botChatIdEnc = String(prevChatRow.bot_chat_id_enc);
+        effectiveNotifyBot = 1;
       }
     }
 
@@ -1504,17 +1518,9 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
       );
     }
 
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const existingRow = await rawDb
-      .prepare("SELECT status FROM vip_watch_alerts WHERE user_hash = ?1 AND media_id = ?2 LIMIT 1")
-      .bind(caller.user_hash, mediaId)
-      .first();
+    const existingRow = preReadRes?.[1]?.results?.[0] || null;
     if (!existingRow || existingRow.status !== "watching") {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      const cntRow = await rawDb
-        .prepare("SELECT COUNT(1) AS cnt FROM vip_watch_alerts WHERE user_hash = ?1 AND status = 'watching'")
-        .bind(caller.user_hash)
-        .first();
+      const cntRow = preReadRes?.[2]?.results?.[0] || null;
       if (Number(cntRow?.cnt || 0) >= TP_V20_MAX_ACTIVE_ALERTS_PER_USER) {
         return tpV1JsonResponse(
           request,

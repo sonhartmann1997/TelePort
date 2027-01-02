@@ -173,8 +173,21 @@
       // Intelligenter Lauftext (Marquee) für überlange Kartentitel, Folgennamen & Modal-Titel bei Hover, Fokus oder Auswahl
       const prewarmedDetailKeysInFlightSet = new Set();
 
+      const _tpPrewarmedBackdropUrlsSet = new Set();
+      function isDetailPrewarmAllowedClient() {
+        try {
+          if (typeof window.isTeleportLitePerfClient === "function" && window.isTeleportLitePerfClient()) return false;
+          if (typeof isTeleportTvDeviceClient === "function" && isTeleportTvDeviceClient()) return false;
+          if (document.body && (document.body.getAttribute("data-perf") === "lite" || document.body.getAttribute("data-device") === "tv")) return false;
+          const conn = navigator && (navigator.connection || navigator.mozConnection || navigator.webkitConnection);
+          if (conn && (conn.saveData || /^(slow-2g|2g|3g)$/i.test(String(conn.effectiveType || "")))) return false;
+        } catch (_e) {}
+        return true;
+      }
+
       function prewarmItemDetailsClient(typeCode, id) {
         if (!id || typeof apiFetchJson !== "function") return;
+        if (!isDetailPrewarmAllowedClient()) return;
         if (typeof backupImportJob !== "undefined" && backupImportJob && backupImportJob.running) return;
         if (
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
@@ -198,14 +211,64 @@
         prewarmedDetailKeysInFlightSet.add(cacheKey);
         fetchMediaDetailsDedupClient(tc, id)
           .then((d) => {
-            if (d && d.ok !== false && d.logo_path && typeof preloadClearLogoBitmapClient === "function") {
+            if (!d || d.ok === false) return;
+            if (d.logo_path && typeof preloadClearLogoBitmapClient === "function") {
               preloadClearLogoBitmapClient(d.logo_path);
+            }
+            if (d.backdrop_path && _tpPrewarmedBackdropUrlsSet.size < 16 && typeof resolveTmdbImageUrl === "function") {
+              const bdUrl = resolveTmdbImageUrl(d.backdrop_path, "w780");
+              if (bdUrl && bdUrl.startsWith("http") && !_tpPrewarmedBackdropUrlsSet.has(bdUrl)) {
+                _tpPrewarmedBackdropUrlsSet.add(bdUrl);
+                try {
+                  const img = new Image();
+                  img.referrerPolicy = "no-referrer";
+                  img.decoding = "async";
+                  img.src = bdUrl;
+                } catch (_imgErr) {}
+              }
             }
           })
           .catch(() => {})
           .finally(() => {
             prewarmedDetailKeysInFlightSet.delete(cacheKey);
           });
+      }
+      window.prewarmItemDetailsClient = prewarmItemDetailsClient;
+
+      if (typeof document !== "undefined" && !window.__tpCardHoverPrewarmBound) {
+        window.__tpCardHoverPrewarmBound = true;
+        let _hoverPrewarmTimer = null;
+        let _hoverPrewarmCard = null;
+        document.addEventListener("pointerover", (ev) => {
+          if (!ev || ev.pointerType !== "mouse") return;
+          if (!isDetailPrewarmAllowedClient()) return;
+          const card = ev.target && ev.target.closest ? ev.target.closest(".card[data-card-id], .detail-sim-card[data-cover-id]") : null;
+          if (!card || card === _hoverPrewarmCard) return;
+          _hoverPrewarmCard = card;
+          if (_hoverPrewarmTimer) {
+            clearTimeout(_hoverPrewarmTimer);
+            _hoverPrewarmTimer = null;
+          }
+          const rawId = Number(card.getAttribute("data-card-id") || card.getAttribute("data-cover-id") || 0);
+          const rawType = card.getAttribute("data-card-type") || card.getAttribute("data-cover-type") || "m";
+          if (!Number.isFinite(rawId) || rawId <= 0) return;
+          _hoverPrewarmTimer = setTimeout(() => {
+            _hoverPrewarmTimer = null;
+            if (_hoverPrewarmCard === card && document.body && document.body.contains(card)) {
+              prewarmItemDetailsClient(rawType === "s" ? "s" : "m", rawId);
+            }
+          }, 180);
+        }, { passive: true });
+        document.addEventListener("pointerout", (ev) => {
+          if (!_hoverPrewarmCard || !ev || ev.pointerType !== "mouse") return;
+          const rel = ev.relatedTarget;
+          if (rel && _hoverPrewarmCard.contains(rel)) return;
+          _hoverPrewarmCard = null;
+          if (_hoverPrewarmTimer) {
+            clearTimeout(_hoverPrewarmTimer);
+            _hoverPrewarmTimer = null;
+          }
+        }, { passive: true });
       }
 
       function activateCardTitleMarquee(card) {
@@ -880,10 +943,13 @@
           if (prioritizedPool.length <= 6) {
             state.heroSlides = prioritizedPool.slice(0, 6);
           } else {
-            const pool = prioritizedPool.slice(0, isVipDiscoverHero ? 10 : 14);
+            const pool = prioritizedPool.slice(0, isVipDiscoverHero ? 16 : 24);
             const picked = [];
+            const rngInt = typeof tpCryptoRandomIntClient === "function"
+              ? tpCryptoRandomIntClient
+              : (n) => Math.floor(Math.random() * n);
             while (picked.length < 6 && pool.length > 0) {
-              const idx = Math.floor(Math.random() * pool.length);
+              const idx = rngInt(pool.length);
               picked.push(pool.splice(idx, 1)[0]);
             }
             state.heroSlides = picked;
@@ -3276,7 +3342,19 @@
         syncWatchedVipAlertsToNativeAndroidClient(clean);
       }
 
+      const _tpVipAlertBusyMap = new Set();
+
+      function canCurrentUserUseVipAlertsClient() {
+        if (state.authUser && (state.authUser.isGuestPass || state.authUser.is_guest)) return false;
+        if (typeof isCurrentUserVip === "function") {
+          return Boolean(isCurrentUserVip());
+        }
+        return Boolean(state.authUser && (state.authUser.isVip || state.authUser.isAdmin));
+      }
+      window.canCurrentUserUseVipAlertsClient = canCurrentUserUseVipAlertsClient;
+
       function isVipWatchAlertActiveClient(type, id) {
+        if (!canCurrentUserUseVipAlertsClient()) return false;
         const mid = normalizeVipAlertMediaIdClient(type, id);
         if (!mid) return false;
         const entry = getVipWatchAlertsMapClient()[mid];
@@ -3286,6 +3364,10 @@
       function syncWatchedVipAlertsToNativeAndroidClient(mapObj) {
         try {
           if (!window.TelePortNative || typeof window.TelePortNative.syncWatchedVipAlerts !== "function") return;
+          if (!canCurrentUserUseVipAlertsClient()) {
+            window.TelePortNative.syncWatchedVipAlerts("[]");
+            return;
+          }
           const entries = Object.values(mapObj || {})
             .filter(it => it && it.mediaId && it.status !== "notified" && it.status !== "dismissed")
             .slice(0, 100)
@@ -3319,110 +3401,168 @@
       }
 
       function canUseVipWatchAlertsApiClient() {
-        if (state.authUser && (state.authUser.isGuestPass || state.authUser.is_guest)) return false;
+        if (!canCurrentUserUseVipAlertsClient()) return false;
         if (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) return false;
         const headers = buildVipWatchAlertsAuthHeadersClient();
         return Boolean(headers["X-Teleport-Session"] || headers["X-Telegram-Init-Data"]);
       }
 
-      function updateDetailVipAlertBtnDomClient(isActive) {
+      function createVipAlertBellSvgNodeClient(isActive, sizePx) {
+        const ns = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(ns, "svg");
+        const sz = String(Number(sizePx || 16));
+        svg.setAttribute("viewBox", "0 0 24 24");
+        svg.setAttribute("width", sz);
+        svg.setAttribute("height", sz);
+        svg.setAttribute("fill", "none");
+        svg.setAttribute("stroke", "currentColor");
+        svg.setAttribute("stroke-width", "2");
+        svg.setAttribute("stroke-linecap", "round");
+        svg.setAttribute("stroke-linejoin", "round");
+        svg.setAttribute("aria-hidden", "true");
+        const p1 = document.createElementNS(ns, "path");
+        p1.setAttribute("d", "M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9");
+        const p2 = document.createElementNS(ns, "path");
+        p2.setAttribute("d", "M10.3 21a1.94 1.94 0 0 0 3.4 0");
+        svg.appendChild(p1);
+        svg.appendChild(p2);
+        if (isActive) {
+          const p3 = document.createElementNS(ns, "path");
+          p3.setAttribute("d", "M9.5 11.5l1.7 1.7 3.5-3.6");
+          svg.appendChild(p3);
+        }
+        return svg;
+      }
+
+      function updateDetailVipAlertBtnDomClient(isActive, opts) {
         const btn = document.getElementById("detailVipAlertBtn");
         if (!btn) return;
+        const loading = Boolean(opts && opts.loading);
         btn.classList.toggle("is-alert-active", Boolean(isActive));
+        btn.classList.toggle("is-alert-loading", loading);
+        btn.disabled = loading;
+        btn.setAttribute("data-alert-state", loading ? "loading" : (isActive ? "active" : "idle"));
         btn.setAttribute("aria-pressed", isActive ? "true" : "false");
-        btn.setAttribute("aria-label", isActive ? "VIP-Benachrichtigung aktiv" : "Benachrichtigen, sobald im VIP-Katalog");
+        btn.setAttribute("aria-label", isActive ? "VIP-Erinnerung aktiv" : "Benachrichtigen, sobald im VIP-Katalog");
         btn.title = isActive
-          ? "Benachrichtigung aktiv — tippen zum Ausschalten"
+          ? "Erinnerung aktiv — tippen zum Ausschalten"
           : "Benachrichtigen, sobald dieser Titel im VIP-Katalog verfügbar ist";
+        const curSvg = btn.querySelector("svg");
+        const nextSvg = createVipAlertBellSvgNodeClient(Boolean(isActive), 16);
+        if (curSvg && curSvg.parentNode) {
+          curSvg.parentNode.replaceChild(nextSvg, curSvg);
+        }
         const lbl = btn.querySelector(".act-btn-label");
-        if (lbl) lbl.textContent = isActive ? "Benachrichtigung aktiv" : "Benachrichtigen";
+        if (lbl) lbl.textContent = isActive ? "Erinnerung aktiv" : "Benachrichtigen";
       }
 
       async function toggleVipWatchAlertClient(type, id, metaTitle, metaYear) {
-        if (state.authUser && (state.authUser.isGuestPass || state.authUser.is_guest)) {
-          if (typeof showHudToast === "function") showHudToast("🔒 Mit Gastpass nicht verfügbar.");
-          return;
-        }
+        if (!canCurrentUserUseVipAlertsClient()) return;
         const mid = normalizeVipAlertMediaIdClient(type, id);
-        if (!mid) return;
-        const map = getVipWatchAlertsMapClient();
-        const currentlyActive = Boolean(map[mid] && map[mid].status !== "notified" && map[mid].status !== "dismissed");
+        if (!mid || _tpVipAlertBusyMap.has(mid)) return;
+        _tpVipAlertBusyMap.add(mid);
+        const prevMap = getVipWatchAlertsMapClient();
+        const prevEntry = prevMap[mid] ? Object.assign({}, prevMap[mid]) : null;
+        const map = Object.assign({}, prevMap);
+        const currentlyActive = Boolean(prevEntry && prevEntry.status !== "notified" && prevEntry.status !== "dismissed");
         const nextActive = !currentlyActive;
 
-        if (nextActive) {
-          map[mid] = {
-            mediaId: mid,
-            typeCode: type === "s" ? "s" : "m",
-            tmdbId: Number(id),
-            title: String(metaTitle || state.activeDetails?.title || "Titel").trim().slice(0, 120),
-            year: String(metaYear || state.activeDetails?.year || "").trim().slice(0, 8),
-            status: "watching",
-            createdAt: Date.now(),
-            notifiedAt: 0
-          };
-          // Native Benachrichtigungs-Berechtigung direkt im Klick-Kontext anfragen (Android oder installierte PWA)
-          try {
-            if (window.TelePortNative && typeof window.TelePortNative.requestNotificationPermission === "function") {
-              window.TelePortNative.requestNotificationPermission();
-            } else if ("Notification" in window && Notification.permission === "default" && typeof Notification.requestPermission === "function") {
-              Notification.requestPermission().catch(() => {});
-            }
-          } catch (_permErr) {}
-        } else {
-          delete map[mid];
-        }
-
-        saveVipWatchAlertsMapClient(map);
-        updateDetailVipAlertBtnDomClient(nextActive);
-        triggerTmaHapticClient("selection");
-
-        let serverBotLinked = false;
-        let serverAlreadyAvailable = false;
-        if (canUseVipWatchAlertsApiClient()) {
-          try {
-            const headers = buildVipWatchAlertsAuthHeadersClient();
-            const hasTgInitData = Boolean(headers["X-Telegram-Init-Data"]);
-            const resp = await fetch("/api/v1/alerts", {
-              method: "POST",
-              headers,
-              body: JSON.stringify(
-                nextActive
-                  ? {
-                      action: "subscribe",
-                      media_id: mid,
-                      type_code: type === "s" ? "s" : "m",
-                      tmdb_id: Number(id),
-                      notify_app: true,
-                      notify_bot: hasTgInitData
-                    }
-                  : { action: "unsubscribe", media_id: mid }
-              )
-            });
-            const data = await resp.json().catch(() => null);
-            if (data && data.ok) {
-              setVipAlertsEtagClient("");
-              serverBotLinked = Boolean(data.notify_bot);
-              serverAlreadyAvailable = Boolean(data.already_available);
-              if (serverAlreadyAvailable) {
-                delete map[mid];
-                saveVipWatchAlertsMapClient(map);
-                updateDetailVipAlertBtnDomClient(false);
+        try {
+          if (nextActive) {
+            map[mid] = {
+              mediaId: mid,
+              typeCode: type === "s" ? "s" : "m",
+              tmdbId: Number(id),
+              title: String(metaTitle || state.activeDetails?.title || "Titel").trim().slice(0, 120),
+              year: String(metaYear || state.activeDetails?.year || "").trim().slice(0, 8),
+              status: "watching",
+              createdAt: Date.now(),
+              notifiedAt: 0
+            };
+            // Native Benachrichtigungs-Berechtigung direkt im Klick-Kontext anfragen (Android oder installierte PWA)
+            try {
+              if (window.TelePortNative && typeof window.TelePortNative.requestNotificationPermission === "function") {
+                window.TelePortNative.requestNotificationPermission();
+              } else if ("Notification" in window && Notification.permission === "default" && typeof Notification.requestPermission === "function") {
+                Notification.requestPermission().catch(() => {});
               }
-            }
-          } catch (_apiErr) {}
-        }
-
-        if (typeof showHudToast === "function") {
-          if (serverAlreadyAvailable) {
-            showHudToast("🎉 Dieser Titel ist bereits im VIP-Katalog verfügbar!");
-          } else if (nextActive) {
-            showHudToast(
-              serverBotLinked
-                ? "🔔 Aktiv! Du wirst im Bot & in der App benachrichtigt, sobald der Titel im VIP-Katalog ist."
-                : "🔔 Aktiv! Du wirst in der App benachrichtigt, sobald der Titel im VIP-Katalog ist."
-            );
+            } catch (_permErr) {}
           } else {
-            showHudToast("🔕 VIP-Benachrichtigung deaktiviert.");
+            delete map[mid];
+          }
+
+          saveVipWatchAlertsMapClient(map);
+          updateDetailVipAlertBtnDomClient(nextActive, { loading: canUseVipWatchAlertsApiClient() });
+          triggerTmaHapticClient("selection");
+
+          let serverBotLinked = false;
+          let serverAlreadyAvailable = false;
+          let serverRejected = false;
+          if (canUseVipWatchAlertsApiClient()) {
+            try {
+              const headers = buildVipWatchAlertsAuthHeadersClient();
+              const hasTgInitData = Boolean(headers["X-Telegram-Init-Data"]);
+              const resp = await fetch("/api/v1/alerts", {
+                method: "POST",
+                headers,
+                body: JSON.stringify(
+                  nextActive
+                    ? {
+                        action: "subscribe",
+                        media_id: mid,
+                        type_code: type === "s" ? "s" : "m",
+                        tmdb_id: Number(id),
+                        notify_app: true,
+                        notify_bot: hasTgInitData
+                      }
+                    : { action: "unsubscribe", media_id: mid }
+                )
+              });
+              if (resp.status === 401 || resp.status === 403) {
+                serverRejected = true;
+                if (prevEntry) map[mid] = prevEntry;
+                else delete map[mid];
+                saveVipWatchAlertsMapClient(map);
+                updateDetailVipAlertBtnDomClient(currentlyActive, { loading: false });
+              } else {
+                const data = await resp.json().catch(() => null);
+                if (data && data.ok) {
+                  setVipAlertsEtagClient("");
+                  serverBotLinked = Boolean(data.notify_bot);
+                  serverAlreadyAvailable = Boolean(data.already_available);
+                  if (serverAlreadyAvailable) {
+                    delete map[mid];
+                    saveVipWatchAlertsMapClient(map);
+                    updateDetailVipAlertBtnDomClient(false, { loading: false });
+                  }
+                }
+              }
+            } catch (_apiErr) {}
+          }
+
+          if (!serverRejected && !serverAlreadyAvailable) {
+            updateDetailVipAlertBtnDomClient(nextActive, { loading: false });
+          }
+
+          if (typeof showHudToast === "function" && !serverRejected) {
+            if (serverAlreadyAvailable) {
+              showHudToast("Dieser Titel ist bereits im VIP-Katalog verfügbar.");
+            } else if (nextActive) {
+              showHudToast(
+                serverBotLinked
+                  ? "Erinnerung aktiv — du wirst im Bot & in der App benachrichtigt."
+                  : "Erinnerung aktiv — du wirst in der App benachrichtigt."
+              );
+            } else {
+              showHudToast("VIP-Erinnerung deaktiviert.");
+            }
+          }
+        } finally {
+          _tpVipAlertBusyMap.delete(mid);
+          const btnEl = document.getElementById("detailVipAlertBtn");
+          if (btnEl) {
+            btnEl.disabled = false;
+            btnEl.classList.remove("is-alert-loading");
           }
         }
       }
@@ -3455,9 +3595,11 @@
       }
 
       function dispatchOsVipAvailableNotificationClient(item) {
+        if (!canCurrentUserUseVipAlertsClient()) return;
         if (!item || !item.mediaId) return;
         const titleTxt = item.title ? String(item.title) : (item.typeCode === "s" ? "Serie #" + item.tmdbId : "Film #" + item.tmdbId);
-        const bodyTxt = "„" + titleTxt + "“ ist jetzt im VIP-Katalog verfügbar!";
+        const qualSuffix = item.quality ? (" (" + String(item.quality) + ")") : "";
+        const bodyTxt = "„" + titleTxt + "“" + qualSuffix + " ist jetzt im VIP-Katalog verfügbar!";
         try {
           if (window.TelePortNative && typeof window.TelePortNative.showVipAvailableNotification === "function") {
             window.TelePortNative.showVipAvailableNotification(
@@ -3501,26 +3643,58 @@
         } catch (_webNotifErr) {}
       }
 
+      function removeVipAvailableBannerClient() {
+        const existing = document.getElementById("tpVipAvailableBanner");
+        if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+      }
+
       function renderVipAvailableBannerClient(readyItems) {
+        if (!canCurrentUserUseVipAlertsClient()) {
+          removeVipAvailableBannerClient();
+          return;
+        }
         if (!Array.isArray(readyItems) || readyItems.length === 0) return;
         const first = readyItems[0];
         const allIds = readyItems.map(x => x.mediaId);
-        const existing = document.getElementById("tpVipAvailableBanner");
-        if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+        removeVipAvailableBannerClient();
 
         const banner = document.createElement("div");
         banner.id = "tpVipAvailableBanner";
         banner.className = "tp-vip-alert-banner";
         banner.setAttribute("role", "status");
+        banner.setAttribute("aria-live", "polite");
 
-        const textEl = document.createElement("div");
-        textEl.style.flex = "1";
-        textEl.style.minWidth = "0";
+        const leadWrap = document.createElement("div");
+        leadWrap.className = "tp-vip-alert-banner-lead";
+
+        const icoWrap = document.createElement("span");
+        icoWrap.className = "tp-vip-alert-banner-ico";
+        icoWrap.setAttribute("aria-hidden", "true");
+        icoWrap.appendChild(createVipAlertBellSvgNodeClient(true, 16));
+        leadWrap.appendChild(icoWrap);
+
+        const copyWrap = document.createElement("div");
+        copyWrap.className = "tp-vip-alert-banner-copy";
+
+        const titleRow = document.createElement("div");
+        titleRow.className = "tp-vip-alert-banner-title";
+        const firstTitle = String(first.title || ("Titel #" + first.tmdbId));
         const label = readyItems.length === 1
-          ? ("🔔 Jetzt im VIP-Katalog verfügbar: „" + (first.title || ("Titel #" + first.tmdbId)) + "“")
-          : ("🔔 " + readyItems.length + " vorgemerkte Titel sind jetzt im VIP-Katalog verfügbar (u. a. „" + (first.title || ("Titel #" + first.tmdbId)) + "“)");
-        textEl.textContent = label;
-        banner.appendChild(textEl);
+          ? ("Jetzt im VIP-Katalog verfügbar: „" + firstTitle + "“")
+          : (readyItems.length + " vorgemerkte Titel jetzt im VIP-Katalog verfügbar (u. a. „" + firstTitle + "“)");
+        const titleSpan = document.createElement("span");
+        titleSpan.textContent = label;
+        titleRow.appendChild(titleSpan);
+
+        if (first.quality) {
+          const qualBadge = document.createElement("span");
+          qualBadge.className = "tp-vip-alert-banner-qual";
+          qualBadge.textContent = String(first.quality).slice(0, 24);
+          titleRow.appendChild(qualBadge);
+        }
+        copyWrap.appendChild(titleRow);
+        leadWrap.appendChild(copyWrap);
+        banner.appendChild(leadWrap);
 
         const actions = document.createElement("div");
         actions.className = "tp-vip-alert-banner-actions";
@@ -3550,9 +3724,13 @@
         const host = document.getElementById("appRoot") || document.body;
         if (host) host.insertBefore(banner, host.firstChild);
       }
+      window.renderVipAvailableBannerClient = renderVipAvailableBannerClient;
 
       async function checkVipWatchAlertsAgainstCatalogClient(opts) {
-        if (state.authUser && (state.authUser.isGuestPass || state.authUser.is_guest)) return;
+        if (!canCurrentUserUseVipAlertsClient()) {
+          removeVipAvailableBannerClient();
+          return;
+        }
         const map = getVipWatchAlertsMapClient();
         const readyItems = [];
         const readyIds = new Set();
@@ -3619,13 +3797,14 @@
                         ? window.TelePortCatalog.getCatalogItem(parsed.mediaId)
                         : null;
                       const title = (existing && existing.title) || (catHit && catHit.meta && catHit.meta.title) || (catHit && catHit.title) || "";
+                      const quality = (catHit && Array.isArray(catHit.quality_badges) && catHit.quality_badges[0]) || "";
                       readyIds.add(parsed.mediaId);
                       readyItems.push({
                         mediaId: parsed.mediaId,
                         typeCode: parsed.typeCode,
                         tmdbId: parsed.tmdbId,
                         title,
-                        quality: ""
+                        quality
                       });
                     }
                   }
@@ -3649,6 +3828,7 @@
       }
 
       window.__tpOpenMediaFromNativeNotification = function(typeCode, tmdbId) {
+        if (!canCurrentUserUseVipAlertsClient()) return false;
         const tc = typeCode === "s" || typeCode === "tv" ? "s" : (typeCode === "m" || typeCode === "movie" ? "m" : "");
         const numId = Number(tmdbId || 0);
         if (!tc || !Number.isInteger(numId) || numId <= 0) return false;
@@ -3663,6 +3843,11 @@
 
       setTimeout(() => {
         try {
+          if (!canCurrentUserUseVipAlertsClient()) {
+            removeVipAvailableBannerClient();
+            syncWatchedVipAlertsToNativeAndroidClient({});
+            return;
+          }
           syncWatchedVipAlertsToNativeAndroidClient(getVipWatchAlertsMapClient());
           if (document.visibilityState !== "hidden") {
             checkVipWatchAlertsAgainstCatalogClient({ syncServer: true }).catch(() => {});

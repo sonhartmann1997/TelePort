@@ -1503,6 +1503,10 @@ export async function executeWorkerSandbox(
 
   const env: Record<string, any> = {
     TELEGRAM_BOT_TOKEN: '000000:test_bot_token_000000',
+    AUTH_BOT_TOKEN: '000000:test_bot_token_000000',
+    USER_ID_PEPPER: 'studio_sandbox_pepper_v14',
+    SESSION_HMAC_SECRET: 'studio_sandbox_session_secret_v14',
+    ADMIN_IDS: '100998877',
     TMDB_BEARER_TOKEN: 'test_tmdb_token_0000',
     ...envVars,
     MY_KV: kvNamespace,

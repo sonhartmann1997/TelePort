@@ -104,8 +104,9 @@
           ? "openHeroDetailsFromCinemaOverlayClient(event)"
           : "triggerDetailStreamFromCinemaOverlayClient(event)";
         const secondaryActionId = isHero ? "heroCinemaPauseDetailsBtn" : "detailCinemaPauseStreamBtn";
-        const secondaryLabel = isHero ? "Details & Stream" : (hasVipStreams ? "Stream starten" : "Filminfos ansehen");
-        const secondaryIcon = (isHero || hasVipStreams) ? CINEMA_ICONS_CLIENT.stream : CINEMA_ICONS_CLIENT.info;
+        const heroVipAllowed = typeof isCurrentUserVip === "function" && isCurrentUserVip();
+        const secondaryLabel = isHero ? (heroVipAllowed ? "Details & Stream" : "Details ansehen") : (hasVipStreams ? "Stream starten" : "Filminfos ansehen");
+        const secondaryIcon = ((isHero && heroVipAllowed) || (!isHero && hasVipStreams)) ? CINEMA_ICONS_CLIENT.stream : CINEMA_ICONS_CLIENT.info;
         const initVol = getSavedTrailerVolumeClient();
         const catcherClass = isHero ? "detail-foreground-stage-catcher hero-foreground-stage-catcher" : "detail-foreground-stage-catcher";
         const dockClass = isHero ? "detail-cinema-player-dock hero-cinema-player-dock" : "detail-cinema-player-dock";

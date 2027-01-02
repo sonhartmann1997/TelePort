@@ -1800,7 +1800,9 @@
                         ok: false,
                         error: res.status === 401
                           ? "Authentifizierung fehlgeschlagen oder Sitzung abgelaufen (HTTP 401)."
-                          : "Zugriff verweigert: Keine Admin- oder VIP-Berechtigung (HTTP 403)."
+                          : ((typeof isCurrentUserVip === "function" && isCurrentUserVip())
+                              ? "Zugriff verweigert: Keine ausreichende Berechtigung (HTTP 403)."
+                              : "Zugriff aktuell nicht verfügbar (HTTP 403).")
                       };
                   authResult.ok = false;
                   authResult._httpStatus = res.status;
@@ -2190,6 +2192,35 @@
         if (filterMount) tpMountSafeTemplateClient(filterMount, buildFloatingFilterBarHtml());
       }
 
+      function loadRecentRandomKeysClient() {
+        if (Array.isArray(state.recentRandomKeys) && state.recentRandomKeys.length > 0) {
+          return state.recentRandomKeys;
+        }
+        try {
+          const raw = sessionStorage.getItem("tp_recent_random_keys_v1");
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+              state.recentRandomKeys = parsed.map(x => String(x || "")).filter(Boolean).slice(-40);
+              return state.recentRandomKeys;
+            }
+          }
+        } catch (_e) {}
+        state.recentRandomKeys = [];
+        return state.recentRandomKeys;
+      }
+
+      function recordRecentRandomKeyClient(pickKey) {
+        if (!pickKey) return;
+        const arr = loadRecentRandomKeysClient();
+        const existingIdx = arr.indexOf(pickKey);
+        if (existingIdx >= 0) arr.splice(existingIdx, 1);
+        arr.push(pickKey);
+        while (arr.length > 40) arr.shift();
+        state.recentRandomKeys = arr;
+        try { sessionStorage.setItem("tp_recent_random_keys_v1", JSON.stringify(arr)); } catch (_e) {}
+      }
+
       let triggerRandomInFlight = false;
       async function triggerRandom() {
         if (triggerRandomInFlight) return;
@@ -2198,34 +2229,18 @@
         triggerTmaHapticClient("medium");
         let showBusy = false;
         try {
-          if (!Array.isArray(state.recentRandomKeys)) state.recentRandomKeys = [];
-          const recentSetLocal = new Set(state.recentRandomKeys);
+          const rngInt = typeof tpCryptoRandomIntClient === "function"
+            ? tpCryptoRandomIntClient
+            : (n) => Math.floor(Math.random() * n);
+          const recentList = loadRecentRandomKeysClient();
+          const recentSetLocal = new Set(recentList);
           const curOpenId = state.activeDetails && state.activeDetails.id ? Number(state.activeDetails.id) : 0;
-          const curOpenType = state.activeDetails && (state.activeDetails.type === "s" || state.activeDetails.media_type === "tv") ? "s" : (state.activeDetails ? "m" : "");
-          if (curOpenId && curOpenType) {
-            recentSetLocal.add(curOpenType + "_" + curOpenId);
+          const curOpenType = state.activeDetails && (state.activeDetails.typeCode === "s" || state.activeDetails.type === "s" || state.activeDetails.media_type === "tv") ? "s" : (state.activeDetails ? "m" : "");
+          const currentOpenKey = (curOpenId && curOpenType) ? (curOpenType + "_" + curOpenId) : "";
+          if (currentOpenKey) {
+            recentSetLocal.add(currentOpenKey);
           }
-          if (state.currentView === "discover" && !state.isSearchMode && Array.isArray(state.items) && state.items.length >= 4) {
-            const safeLocalItems = typeof window.filterMediaListSafeClient === "function"
-              ? window.filterMediaListSafeClient(state.items, state.type)
-              : state.items;
-            const localCandidates = safeLocalItems.filter(it => {
-              if (!it || !it.id) return false;
-              const tc = it.media_type === "tv" ? "s" : (it.media_type === "movie" ? "m" : state.type);
-              return tc === state.type && !recentSetLocal.has(tc + "_" + it.id);
-            });
-            if (localCandidates.length > 0) {
-              const localPick = localCandidates[Math.floor(Math.random() * localCandidates.length)];
-              const localKey = state.type + "_" + localPick.id;
-              state.recentRandomKeys.push(localKey);
-              if (state.recentRandomKeys.length > 16) state.recentRandomKeys.shift();
-              window._openingViaRandomDice = true;
-              await openDetails(state.type, localPick.id, false, localPick.title || localPick.name || "", localPick.poster_path || "");
-              return;
-            }
-          }
-          showBusy = true;
-          setBusyState(true, "Ziehe zufälligen " + (isMovie ? "Film" : "Serien-Tipp") + " mit aktiven Filtern…");
+
           const isZeroWorkerOrOfflineRandom = Boolean(
             (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
             (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
@@ -2249,67 +2264,125 @@
             hasLocalTmdbApiKeyClient() &&
             typeof fetchLocalTmdbDiscoverFallbackClient === "function"
           );
-          const getLocalV1RandomPoolClient = () => {
-            if (state.currentCompanyId || typeof getPaginatedTelePortV1DiscoverPageClient !== "function") return [];
-            const v1Page = getPaginatedTelePortV1DiscoverPageClient(state.type, state.genreId, "default", Boolean(state.bypassFilters), 1, 200, { onlyPlayableSources: isOnlyVipActiveRandom });
-            return Array.isArray(v1Page?.items) ? v1Page.items : [];
+
+          const pickFromLocalV1FullCatalogClient = () => {
+            if (typeof pickRandomTelePortV1DiscoverItemClient === "function") {
+              const res = pickRandomTelePortV1DiscoverItemClient(state.type, state.genreId, Boolean(state.bypassFilters), {
+                onlyPlayableSources: isOnlyVipActiveRandom,
+                companyId: state.currentCompanyId || "",
+                excludeKeys: recentSetLocal,
+                currentOpenKey
+              });
+              if (res && res.item) return [res.item];
+            }
+            return [];
           };
+
+          // 1) Sofortiger 0-Latenz-Pfad über den GESAMTEN gefilterten lokalen V1-Katalog (alle N Einträge, kein Page-1-Bias!),
+          //    wenn VIP-Filter aktiv ist und der lokale V1-Katalog vorhanden ist.
+          if (isOnlyVipActiveRandom && localV1RandomCount > 0) {
+            const v1DirectPick = pickFromLocalV1FullCatalogClient();
+            if (v1DirectPick.length > 0) {
+              const pick = v1DirectPick[0];
+              recordRecentRandomKeyClient(state.type + "_" + pick.id);
+              window._openingViaRandomDice = true;
+              await openDetails(state.type, pick.id, false, pick.title || pick.name || "", pick.poster_path || "");
+              return;
+            }
+          }
+
+          showBusy = true;
+          setBusyState(true, "Ziehe zufälligen " + (isMovie ? "Film" : "Serien-Tipp") + " mit aktiven Filtern…");
+
           const randomCompanyParam = state.currentCompanyId ? ("&companyId=" + encodeURIComponent(state.currentCompanyId)) : "";
           const randomOnlyVipParam = isOnlyVipActiveRandom ? "&onlyVip=1" : "";
+          const randomBypassParam = state.bypassFilters ? "&bypass=1" : "";
+          const randomSortParam = state.sort && state.sort !== "default" ? ("&sort=" + encodeURIComponent(state.sort)) : "";
+          const excludeIdsForType = Array.from(recentSetLocal)
+            .filter(k => k.startsWith(state.type + "_"))
+            .map(k => k.slice(2))
+            .filter(id => /^\\d+$/.test(id))
+            .slice(-30);
+          const randomExcludeParam = excludeIdsForType.length > 0
+            ? ("&exclude=" + encodeURIComponent(excludeIdsForType.join(",")))
+            : "";
+
           let r = null;
-          if (isOnlyVipActiveRandom && localV1RandomCount > 0) {
-            const v1Items = getLocalV1RandomPoolClient();
-            if (v1Items.length > 0) r = { ok: true, items: v1Items };
-          } else if (isOnlyVipActiveRandom && (isZeroWorkerOrOfflineRandom || !isLegacyServerVipRandom)) {
-            r = { ok: true, items: [] };
+          if (isOnlyVipActiveRandom && (isZeroWorkerOrOfflineRandom || !isLegacyServerVipRandom)) {
+            r = { ok: true, items: pickFromLocalV1FullCatalogClient() };
           } else if (isZeroWorkerOrOfflineRandom) {
             if (isOnlyVipActiveRandom) {
-              const v1Items = getLocalV1RandomPoolClient();
+              const v1Items = pickFromLocalV1FullCatalogClient();
               if (v1Items.length > 0) r = { ok: true, items: v1Items };
             } else if (hasLocalTmdbRandom) {
-              r = await fetchLocalTmdbDiscoverFallbackClient(state.type, state.genreId, "random", state.sort || "pop_desc", 1, state.currentCompanyId, Boolean(state.bypassFilters)).catch(() => null);
+              r = await fetchLocalTmdbDiscoverFallbackClient(
+                state.type, state.genreId, "random", state.sort || "default", 1,
+                state.currentCompanyId, Boolean(state.bypassFilters), { excludeKeys: recentSetLocal }
+              ).catch(() => null);
             }
             if (!r || !Array.isArray(r.items) || r.items.length === 0) {
-              const v1Items = getLocalV1RandomPoolClient();
+              const v1Items = pickFromLocalV1FullCatalogClient();
               if (v1Items.length > 0) r = { ok: true, items: v1Items };
             }
           } else if (useDirectLocalTmdbRandom && hasLocalTmdbRandom) {
-            r = await fetchLocalTmdbDiscoverFallbackClient(state.type, state.genreId, "random", state.sort || "pop_desc", 1, state.currentCompanyId, Boolean(state.bypassFilters)).catch(() => null);
+            r = await fetchLocalTmdbDiscoverFallbackClient(
+              state.type, state.genreId, "random", state.sort || "default", 1,
+              state.currentCompanyId, Boolean(state.bypassFilters), { excludeKeys: recentSetLocal }
+            ).catch(() => null);
             if (!r || !Array.isArray(r.items) || r.items.length === 0) {
-              const v1Items = getLocalV1RandomPoolClient();
+              const v1Items = pickFromLocalV1FullCatalogClient();
               if (v1Items.length > 0) r = { ok: true, items: v1Items };
             }
           } else {
             try {
-              r = await apiFetchJson(API_BASE + "/discover?type=" + state.type + "&genreId=" + state.genreId + randomCompanyParam + randomOnlyVipParam + "&mode=random&skipSaved=1&skipSettings=1&skipMeta=1");
+              r = await apiFetchJson(
+                API_BASE + "/discover?type=" + state.type +
+                "&genreId=" + encodeURIComponent(state.genreId || "all") +
+                randomCompanyParam + randomOnlyVipParam + randomBypassParam + randomSortParam + randomExcludeParam +
+                "&mode=random&skipSaved=1&skipSettings=1&skipMeta=1"
+              );
             } catch (_randErr) {
               r = null;
             }
             if ((!r || !Array.isArray(r.items) || r.items.length === 0) && isOnlyVipActiveRandom) {
-              const v1Items = getLocalV1RandomPoolClient();
+              const v1Items = pickFromLocalV1FullCatalogClient();
               if (v1Items.length > 0) r = { ok: true, items: v1Items };
             } else if ((!r || !Array.isArray(r.items) || r.items.length === 0) && hasLocalTmdbRandom) {
-              r = await fetchLocalTmdbDiscoverFallbackClient(state.type, state.genreId, "random", state.sort || "pop_desc", 1, state.currentCompanyId, Boolean(state.bypassFilters)).catch(() => null);
+              r = await fetchLocalTmdbDiscoverFallbackClient(
+                state.type, state.genreId, "random", state.sort || "default", 1,
+                state.currentCompanyId, Boolean(state.bypassFilters), { excludeKeys: recentSetLocal }
+              ).catch(() => null);
             }
             if (!r || !Array.isArray(r.items) || r.items.length === 0) {
-              const v1Items = getLocalV1RandomPoolClient();
+              const v1Items = pickFromLocalV1FullCatalogClient();
               if (v1Items.length > 0) r = { ok: true, items: v1Items };
             }
           }
-          const safeRandomItems = (r && Array.isArray(r.items))
+
+          let safeRandomItems = (r && Array.isArray(r.items))
             ? (typeof window.filterMediaListSafeClient === "function"
                 ? window.filterMediaListSafeClient(r.items, state.type)
                 : r.items)
             : [];
+
+          // Letzter Fallback auf bereits geladene Discover-Items NUR wenn alle Vollpool-Quellen 0 Treffer lieferten
+          if (safeRandomItems.length === 0 && state.currentView === "discover" && !state.isSearchMode && Array.isArray(state.items) && state.items.length > 0) {
+            const safeLoaded = typeof window.filterMediaListSafeClient === "function"
+              ? window.filterMediaListSafeClient(state.items, state.type)
+              : state.items;
+            safeRandomItems = safeLoaded.filter(it => {
+              if (!it || !it.id) return false;
+              const tc = it.media_type === "tv" ? "s" : (it.media_type === "movie" ? "m" : state.type);
+              return tc === state.type;
+            });
+          }
+
           if (safeRandomItems.length > 0) {
             const freshPool = safeRandomItems.filter(it => it && it.id && !recentSetLocal.has(state.type + "_" + it.id));
-            const pickPool = freshPool.length > 0 ? freshPool : safeRandomItems.filter(it => it && it.id);
-            const pick = pickPool[Math.floor(Math.random() * pickPool.length)] || safeRandomItems[0];
-            const pickKey = state.type + "_" + pick.id;
-            state.recentRandomKeys.push(pickKey);
-            if (state.recentRandomKeys.length > 16) {
-              state.recentRandomKeys.shift();
-            }
+            const nonCurrentPool = safeRandomItems.filter(it => it && it.id && (state.type + "_" + it.id) !== currentOpenKey);
+            const pickPool = freshPool.length > 0 ? freshPool : (nonCurrentPool.length > 0 ? nonCurrentPool : safeRandomItems.filter(it => it && it.id));
+            const pick = pickPool[rngInt(pickPool.length)] || safeRandomItems[0];
+            recordRecentRandomKeyClient(state.type + "_" + pick.id);
             window._openingViaRandomDice = true;
             await openDetails(state.type, pick.id, false, pick.title || pick.name || "", pick.poster_path || "");
           } else {

@@ -1600,6 +1600,26 @@
           : '';
 
         if (!isHeroCollapsedInit) {
+          const lcpHeroUrl = isDesktopLandscapeHeroInit ? (backdropUrl || posterUrl) : (posterUrl || backdropUrl);
+          const lcpHeroStr = String(lcpHeroUrl || "").trim();
+          if ((lcpHeroStr.startsWith("https://") || lcpHeroStr.startsWith("http://")) && typeof document !== "undefined" && document.head && window.__tpLastHeroPreloadUrl !== lcpHeroStr) {
+            try {
+              window.__tpLastHeroPreloadUrl = lcpHeroStr;
+              let preloadLink = document.getElementById("tpHeroLcpPreloadLink");
+              if (!preloadLink) {
+                preloadLink = document.createElement("link");
+                preloadLink.id = "tpHeroLcpPreloadLink";
+                preloadLink.rel = "preload";
+                preloadLink.as = "image";
+                preloadLink.setAttribute("fetchpriority", "high");
+                preloadLink.setAttribute("referrerpolicy", "no-referrer");
+                preloadLink.href = lcpHeroStr;
+                document.head.appendChild(preloadLink);
+              } else {
+                preloadLink.href = lcpHeroStr;
+              }
+            } catch (_preErr) {}
+          }
           requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient());
           setTimeout(() => {
             const heroDescNow = document.getElementById("heroDescEl");
@@ -1619,9 +1639,11 @@
             if (isHiddenStill || heroCurtainScrolledToCatalog) return;
             const curActive = state.heroSlides && (state.heroSlides[state.heroIndex] || state.heroSlides[0]);
             if (!curActive || String(curActive.id) !== scheduledHeroId || resolveHeroSlideTypeCodeClient(curActive) !== scheduledHeroType) return;
-            scheduleHeroBackgroundVideoTeaserClient(false);
+            if (!skipAmbilightHeroInit || Boolean(typeof trailerPreviewEnabled !== "undefined" && trailerPreviewEnabled)) {
+              scheduleHeroBackgroundVideoTeaserClient(false);
+            }
             verifyAndSelfHealHeroStageCoverClient(curActive, scheduledHeroType, backdropUrl, posterUrl);
-          }, 60);
+          }, skipAmbilightHeroInit ? 140 : 60);
         }
 
         const ambilightLayersHtml = skipAmbilightHeroInit

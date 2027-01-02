@@ -1446,6 +1446,206 @@
       }
       window.getMatchingTelePortV1DiscoverItemsClient = getMatchingTelePortV1DiscoverItemsClient;
 
+      function entryMatchesCompanyIdV1Client(entry, companyIdRaw) {
+        const cid = String(companyIdRaw || "").trim();
+        if (!cid) return true;
+        const meta = (entry && entry.meta && typeof entry.meta === "object") ? entry.meta : {};
+        const cidNum = Number(cid);
+        const companies = Array.isArray(meta.production_companies)
+          ? meta.production_companies
+          : (Array.isArray(meta.companies) ? meta.companies : []);
+        for (const c of companies) {
+          if (c && typeof c === "object") {
+            if (Number(c.id) === cidNum || String(c.id || "") === cid) return true;
+          } else if (String(c || "").trim() === cid) {
+            return true;
+          }
+        }
+        const networks = Array.isArray(meta.networks) ? meta.networks : [];
+        for (const n of networks) {
+          if (n && typeof n === "object" && (Number(n.id) === cidNum || String(n.id || "") === cid)) return true;
+        }
+        let targetStudioName = "";
+        if (typeof STUDIO_OPTIONS_CLIENT !== "undefined" && Array.isArray(STUDIO_OPTIONS_CLIENT)) {
+          const found = STUDIO_OPTIONS_CLIENT.find(st => String(st.id) === cid);
+          if (found && found.label) targetStudioName = String(found.label).trim().toLowerCase();
+        }
+        if (targetStudioName) {
+          const haystack = [
+            meta.studio,
+            meta.studios,
+            ...companies.map(c => (c && typeof c === "object" ? (c.name || "") : String(c || ""))),
+            ...networks.map(n => (n && typeof n === "object" ? (n.name || "") : String(n || "")))
+          ].filter(Boolean).join(" ").toLowerCase();
+          if (haystack && haystack.includes(targetStudioName)) return true;
+        }
+        return false;
+      }
+
+      function pickRandomTelePortV1DiscoverItemClient(type, genreId, bypass, opts = null) {
+        const targetTc = type === "s" ? "s" : "m";
+        const targetType = targetTc === "s" ? "tv" : "movie";
+        const activeGenreIdStr = String(genreId || "all").trim();
+        const requirePlayableSources = Boolean(opts && opts.onlyPlayableSources);
+        const companyIdStr = (!bypass && opts && opts.companyId) ? String(opts.companyId).trim() : "";
+        const excludeKeys = (opts && opts.excludeKeys instanceof Set) ? opts.excludeKeys : new Set();
+        const currentOpenKey = (opts && opts.currentOpenKey) ? String(opts.currentOpenKey) : "";
+        const rngInt = typeof tpCryptoRandomIntClient === "function"
+          ? tpCryptoRandomIntClient
+          : (n) => Math.floor(Math.random() * n);
+
+        // 1) Android Native SQLite Random-Page Fast-Path (0 RAM-Scan bei einfachen Filtern)
+        const hasComplexV1ClientFilter = Boolean(
+          companyIdStr ||
+          (!bypass && (
+            (typeof isKidsProfileActiveClient === "function" && isKidsProfileActiveClient()) ||
+            (state && state.settings && (
+              (Array.isArray(state.settings.includedGenres) && state.settings.includedGenres.length > 0) ||
+              (Array.isArray(state.settings.excludedGenres) && state.settings.excludedGenres.length > 0) ||
+              (Array.isArray(state.settings.includedPlatforms) && state.settings.includedPlatforms.length > 0) ||
+              (Array.isArray(state.settings.excludedPlatforms) && state.settings.excludedPlatforms.length > 0) ||
+              (Array.isArray(state.settings.includedEras) && state.settings.includedEras.length > 0) ||
+              (Array.isArray(state.settings.excludedEras) && state.settings.excludedEras.length > 0) ||
+              (Array.isArray(state.settings.includedFsk) && state.settings.includedFsk.length > 0) ||
+              (Array.isArray(state.settings.excludedFsk) && state.settings.excludedFsk.length > 0) ||
+              (Array.isArray(state.settings.includedStudios) && state.settings.includedStudios.length > 0) ||
+              (Array.isArray(state.settings.excludedStudios) && state.settings.excludedStudios.length > 0) ||
+              Number(state.settings.minRating || 0) > 0 ||
+              Number(state.settings.maxFsk || 18) < 18
+            )) ||
+            (state && (state.quickFilter4k || state.quickFilterDe || state.quickFilterQuality))
+          ))
+        );
+        if (
+          !requirePlayableSources &&
+          !hasComplexV1ClientFilter &&
+          (bypass || activeGenreIdStr === "all") &&
+          typeof window !== "undefined" &&
+          window.TelePortNative &&
+          typeof window.TelePortNative.getLocalCatalogSortedPage === "function" &&
+          typeof window.TelePortNative.getLocalCatalogCount === "function"
+        ) {
+          try {
+            const totalNative = Math.max(0, Number(window.TelePortNative.getLocalCatalogCount(targetType) || 0));
+            if (Number.isFinite(totalNative) && totalNative > 0) {
+              const windowSize = Math.min(totalNative, 24);
+              const maxOffset = Math.max(0, totalNative - windowSize);
+              const randOffset = maxOffset > 0 ? rngInt(maxOffset + 1) : 0;
+              const pageRaw = window.TelePortNative.getLocalCatalogSortedPage(targetType, "default", windowSize, randOffset);
+              const rows = JSON.parse(pageRaw || "[]");
+              const mapped = (Array.isArray(rows) ? rows : [])
+                .filter(r => r && typeof r === "object" && Number(r.tmdb_id || (r.meta && r.meta.tmdb_id) || 0) > 0)
+                .map(r => {
+                  const metaObj = (r.meta && typeof r.meta === "object") ? { ...r.meta } : {};
+                  if (!metaObj.title && r.title) metaObj.title = r.title;
+                  if (!metaObj.original_title && r.original_title) metaObj.original_title = r.original_title;
+                  if (!metaObj.overview && r.overview) metaObj.overview = r.overview;
+                  if (!metaObj.poster_path && r.poster_path) metaObj.poster_path = r.poster_path;
+                  if (!metaObj.backdrop_path && r.backdrop_path) metaObj.backdrop_path = r.backdrop_path;
+                  if (!metaObj.genres && r.genres_text) metaObj.genres = r.genres_text;
+                  if (!metaObj.year && Number(r.release_year || 0) > 0) metaObj.year = Number(r.release_year);
+                  if (metaObj.vote_average === undefined && Number(r.rating || 0) > 0) metaObj.vote_average = Number(r.rating);
+                  return convertTelePortV1CatalogEntryToUiItemClient({
+                    media_id: String(r.media_id || ""),
+                    tmdb_id: Number(r.tmdb_id || metaObj.tmdb_id || 0),
+                    media_type: String(r.media_type || targetType),
+                    revision_id: Number(r.revision_id || 0),
+                    key_version: Number(r.key_version || 1),
+                    updated_at: Number(r.updated_at || 0),
+                    meta: metaObj
+                  }, 1);
+                }).filter(Boolean);
+              const safeNat = typeof window.filterMediaListSafeClient === "function"
+                ? window.filterMediaListSafeClient(mapped, targetTc)
+                : mapped;
+              const freshNat = safeNat.filter(it => it && it.id && !excludeKeys.has(targetTc + "_" + it.id));
+              const poolNat = freshNat.length > 0 ? freshNat : safeNat.filter(it => it && it.id && (targetTc + "_" + it.id) !== currentOpenKey);
+              if (poolNat.length > 0) {
+                return { item: poolNat[rngInt(poolNat.length)], poolSize: totalNative };
+              }
+            }
+          } catch (_natRandErr) {}
+        }
+
+        // 2) Vollständiger In-Memory-V1-Katalog (alle N Treffer, NICHT auf Top-200 begrenzt!)
+        // Prime/reuse _tpV1DiscoverResultCache für exakt dieselbe Filterkombination
+        getPaginatedTelePortV1DiscoverPageClient(targetTc, activeGenreIdStr, "default", Boolean(bypass), 1, 1, {
+          onlyPlayableSources: requirePlayableSources
+        });
+        let fullEntries = (_tpV1DiscoverResultCache && Array.isArray(_tpV1DiscoverResultCache.entries))
+          ? _tpV1DiscoverResultCache.entries
+          : [];
+        if (companyIdStr && fullEntries.length > 0) {
+          fullEntries = fullEntries.filter(e => entryMatchesCompanyIdV1Client(e, companyIdStr));
+        }
+        if (fullEntries.length === 0) return { item: null, poolSize: 0 };
+
+        // Gleichverteilt über ALLE Treffer ohne erst 10.000 UI-Objekte zu allozieren:
+        // Bei großen Pools direkt zufällige Indizes prüfen, bei kleinen Pools deterministisch filtern.
+        const poolSize = fullEntries.length;
+        const sampleAttempts = Math.min(poolSize, 48);
+        const triedIndices = new Set();
+        const fallbackCandidates = [];
+        const pickUiIfSafe = (entry) => {
+          const ui = convertTelePortV1CatalogEntryToUiItemClient(entry, 1);
+          if (!ui || !ui.id) return null;
+          if (typeof window.filterMediaListSafeClient === "function") {
+            const safeArr = window.filterMediaListSafeClient([ui], targetTc);
+            if (!safeArr || safeArr.length === 0) return null;
+            return safeArr[0];
+          }
+          return ui;
+        };
+
+        if (poolSize > 80) {
+          for (let k = 0; k < sampleAttempts; k++) {
+            const idx = rngInt(poolSize);
+            if (triedIndices.has(idx)) continue;
+            triedIndices.add(idx);
+            const entry = fullEntries[idx];
+            if (!entry || !entry.tmdb_id) continue;
+            const key = targetTc + "_" + entry.tmdb_id;
+            const ui = pickUiIfSafe(entry);
+            if (!ui) continue;
+            if (!excludeKeys.has(key)) {
+              return { item: ui, poolSize };
+            }
+            if (key !== currentOpenKey) fallbackCandidates.push(ui);
+          }
+        }
+
+        // Exakter vollständiger Scan für kleine Pools oder wenn Stichprobe nur kürzlich gezogene Titel traf
+        const freshPool = [];
+        const allSafe = [];
+        for (let i = 0; i < poolSize; i++) {
+          const entry = fullEntries[i];
+          if (!entry || !entry.tmdb_id) continue;
+          const key = targetTc + "_" + entry.tmdb_id;
+          if (!excludeKeys.has(key)) {
+            const ui = pickUiIfSafe(entry);
+            if (ui) {
+              freshPool.push(ui);
+              allSafe.push(ui);
+            }
+          } else if (freshPool.length === 0 && fallbackCandidates.length < 32) {
+            const ui = pickUiIfSafe(entry);
+            if (ui) allSafe.push(ui);
+          }
+        }
+        if (freshPool.length > 0) {
+          return { item: freshPool[rngInt(freshPool.length)], poolSize };
+        }
+        const nonCurrent = (allSafe.length > 0 ? allSafe : fallbackCandidates).filter(it => (targetTc + "_" + it.id) !== currentOpenKey);
+        if (nonCurrent.length > 0) {
+          return { item: nonCurrent[rngInt(nonCurrent.length)], poolSize };
+        }
+        if (allSafe.length > 0) {
+          return { item: allSafe[rngInt(allSafe.length)], poolSize };
+        }
+        return { item: null, poolSize: 0 };
+      }
+      window.pickRandomTelePortV1DiscoverItemClient = pickRandomTelePortV1DiscoverItemClient;
+
       function resolveActiveSearchGenreNameClient(genreId, mediaTypeFilter) {
         const gidStr = String(genreId || "all").trim();
         if (!gidStr || gidStr === "all") return "";
@@ -1860,11 +2060,16 @@
             }
           } catch (_e) {}
         }
+        const canUseVipOwned = Boolean(
+          (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ||
+          hasVipCatalogUnlockedForDefaultClient()
+        );
         if (rawList === null) {
           // Automatischer Standard: Sobald der VIP-Katalog entschlüsselt ist, gilt VIP automatisch als Standard-Abo!
-          return hasVipCatalogUnlockedForDefaultClient() ? ["vip"] : [];
+          return canUseVipOwned ? ["vip"] : [];
         }
-        return normalizeOwnedSubscriptionListClient(rawList);
+        const normalizedOwned = normalizeOwnedSubscriptionListClient(rawList);
+        return canUseVipOwned ? normalizedOwned : normalizedOwned.filter(id => id !== "vip");
       }
       window.getOwnedPlatformsClient = getOwnedPlatformsClient;
 

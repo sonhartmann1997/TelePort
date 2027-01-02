@@ -585,11 +585,17 @@
         const isTvGridPoster = opts.isTvGridPoster !== undefined
           ? Boolean(opts.isTvGridPoster)
           : (Boolean(document.body && document.body.getAttribute("data-device") === "tv") && Number((typeof uiScale !== "undefined" && uiScale && uiScale.cover) || 100) <= 135);
-        const gridPosterSize = isTvGridPoster ? "w185" : "w342";
+        const isLiteMobilePoster = Boolean(
+          typeof isTeleportLitePerfClient === "function" &&
+          isTeleportLitePerfClient() &&
+          (window.innerWidth || 1024) <= 768 &&
+          Number((typeof uiScale !== "undefined" && uiScale && uiScale.cover) || 100) <= 115
+        );
+        const gridPosterSize = (isTvGridPoster || isLiteMobilePoster) ? "w185" : "w342";
         const rawCardPoster = typeof pickTmdbPosterRawClient === "function" ? pickTmdbPosterRawClient(it) : (it.poster_path || it.poster || it.poster_url || it.external_poster_url || "");
         const resolvedCardPoster = resolveTmdbImageUrl(rawCardPoster, gridPosterSize);
         const rawFallbackCard = it.external_poster_url || (typeof pickTmdbBackdropRawClient === "function" ? pickTmdbBackdropRawClient(it) : (it.backdrop_path || it.backdrop || it.backdrop_url || ""));
-        const fallbackCardCover = resolveTmdbImageUrl(rawFallbackCard, "w342");
+        const fallbackCardCover = resolveTmdbImageUrl(rawFallbackCard, isLiteMobilePoster ? "w185" : "w342");
         const yrStr = esc((it.release_date || it.first_air_date || "").slice(0, 4) || "–");
         const ratStr = it.vote_average ? Number(it.vote_average).toFixed(1) : "–";
         const mediaLabel = tc === "s" ? "Serie" : "Film";
@@ -609,6 +615,7 @@
             cardCwBarHtml = '<div class="card-cw-microbar" aria-hidden="true"><div class="card-cw-microbar-fill" style="width:' + Math.min(100, Math.round(cwPct)) + '%"></div></div>';
           }
         } catch (_cwpErr) {}
+        const isHighPrioGridCard = idx < 4 && (typeof isHeroEffectivelyHiddenClient === "function" && isHeroEffectivelyHiddenClient());
 
         return '<div class="card' + (isCardSaved ? " card-saved" : "") + '" tabindex="0" data-card-key="' + esc(cardKey) + '" data-card-type="' + tc + '" data-card-id="' + it.id + '" data-card-title="' + itemTitleSafe + '" data-card-year="' + yrStr + '" data-card-rating="' + esc(ratStr) + '" data-card-vip="' + esc(vipQualityText) + '" data-card-saved="' + (isCardSaved ? "1" : "0") + '" data-card-media-label="' + mediaLabel + '" data-page-num="' + itemPageNum + '" onclick="openDetails(\\'' + tc + '\\',' + it.id + ')">' +
           '<div class="card-poster-wrap">' +
@@ -620,7 +627,7 @@
             '<button type="button" class="card-hover-play-btn" onclick="playInstantTrailerFromCard(event,\\'' + tc + '\\',' + it.id + ')" aria-label="Trailer abspielen" title="Instant-Trailer abspielen">' +
               '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.2 2.6a.9.9 0 0 1 1.37-.77l8.2 5.4a.9.9 0 0 1 0 1.54l-8.2 5.4A.9.9 0 0 1 4.2 13.4V2.6z"/></svg>' +
             '</button>' +
-            '<img class="lazy-cover-img is-loaded" src="' + effectivePosterSrc + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-cover-key="' + esc(cardKey) + '" data-cover-type="' + tc + '" data-cover-id="' + it.id + '" data-cover-title="' + itemTitleSafe + '" data-cover-year="' + yrStr + '"' + (fallbackCardCover && fallbackCardCover !== resolvedCardPoster ? (' data-fallback-src="' + esc(fallbackCardCover) + '"') : '') + (isCoverMissing ? ' data-cover-missing="1"' : '') + ' data-page-num="' + itemPageNum + '"' + (idx < 8 ? ' fetchpriority="high"' : '') + ' draggable="false" oncontextmenu="return false;" alt="' + itemTitleSafe + '" />' +
+            '<img class="lazy-cover-img is-loaded" src="' + effectivePosterSrc + '" width="200" height="300" loading="' + (isHighPrioGridCard ? "eager" : "lazy") + '" decoding="async" referrerpolicy="no-referrer" onerror="healBrokenCoverImageClient(this,\\'error\\')" data-cover-key="' + esc(cardKey) + '" data-cover-type="' + tc + '" data-cover-id="' + it.id + '" data-cover-title="' + itemTitleSafe + '" data-cover-year="' + yrStr + '"' + (fallbackCardCover && fallbackCardCover !== resolvedCardPoster ? (' data-fallback-src="' + esc(fallbackCardCover) + '"') : '') + (isCoverMissing ? ' data-cover-missing="1"' : '') + ' data-page-num="' + itemPageNum + '"' + (isHighPrioGridCard ? ' fetchpriority="high"' : '') + ' draggable="false" oncontextmenu="return false;" alt="' + itemTitleSafe + '" />' +
             cardCwBarHtml +
           '</div>' +
           '<div class="card-body">' +
@@ -1261,7 +1268,7 @@
 
         const providerSelectHtml = isNonStreamSearchScope
           ? ''
-          : ('<select class="new-filter-select ' + (isProviderFiltered ? 'active-new' : '') + '" onchange="onProviderFilterSelectChange(this.value)" title="Standard-Abo (VIP / Meine Abos) oder Streaming-Anbieter wählen">' +
+          : ('<select class="new-filter-select ' + (isProviderFiltered ? 'active-new' : '') + '" onchange="onProviderFilterSelectChange(this.value)" title="' + (vipCapable ? 'Standard-Abo (VIP / Meine Abos) oder Streaming-Anbieter wählen' : 'Streaming-Anbieter wählen') + '">' +
               (ownedPlats.length > 0
                 ? '<option value="__owned__"' + (activeProviderVal === '__owned__' ? ' selected' : '') + '>' + esc(ownedOptionLabel) + '</option>'
                 : '') +

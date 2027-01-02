@@ -674,7 +674,7 @@
       function openMediaReportModal(opts) {
         const vipAllowed = isCurrentUserVip();
         if (!vipAllowed && !state.authUser?.isAdmin) {
-          showHudToast("🔒 Nur freigeschaltete VIP-Mitglieder und Admins können Fehlermeldungen einreichen.");
+          showHudToast("🔒 Diese Funktion ist für dieses Konto nicht verfügbar.");
           return;
         }
         const typeCode = opts?.typeCode === "s" ? "s" : "m";
@@ -3326,10 +3326,13 @@
             if (!r || r.ok === false || r._httpStatus === 401 || r._httpStatus === 403) {
               offlineSettingsMode = true;
               if (!settingsNoticeMsg) {
+                const isVipNoticeCtx = Boolean(typeof isCurrentUserVip === "function" && isCurrentUserVip());
                 settingsNoticeMsg = r?.error
                   ? String(r.error)
                   : (r?._httpStatus === 401 || r?._httpStatus === 403
-                      ? "Du bist aktuell nicht am Server angemeldet. Über die Status-Ampel kannst du dich direkt anmelden oder deinen Katalog-Schlüssel einrichten."
+                      ? (isVipNoticeCtx
+                          ? "Du bist aktuell nicht am Server angemeldet. Über die Status-Ampel kannst du dich direkt anmelden oder deinen Katalog-Schlüssel einrichten."
+                          : "Du bist aktuell nicht am Server angemeldet. Lokale Anzeige- und Filtereinstellungen bleiben nutzbar.")
                       : "Server-Einstellungen vorübergehend nicht erreichbar (Offline-Modus).");
               }
             } else {
@@ -3360,9 +3363,20 @@
             ? (currentSpatialEl.getAttribute("data-settings-focus-id") || currentSpatialEl.getAttribute("data-settings-tab-btn") || currentSpatialEl.id || null)
             : null;
           const isInTelegram = typeof isRealTelegramMiniAppClient === "function" && isRealTelegramMiniAppClient();
-          const curTab = (activeSettingsSectionTab && activeSettingsSectionTab !== "filters") ? activeSettingsSectionTab : "general";
+          const krStSet = (typeof getTeleportSystemStatusSnapshotClient === "function")
+            ? getTeleportSystemStatusSnapshotClient()
+            : null;
+          const canSeeVipSettings = Boolean(
+            (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ||
+            u.isVip ||
+            u.isAdmin ||
+            u.isV1Session ||
+            (krStSet && (krStSet.keyReady || krStSet.hasSavedPsk || krStSet.deviceRegistered))
+          );
+          const rawCurTab = (activeSettingsSectionTab && activeSettingsSectionTab !== "filters") ? activeSettingsSectionTab : "general";
+          const curTab = (!canSeeVipSettings && rawCurTab === "delivery") ? "general" : rawCurTab;
           const showSec = (key) => (curTab === "all" || curTab === key) ? "block" : "none";
-          const statusAmpelCardHtml = typeof renderTeleportStatusAmpelHtmlClient === "function"
+          const statusAmpelCardHtml = (canSeeVipSettings && typeof renderTeleportStatusAmpelHtmlClient === "function")
             ? renderTeleportStatusAmpelHtmlClient({ bannerMode: false })
             : "";
 
@@ -3372,7 +3386,9 @@
               '<span class="tp-view-header-title">' + uiIcoClient("sliders", "ui-ico") + '<span>Einstellungen</span></span>' +
               '<div class="tp-view-header-actions">' +
                 '<button type="button" class="btn ui-inline ' + (curTab === 'general' ? 'blue' : '') + '" aria-pressed="' + (curTab === 'general' ? 'true' : 'false') + '" data-settings-tab-btn="general" onclick="switchSettingsSectionTabClient(\\'general\\')">' + uiIcoClient("sliders", "ui-ico-xs") + '<span>Allgemein &amp; Account</span></button>' +
-                '<button type="button" class="btn ui-inline ' + (curTab === 'delivery' ? 'blue' : '') + '" aria-pressed="' + (curTab === 'delivery' ? 'true' : 'false') + '" data-settings-tab-btn="delivery" onclick="switchSettingsSectionTabClient(\\'delivery\\')">' + uiIcoClient("send", "ui-ico-xs") + '<span>Telegram-Versand</span></button>' +
+                (canSeeVipSettings
+                  ? '<button type="button" class="btn ui-inline ' + (curTab === 'delivery' ? 'blue' : '') + '" aria-pressed="' + (curTab === 'delivery' ? 'true' : 'false') + '" data-settings-tab-btn="delivery" onclick="switchSettingsSectionTabClient(\\'delivery\\')">' + uiIcoClient("send", "ui-ico-xs") + '<span>Telegram-Versand</span></button>'
+                  : '') +
                 '<button type="button" class="btn ui-inline ' + (curTab === 'shortcuts' ? 'blue' : '') + '" aria-pressed="' + (curTab === 'shortcuts' ? 'true' : 'false') + '" data-settings-tab-btn="shortcuts" onclick="switchSettingsSectionTabClient(\\'shortcuts\\')">' + uiIcoClient("bolt", "ui-ico-xs") + '<span>Bot-Befehle</span></button>' +
                 '<button type="button" class="btn ui-inline ' + (curTab === 'all' ? 'blue' : '') + '" aria-pressed="' + (curTab === 'all' ? 'true' : 'false') + '" data-settings-tab-btn="all" onclick="switchSettingsSectionTabClient(\\'all\\')">' + uiIcoClient("list", "ui-ico-xs") + '<span>Alle zeigen</span></button>' +
                 '<button type="button" class="btn close-slate tp-close-btn" onclick="goHome()" title="Einstellungen schließen · Zurück zum Katalog" aria-label="Einstellungen schließen">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
@@ -3405,6 +3421,7 @@
             '</div>' +
             '</div>' +
 
+            (canSeeVipSettings ? (
             '<div data-settings-sec="delivery" style="display:' + showSec('delivery') + '">' +
             (function() {
               const deliv = getDeliveryPreferencesClient();
@@ -3511,7 +3528,8 @@
               '</div>' +
               buildAntiSpamCockpitBoxHtmlClient();
             })() +
-            '</div>' +
+            '</div>'
+            ) : '') +
 
             '<div data-settings-sec="shortcuts" style="display:' + showSec('shortcuts') + '">' +
             '<div class="panel-box">' +
@@ -3543,6 +3561,27 @@
                 ).join("") +
               '</div>' +
             '</div>' +
+            (function() {
+              const perfPref = typeof window.getTeleportPerfModePrefClient === "function" ? window.getTeleportPerfModePrefClient() : "auto";
+              const perfActiveLite = typeof window.isTeleportLitePerfClient === "function" ? window.isTeleportLitePerfClient() : false;
+              const perfReason = typeof window.getTeleportPerfStatusLabelClient === "function"
+                ? window.getTeleportPerfStatusLabelClient()
+                : (perfActiveLite ? "Lite aktiv" : "Voll-Modus aktiv");
+              return '<div class="panel-box">' +
+                '<div class="section-title">' +
+                  '<span class="ui-inline">' + uiIcoClient("bolt", "ui-ico-sm") + '<span>Leistung &amp; Energiespar-Modus (Lite-Modus)</span></span>' +
+                  '<span class="tp-perf-status-pill ' + (perfActiveLite ? 'is-lite' : 'is-full') + '">' + esc(perfReason) + '</span>' +
+                '</div>' +
+                '<p style="font-size:12px;color:var(--muted);line-height:1.5;margin-bottom:9px">' +
+                  'Wie im Smart-TV-Profil: Deaktiviert aufwendige Blur-Effekte, Schatten &amp; Hintergrund-Animationen und lädt kompaktere Poster für <b>schnellere Ladezeiten &amp; weniger Akkuverbrauch</b> auf älteren Smartphones.' +
+                '</p>' +
+                '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+                  '<button type="button" class="btn ui-inline ' + (perfPref === 'auto' ? 'blue' : '') + '" aria-pressed="' + (perfPref === 'auto' ? 'true' : 'false') + '" data-settings-focus-id="perf_mode_auto" onclick="setTeleportPerfModePrefClient(\\'auto\\');loadSettingsView(true)">' + uiIcoClient("sparkles", "ui-ico-xs") + '<span>Automatisch (Smart)</span></button>' +
+                  '<button type="button" class="btn ui-inline ' + (perfPref === 'lite' ? 'blue' : '') + '" aria-pressed="' + (perfPref === 'lite' ? 'true' : 'false') + '" data-settings-focus-id="perf_mode_lite" onclick="setTeleportPerfModePrefClient(\\'lite\\');loadSettingsView(true)">' + uiIcoClient("bolt", "ui-ico-xs") + '<span>Lite-Modus (Schnell &amp; Sparsam)</span></button>' +
+                  '<button type="button" class="btn ui-inline ' + (perfPref === 'full' ? 'blue' : '') + '" aria-pressed="' + (perfPref === 'full' ? 'true' : 'false') + '" data-settings-focus-id="perf_mode_full" onclick="setTeleportPerfModePrefClient(\\'full\\');loadSettingsView(true)">' + uiIcoClient("film", "ui-ico-xs") + '<span>Voll (Kino-Effekte)</span></button>' +
+                '</div>' +
+              '</div>';
+            })() +
             ((typeof isTeleportTvDeviceClient !== "function" || !isTeleportTvDeviceClient()) ? (
               '<div class="panel-box">' +
                 '<div class="section-title">' +
@@ -3561,7 +3600,8 @@
                 (typeof isCurrentUserVip === "function" && isCurrentUserVip()) ||
                 (typeof hasVipCatalogUnlockedForDefaultClient === "function" && hasVipCatalogUnlockedForDefaultClient())
               );
-              const ownedIds = typeof getOwnedPlatformsClient === "function" ? getOwnedPlatformsClient() : [];
+              const rawOwnedIds = typeof getOwnedPlatformsClient === "function" ? getOwnedPlatformsClient() : [];
+              const ownedIds = vipEligibleOwned ? rawOwnedIds : rawOwnedIds.filter(id => id !== "vip");
               const ownedSet = new Set(ownedIds);
               const ownedSummaryText = ownedIds.length > 0
                 ? ownedIds.map(id => (id === "vip" ? "VIP-Katalog" : (typeof getPlatformDisplayLabelClient === "function" ? getPlatformDisplayLabelClient(id) : id))).join(", ")
@@ -3578,7 +3618,9 @@
                   '<span class="ui-inline">' + uiIcoClient("tv", "ui-ico-sm") + '<span>Meine Streaming-Abos (Standard)</span></span>' +
                   '<span style="font-size:11.5px;color:var(--muted);font-weight:700">Standard: <b style="color:var(--text)">' + esc(ownedSummaryText) + '</b></span>' +
                 '</div>' +
-                '<p style="font-size:12px;color:var(--muted);margin:0 0 6px">Sobald dein <b>VIP-Katalog</b> entschlüsselt ist, gilt er automatisch als Standard-Abo. Wähle hier zusätzlich oder alternativ deine Streaming-Anbieter (z. B. Netflix, Disney+) – Katalog &amp; Suche richten sich automatisch danach (inkl. Fallback auf alle Anbieter).</p>' +
+                '<p style="font-size:12px;color:var(--muted);margin:0 0 6px">' + (vipEligibleOwned
+                  ? 'Sobald dein <b>VIP-Katalog</b> entschlüsselt ist, gilt er automatisch als Standard-Abo. Wähle hier zusätzlich oder alternativ deine Streaming-Anbieter (z. B. Netflix, Disney+) – Katalog &amp; Suche richten sich automatisch danach (inkl. Fallback auf alle Anbieter).'
+                  : 'Wähle hier deine Streaming-Anbieter (z. B. Netflix, Disney+, Prime Video) – Katalog &amp; Suche richten sich automatisch nach deinen Abos (inkl. Fallback auf alle Anbieter).') + '</p>' +
                 '<div class="tp-owned-sub-grid">' +
                   vipOwnedChipHtml +
                   (Array.isArray(PLATFORM_OPTIONS_CLIENT) ? PLATFORM_OPTIONS_CLIENT.map(pl => {
@@ -3615,22 +3657,24 @@
             '<details id="tpSettingsAdvancedDetails" class="panel-box">' +
               '<summary tabindex="0" style="cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
                 '<span class="ui-inline" style="font-size:13.5px;font-weight:800;color:var(--text)">' + uiIcoClient("sliders", "ui-ico-sm") + '<span>Erweitert (Optional)</span></span>' +
-                '<span style="font-size:11.5px;color:var(--muted)">Lokaler TMDB-Fallback &amp; eigene Telegram Client-API ▾</span>' +
+                '<span style="font-size:11.5px;color:var(--muted)">' + (canSeeVipSettings ? 'Lokaler TMDB-Fallback &amp; eigene Telegram Client-API ▾' : 'Lokaler TMDB-Fallback ▾') + '</span>' +
               '</summary>' +
               '<div style="margin-top:12px;display:flex;flex-direction:column;gap:10px">' +
                 '<div id="tpLocalTmdbFallbackMountSettings">' +
                   (typeof renderLocalTmdbFallbackCardHtmlClient === "function" ? renderLocalTmdbFallbackCardHtmlClient("settings") : '') +
                 '</div>' +
-                '<div id="tpTgApiCredsMountSettings">' +
-                  (typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("settings") : '') +
-                '</div>' +
+                (canSeeVipSettings
+                  ? ('<div id="tpTgApiCredsMountSettings">' +
+                      (typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("settings") : '') +
+                    '</div>')
+                  : '') +
               '</div>' +
             '</details>' +
             '</div>' +
           '</div>');
           settingsDeliveryWidgetsLoadedForRender = false;
           maybeLoadSettingsDeliveryWidgetsClient();
-          if (!skipRemoteFetch && typeof refreshServerTgApiConfigStatusClient === "function") {
+          if (canSeeVipSettings && !skipRemoteFetch && typeof refreshServerTgApiConfigStatusClient === "function") {
             refreshServerTgApiConfigStatusClient(false);
           }
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {

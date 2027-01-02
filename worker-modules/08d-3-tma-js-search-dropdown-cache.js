@@ -1023,8 +1023,63 @@
         else if (t === "s") parts.push("Serien");
         else parts.push("Filme & Serien");
 
+        if (typeof isKidsProfileActiveClient === "function" && isKidsProfileActiveClient()) {
+          parts.push("Kids");
+        }
+
+        if (state && state.bypassFilters) {
+          parts.push("Filter pausiert");
+          return parts.join(" · ");
+        }
+
         const s = (state && state.settings) ? state.settings : {};
-        if (s.onlyVipStreams) parts.push("VIP");
+        const canShowVipSummaryChip = Boolean(
+          (typeof canDisplayVipGreenDotClient === "function" && canDisplayVipGreenDotClient()) ||
+          (typeof isCurrentUserVip === "function" && isCurrentUserVip())
+        );
+        if (canShowVipSummaryChip && s.onlyVipStreams) parts.push("VIP");
+
+        const gIdStr = String((state && state.genreId) || "all").trim();
+        const genreLabels = [];
+        if (gIdStr && gIdStr !== "all") {
+          const gMap = t === "s"
+            ? (typeof SERIES_GENRES_CLIENT === "object" && SERIES_GENRES_CLIENT ? SERIES_GENRES_CLIENT : {})
+            : (typeof MOVIE_GENRES_CLIENT === "object" && MOVIE_GENRES_CLIENT ? MOVIE_GENRES_CLIENT : {});
+          const gNum = Number(gIdStr);
+          for (const [gName, gVal] of Object.entries(gMap)) {
+            if (Number(gVal) === gNum) {
+              genreLabels.push(String(gName));
+              break;
+            }
+          }
+        }
+        const incGenres = Array.isArray(s.includedGenres) ? s.includedGenres : [];
+        for (const g of incGenres) {
+          const clean = String(g || "").trim();
+          if (clean && !genreLabels.some(x => x.toLowerCase() === clean.toLowerCase())) {
+            genreLabels.push(clean);
+          }
+        }
+        if (genreLabels.length > 0) {
+          const shownG = genreLabels.slice(0, 2);
+          if (genreLabels.length > 2) shownG.push("+" + (genreLabels.length - 2));
+          parts.push(shownG.join(", "));
+        }
+
+        const activeCompanyId = String((state && state.currentCompanyId) || "").trim();
+        const incStudios = Array.isArray(s.includedStudios) ? s.includedStudios : [];
+        if (activeCompanyId || incStudios.length > 0) {
+          const studioIds = Array.from(new Set([activeCompanyId, ...incStudios].map(x => String(x || "").trim()).filter(Boolean)));
+          const sLabels = studioIds.slice(0, 1).map((sid) => {
+            if (typeof STUDIO_OPTIONS_CLIENT !== "undefined" && Array.isArray(STUDIO_OPTIONS_CLIENT)) {
+              const found = STUDIO_OPTIONS_CLIENT.find(st => String(st.id) === sid);
+              if (found && found.label) return found.label;
+            }
+            return "Studio";
+          });
+          if (studioIds.length > 1) sLabels.push("+" + (studioIds.length - 1));
+          parts.push(sLabels.join(" "));
+        }
 
         const rawIncPlatforms = Array.isArray(s.includedPlatforms) ? s.includedPlatforms : [];
         const normPlat = typeof normalizePlatformIdClient === "function" ? normalizePlatformIdClient : (v) => String(v || "").trim().toLowerCase();
@@ -1044,18 +1099,32 @@
           parts.push(pLabels.join(", "));
         }
 
-        const incGenres = Array.isArray(s.includedGenres) ? s.includedGenres : [];
-        if (incGenres.length > 0) {
-          const gLabels = incGenres.slice(0, 2);
-          if (incGenres.length > 2) gLabels.push("+" + (incGenres.length - 2));
-          parts.push(gLabels.join(", "));
+        const incEras = Array.isArray(s.includedEras) ? s.includedEras.filter(Boolean) : [];
+        if (incEras.length > 0) {
+          parts.push(incEras.slice(0, 1).join("") + (incEras.length > 1 ? (" +" + (incEras.length - 1)) : ""));
+        }
+
+        const incFsk = Array.isArray(s.includedFsk) ? s.includedFsk.filter(Boolean) : [];
+        if (incFsk.length > 0) {
+          parts.push("FSK " + incFsk.slice(0, 2).join("/"));
         }
 
         if (Number(s.minRating) > 0) {
           parts.push("ab " + Number(s.minRating).toFixed(1) + "★");
         }
+
+        const qf = [];
+        if (state && state.quickFilter4k) qf.push("4K");
+        if (state && state.quickFilterDe) qf.push("DE");
+        if (state && state.quickFilterQuality) qf.push("Top");
+        if (qf.length > 0) parts.push(qf.join("/"));
+
+        if (parts.length > 5) {
+          return parts.slice(0, 4).join(" · ") + " · +" + (parts.length - 4);
+        }
         return parts.join(" · ");
       }
+      if (typeof window !== "undefined") window.buildRandomPullFilterSummaryClient = buildRandomPullFilterSummaryClient;
 
       function ensureRandomPullStageElClient() {
         if (_tpRandomPullStageEl && document.body && document.body.contains(_tpRandomPullStageEl)) {
@@ -1108,8 +1177,11 @@
         const topBar = document.getElementById("topUnifiedBar");
         if (topBar) {
           const rect = topBar.getBoundingClientRect();
-          const topOffset = Math.max(40, Math.round(rect.bottom || 54));
+          const barVisible = rect.height > 4 && rect.bottom > 4;
+          const topOffset = barVisible ? Math.max(40, Math.round(rect.bottom || 54)) : 0;
           el.style.setProperty("--pull-top-offset", topOffset + "px");
+        } else {
+          el.style.setProperty("--pull-top-offset", "0px");
         }
 
         el.classList.remove("is-spring-back");
@@ -1227,6 +1299,8 @@
           }, 450);
         }
       }
+      window.syncRandomPullStageVisualClient = syncRandomPullStageVisualClient;
+      window.closeRandomPullStageVisualClient = closeRandomPullStageVisualClient;
 
       function applyElasticRandomOffsetClient(stagePx, armed, pullBarToo) {
         const clampedPx = Math.max(0, Math.min(134, Math.round(stagePx)));
@@ -1516,6 +1590,17 @@
           return true;
         };
 
+        const isHeroStagePullHandle = (targetEl) => {
+          if (!targetEl || typeof targetEl.closest !== "function") return false;
+          const stage = targetEl.closest("#detailHeroStageEl, #heroStageEl");
+          if (!stage) return false;
+          // Interaktive Elemente, Karussells, Player-Controls und aufgeklappte Beschreibungen unberührt lassen
+          if (targetEl.closest("button, a, select, input, textarea, label, .expandable-desc-box.is-expanded, .detail-carousel-wrap, .hero-dots-nav, .detail-cinema-player-dock, .cinema-top-hud, .cinema-pause-quick-bar, .cinema-end-overlay")) {
+            return false;
+          }
+          return true;
+        };
+
         // Elastische Gummiband-Kurve: anfangs spürbar nachgiebig, vor dem Auslösepunkt spürbar straffer (bis 132px)
         const computeElasticStagePx = (effPx) => {
           return Math.min(132, Math.round(136 * (1 - Math.exp(-Math.max(0, effPx) / 118))));
@@ -1540,6 +1625,13 @@
           if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("success");
           setTimeout(() => {
             closeRandomPullStageVisualClient();
+            const openDetailBd = getOpenDetailModalBackdropClient();
+            if (openDetailBd && openDetailBd.scrollTop > 0) {
+              openDetailBd.scrollTop = 0;
+            }
+            if (typeof detailCurtainCollapsed !== "undefined") {
+              detailCurtainCollapsed = false;
+            }
             wheelRandomLaunching = false;
             window.__tpRandomPullJustEndedAt = Date.now();
             if (typeof triggerRandom === "function") triggerRandom();
@@ -1650,16 +1742,18 @@
           ev.stopPropagation();
         }, { passive: false, capture: true });
 
-        // --- B. Maus-Zug kräftig nach unten an der Suchleiste/Topbar (Desktop) ---
+        // --- B. Maus-Zug kräftig nach unten an der Suchleiste/Topbar oder Hero-/Detail-Bühne (Desktop) ---
         document.addEventListener("mousedown", (ev) => {
           if (ev.button !== 0 || isBlockedForRandomGesture()) return;
-          if (!isTopBarPullHandle(ev.target)) return;
+          const inBarHandle = isTopBarPullHandle(ev.target);
+          const inHeroHandle = !inBarHandle && canPageTopRandomPull() && isHeroStagePullHandle(ev.target);
+          if (!inBarHandle && !inHeroHandle) return;
           // Text-Markierung im bereits fokussierten Suchfeld mit Inhalt nicht stören
           const inp = document.getElementById("searchInput");
           if (inp && ev.target === inp && document.activeElement === inp && String(inp.value || "").trim().length > 0) {
             return;
           }
-          pullMode = "bar";
+          pullMode = inBarHandle ? "bar" : "page_top";
           pullStartX = ev.clientX;
           pullStartY = ev.clientY;
           pullActive = false;
@@ -1684,7 +1778,7 @@
           const dy = ev.clientY - pullStartY;
           const MOUSE_DEADZONE_PX = 22;
           if (!pullActive) {
-            if (dy > MOUSE_DEADZONE_PX && dy > Math.abs(dx) * 1.9) {
+            if (dy > MOUSE_DEADZONE_PX && dy > Math.abs(dx) * 1.9 && (pullMode === "bar" || canPageTopRandomPull())) {
               pullActive = true;
               window.__tpRandomPullActive = true;
               try { window.getSelection()?.removeAllRanges(); } catch (_e) {}
@@ -1710,7 +1804,7 @@
             : (ratio >= 0.6 ? "Fast bereit — noch weiterziehen" : "Zufalls-Titel ziehen");
           const subTxt = (pullArmed ? "Filter: " : "Maus weiter nach unten ziehen · ") + filterSummary;
 
-          applyElasticRandomOffsetClient(stagePx, pullArmed, true);
+          applyElasticRandomOffsetClient(stagePx, pullArmed, pullMode === "bar");
           syncRandomPullStageVisualClient({
             heightPx: stagePx,
             ratio: ratio,
@@ -2246,7 +2340,11 @@
                 if (mySearchGen !== _tpLocalSearchGen || myStrictLocalSeq !== liveSearchReqSeq) return;
                 if (fbRes && fbRes.ok !== false && Array.isArray(fbRes.items) && fbRes.items.length > 0) {
                   state._v1OnlySearchMode = false;
-                  state._searchFallbackBannerText = isOnlyVipLiveZero
+                  const canShowVipLiveFallback = Boolean(
+                    (typeof canDisplayVipGreenDotClient === "function" && canDisplayVipGreenDotClient()) ||
+                    (typeof isCurrentUserVip === "function" && isCurrentUserVip())
+                  );
+                  state._searchFallbackBannerText = (isOnlyVipLiveZero && canShowVipLiveFallback)
                     ? ('0 Treffer in deinem VIP-Katalog für „' + q + '“ – zeige passende Treffer aus allen Anbietern (Fallback).')
                     : '';
                   lastLiveAutocompleteAppliedKey = strictLocalKey;

@@ -11,6 +11,11 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  Sparkles,
+  Bell,
+  Moon,
+  Sun,
+  Zap,
 } from 'lucide-react';
 import { ConsoleLogEntry, WorkerEnvVar, WorkerRequestData } from '../types/worker';
 import { executeWorkerSandbox, SimulatedKVNamespace } from '../utils/workerSandbox';
@@ -26,7 +31,166 @@ interface NetflixTmaSimulatorProps {
 }
 
 type ViewportPreset = 'full' | 'tv' | 'mobile';
-type AuthPersona = 'admin_vip' | 'standard_user' | 'external_guest';
+type AuthPersona = 'admin_vip' | 'vip_user' | 'standard_user' | 'external_guest';
+type PreviewTheme = 'dark' | 'light' | 'cyberpunk';
+
+const SANDBOX_DEFAULT_BOT_TOKEN = '000000:test_bot_token_000000';
+const SIM_VIP_MOVIE_IDS = new Set<number>([157336, 693134, 155, 872585]);
+const SIM_VIP_SERIES_IDS = new Set<number>([1396, 70523, 95396]);
+
+function isVipPersona(persona: AuthPersona): boolean {
+  return persona === 'admin_vip' || persona === 'vip_user';
+}
+
+function getPersonaUser(persona: AuthPersona) {
+  if (persona === 'admin_vip') {
+    return { id: 100998877, first_name: 'Admin', username: 'teleport_admin', language_code: 'de' };
+  }
+  if (persona === 'vip_user') {
+    return { id: 200887766, first_name: 'Lena', username: 'teleport_vip', language_code: 'de' };
+  }
+  if (persona === 'standard_user') {
+    return { id: 55443322, first_name: 'Max', username: 'kino_fan', language_code: 'de' };
+  }
+  return null;
+}
+
+async function signSimulatedTelegramInitData(
+  user: { id: number; first_name: string; username: string; language_code: string } | null,
+  botToken: string
+): Promise<string> {
+  if (!user) return '';
+  const authDate = String(Math.floor(Date.now() / 1000));
+  const userJson = JSON.stringify(user);
+  const dataCheckString = `auth_date=${authDate}\nuser=${userJson}`;
+  let hashHex = '';
+  try {
+    if (typeof crypto !== 'undefined' && crypto.subtle) {
+      const enc = new TextEncoder();
+      const secretKey = await crypto.subtle.importKey(
+        'raw',
+        enc.encode('WebAppData'),
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['sign']
+      );
+      const botKeyRaw = await crypto.subtle.sign('HMAC', secretKey, enc.encode(botToken || SANDBOX_DEFAULT_BOT_TOKEN));
+      const dataKey = await crypto.subtle.importKey(
+        'raw',
+        botKeyRaw,
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['sign']
+      );
+      const sigBuf = await crypto.subtle.sign('HMAC', dataKey, enc.encode(dataCheckString));
+      hashHex = Array.from(new Uint8Array(sigBuf))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+  } catch {
+    hashHex = '';
+  }
+  return `user=${encodeURIComponent(userJson)}&auth_date=${authDate}&hash=${hashHex || '0000000000000000000000000000000000000000000000000000000000000000'}`;
+}
+
+function isSimVipTitle(typeCode: string, tmdbId: number): boolean {
+  const isSeries = typeCode === 's' || typeCode === 'tv' || typeCode === 'series';
+  return isSeries ? SIM_VIP_SERIES_IDS.has(tmdbId) : SIM_VIP_MOVIE_IDS.has(tmdbId);
+}
+
+function buildSimVipMovieFiles(tmdbId: number, title: string) {
+  const safeSlug = String(title || `Film_${tmdbId}`)
+    .replace(/[^a-zA-Z0-9ÄÖÜäöüß]+/g, '.')
+    .replace(/^\.+|\.+$/g, '') || `Film_${tmdbId}`;
+  const f4kName = `${safeSlug}.2160p.UHD.BluRay.HDR10.DE.EN.HEVC.mkv`;
+  const f1080Name = `${safeSlug}.1080p.WEB-DL.DE.EN.x264.mkv`;
+  return [
+    {
+      telegram_file_id: `BAACAgIAAxkSIM_VIP_M_${tmdbId}_4K`,
+      fileId: `BAACAgIAAxkSIM_VIP_M_${tmdbId}_4K`,
+      file_id: `BAACAgIAAxkSIM_VIP_M_${tmdbId}_4K`,
+      quality: '4K UHD',
+      resolution: '2160p',
+      size: '14.8 GB',
+      file_size: 15891378995,
+      fileSizeBytes: 15891378995,
+      file_name: f4kName,
+      fileName: f4kName,
+      raw_filename: f4kName,
+      rawFilename: f4kName,
+      version_label: '4K UHD HDR10 · DE/EN',
+      versionLabel: '4K UHD HDR10 · DE/EN',
+      tags: '4K HDR10 DE/EN Atmos',
+      audioLang: 'DE / EN',
+      codec: 'HEVC',
+      channel_id: '-1001999888777',
+      channelId: '-1001999888777',
+      message_id: 10000 + (tmdbId % 9000),
+      msgId: 10000 + (tmdbId % 9000),
+    },
+    {
+      telegram_file_id: `BAACAgIAAxkSIM_VIP_M_${tmdbId}_1080P`,
+      fileId: `BAACAgIAAxkSIM_VIP_M_${tmdbId}_1080P`,
+      file_id: `BAACAgIAAxkSIM_VIP_M_${tmdbId}_1080P`,
+      quality: '1080p Full HD',
+      resolution: '1080p',
+      size: '4.6 GB',
+      file_size: 4939212390,
+      fileSizeBytes: 4939212390,
+      file_name: f1080Name,
+      fileName: f1080Name,
+      raw_filename: f1080Name,
+      rawFilename: f1080Name,
+      version_label: '1080p Full HD · DE/EN',
+      versionLabel: '1080p Full HD · DE/EN',
+      tags: '1080p DE/EN DD+ 5.1',
+      audioLang: 'DE / EN',
+      codec: 'H.264',
+      channel_id: '-1001999888777',
+      channelId: '-1001999888777',
+      message_id: 20000 + (tmdbId % 9000),
+      msgId: 20000 + (tmdbId % 9000),
+    },
+  ];
+}
+
+function buildSimVipSeriesFiles(tmdbId: number, title: string, seasonNum = 1) {
+  const safeSlug = String(title || `Serie_${tmdbId}`)
+    .replace(/[^a-zA-Z0-9ÄÖÜäöüß]+/g, '.')
+    .replace(/^\.+|\.+$/g, '') || `Serie_${tmdbId}`;
+  const sPad = String(seasonNum).padStart(2, '0');
+  const rows: any[] = [];
+  for (let ep = 1; ep <= 6; ep++) {
+    const ePad = String(ep).padStart(2, '0');
+    const epName = `${safeSlug}.S${sPad}E${ePad}.2160p.WEB-DL.HDR10.DE.EN.HEVC.mkv`;
+    rows.push({
+      season: seasonNum,
+      episode: ep,
+      telegram_file_id: `BAACAgIAAxkSIM_VIP_S_${tmdbId}_S${sPad}E${ePad}_4K`,
+      fileId: `BAACAgIAAxkSIM_VIP_S_${tmdbId}_S${sPad}E${ePad}_4K`,
+      file_id: `BAACAgIAAxkSIM_VIP_S_${tmdbId}_S${sPad}E${ePad}_4K`,
+      quality: '4K UHD',
+      resolution: '2160p',
+      size: '3.2 GB',
+      file_size: 3435973836,
+      fileSizeBytes: 3435973836,
+      file_name: epName,
+      fileName: epName,
+      raw_filename: epName,
+      rawFilename: epName,
+      version_label: '4K UHD HDR10 · DE/EN',
+      versionLabel: '4K UHD HDR10 · DE/EN',
+      tags: '4K HDR10 DE/EN',
+      audioLang: 'DE / EN',
+      codec: 'HEVC',
+      channel_id: '-1001999888777',
+      channelId: '-1001999888777',
+      message_id: 30000 + (tmdbId % 5000) + ep,
+      msgId: 30000 + (tmdbId % 5000) + ep,
+    });
+  }
+  return rows;
+}
 
 export interface UseSwipeableOptions {
   onSwipedUp?: (deltaY: number, velocityY: number) => void;
@@ -683,15 +847,24 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [viewportPreset, setViewportPreset] = useState<ViewportPreset>('full');
   const [authPersona, setAuthPersona] = useState<AuthPersona>('admin_vip');
+  const [previewTheme, setPreviewTheme] = useState<PreviewTheme>('dark');
+  const previewThemeRef = useRef<PreviewTheme>('dark');
+  previewThemeRef.current = previewTheme;
+  const [previewLiteMode, setPreviewLiteMode] = useState<'auto' | 'lite' | 'full'>('auto');
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [lastApiRoute, setLastApiRoute] = useState<string>('/app');
   const [lastDurationMs, setLastDurationMs] = useState<number>(0);
   const [simWebAppAction, setSimWebAppAction] = useState<{ kind: 'close' | 'open_link'; url?: string } | null>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const workspaceContainerRef = useRef<HTMLDivElement>(null);
+  const simVipAlertsRef = useRef<Map<string, { media_id: string; type_code: 'm' | 's'; tmdb_id: number; status: 'watching' | 'available'; notify_app: boolean; notify_bot: boolean; created_at: number; app_acked_at: number }>>(new Map());
 
   const buildEnvMap = useCallback(() => {
     const map: Record<string, string> = {
+      TELEGRAM_BOT_TOKEN: SANDBOX_DEFAULT_BOT_TOKEN,
+      AUTH_BOT_TOKEN: SANDBOX_DEFAULT_BOT_TOKEN,
+      USER_ID_PEPPER: 'studio_sandbox_pepper_v14',
+      SESSION_HMAC_SECRET: 'studio_sandbox_session_secret_v14',
       ADMIN_IDS: '100998877',
       TELEGRAM_ADMIN_IDS: '100998877',
     };
@@ -703,17 +876,9 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
 
   // Inject bridge script into the TelePort HTML so all fetch('/api/...') calls route through executeWorkerSandbox
   const buildInjectedMiniAppHtml = useCallback(
-    (rawHtml: string, persona: AuthPersona) => {
-      const personaUser =
-        persona === 'admin_vip'
-          ? { id: 100998877, first_name: 'Admin', username: 'teleport_admin', language_code: 'de' }
-          : persona === 'standard_user'
-            ? { id: 55443322, first_name: 'Max', username: 'kino_fan', language_code: 'de' }
-            : null;
-
-      const simulatedInitData = personaUser
-        ? `user=${encodeURIComponent(JSON.stringify(personaUser))}&auth_date=${Math.floor(Date.now() / 1000)}&hash=sim_valid_hmac`
-        : '';
+    (rawHtml: string, persona: AuthPersona, signedInitData: string, theme: PreviewTheme) => {
+      const personaUser = getPersonaUser(persona);
+      const simulatedInitData = personaUser ? signedInitData : '';
 
       const bridgeScript = `
 <script>
@@ -721,13 +886,29 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
   const PERSONA = ${JSON.stringify(persona)};
   const PERSONA_USER = ${JSON.stringify(personaUser)};
   const SIM_INIT_DATA = ${JSON.stringify(simulatedInitData)};
+  const SIM_INITIAL_THEME = ${JSON.stringify(theme)};
 
-  // Clear stale session token when persona changes so initAuthSession() always authenticates the active persona
+  // Clear stale session & VIP storage when persona changes so non-VIP personas stay strictly Zero-Knowledge
   try {
     const prevPersona = sessionStorage.getItem("__tma_sim_active_persona__");
     if (prevPersona !== PERSONA || !PERSONA_USER) {
       localStorage.removeItem("tma_session_token");
+      localStorage.removeItem("tma_auth_user_v1");
+      localStorage.removeItem("tp_vip_watch_alerts_v1");
+      localStorage.removeItem("tp_v1_session_token");
+      localStorage.removeItem("tp_v1_device_id");
+      localStorage.removeItem("tp_v1_catalog_key_b64");
+      sessionStorage.removeItem("tp_vip_watch_alerts_etag_v1");
+      sessionStorage.removeItem("tp_vip_watch_alerts_last_sync_v1");
       sessionStorage.setItem("__tma_sim_active_persona__", PERSONA);
+    }
+    if (SIM_INITIAL_THEME) {
+      localStorage.setItem("tma_ui_theme", SIM_INITIAL_THEME);
+      document.addEventListener("DOMContentLoaded", function() {
+        try {
+          if (document.body) document.body.setAttribute("data-theme", SIM_INITIAL_THEME);
+        } catch (_tErr) {}
+      });
     }
   } catch (e) {}
 
@@ -945,6 +1126,11 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
       }
     };
     window.Telegram = { WebApp: webAppObj };
+    if (PERSONA === "admin_vip" || PERSONA === "vip_user") {
+      // Im Studio-Sandbox gibt es keine lokale D1-Keyring-Provisionierung:
+      // Film-Schlüssel-Onboarding-Karte standardmäßig einklappen, damit die VIP-Hero-Bühne sofort vollflächig sichtbar ist.
+      window._tpStatusBannerDismissed = true;
+    }
   } else {
     window.Telegram = {
       WebApp: {
@@ -1109,7 +1295,11 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
 
       const rawBody = res.response.body || '';
       if (rawBody.trim().startsWith('<!DOCTYPE') || rawBody.includes('<html')) {
-        setSrcDocHtml(buildInjectedMiniAppHtml(rawBody, authPersona));
+        const signedInit = await signSimulatedTelegramInitData(
+          getPersonaUser(authPersona),
+          envMap.AUTH_BOT_TOKEN || envMap.TELEGRAM_BOT_TOKEN || SANDBOX_DEFAULT_BOT_TOKEN
+        );
+        setSrcDocHtml(buildInjectedMiniAppHtml(rawBody, authPersona, signedInit, previewThemeRef.current));
       } else {
         setSrcDocHtml(`<!DOCTYPE html><html><body style="background:#141414;color:#f8fafc;font-family:sans-serif;padding:2rem;">
           <h2 style="color:#e50914;">Mini-App Vorschau</h2>
@@ -1236,13 +1426,150 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
       }
       if (data.type !== 'TMA_SANDBOX_FETCH_REQUEST') return;
 
-      const { reqId, url, method, headers, body } = data;
+      const { reqId, url, method, headers, body, persona: reqPersona } = data;
+      const activePersona: AuthPersona =
+        reqPersona === 'admin_vip' || reqPersona === 'vip_user' || reqPersona === 'standard_user' || reqPersona === 'external_guest'
+          ? reqPersona
+          : authPersona;
+      const vipSimActive = isVipPersona(activePersona);
       const envMap = buildEnvMap();
+      const rawUrl = String(url || '/api/tma/discover');
+      const parsedUrl = new URL(rawUrl, 'https://edge-worker.workers.dev');
+      const pathname = parsedUrl.pathname;
+      const httpMethod = String(method || 'GET').toUpperCase();
+      const replyOrigin =
+        window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
+
+      const sendSandboxReply = (status: number, bodyText: string, respHeaders?: Record<string, string>) => {
+        event.source?.postMessage(
+          {
+            type: 'TMA_SANDBOX_FETCH_RESPONSE',
+            reqId,
+            status,
+            headers: respHeaders || { 'content-type': 'application/json' },
+            body: bodyText,
+          },
+          { targetOrigin: replyOrigin }
+        );
+      };
 
       const startMs = performance.now();
+
+      // Studio-Sandbox Intercept für /api/v1/alerts & /api/v1/alerts/ack (da im Browser-Sandbox kein D1 existiert)
+      if (pathname === '/api/v1/alerts' || pathname === '/api/v1/alerts/ack') {
+        setLastApiRoute(`${httpMethod} ${pathname}`);
+        setLastDurationMs(Math.round(performance.now() - startMs));
+        if (!vipSimActive) {
+          sendSandboxReply(403, JSON.stringify({ ok: false, error: 'VIP access required' }));
+          return;
+        }
+        const store = simVipAlertsRef.current;
+        if (pathname === '/api/v1/alerts' && httpMethod === 'GET') {
+          const alerts = Array.from(store.values());
+          sendSandboxReply(200, JSON.stringify({ ok: true, alerts }), {
+            'content-type': 'application/json',
+            etag: `"sim_alerts_${alerts.length}"`,
+          });
+          return;
+        }
+        let parsedBody: any = {};
+        try {
+          parsedBody = body ? JSON.parse(body) : {};
+        } catch {
+          parsedBody = {};
+        }
+        if (pathname === '/api/v1/alerts' && httpMethod === 'POST') {
+          const action = String(parsedBody.action || 'subscribe');
+          const mid = String(parsedBody.media_id || '').trim();
+          const tCode: 'm' | 's' = parsedBody.type_code === 's' ? 's' : 'm';
+          const tid = Number(parsedBody.tmdb_id || 0);
+          if (action === 'unsubscribe') {
+            store.delete(mid);
+            sendSandboxReply(200, JSON.stringify({ ok: true, status: 'unsubscribed', media_id: mid }));
+            return;
+          }
+          if (isSimVipTitle(tCode, tid)) {
+            sendSandboxReply(200, JSON.stringify({ ok: true, already_available: true, media_id: mid }));
+            return;
+          }
+          store.set(mid, {
+            media_id: mid,
+            type_code: tCode,
+            tmdb_id: tid,
+            status: 'watching',
+            notify_app: true,
+            notify_bot: Boolean(parsedBody.notify_bot),
+            created_at: Date.now(),
+            app_acked_at: 0,
+          });
+          sendSandboxReply(200, JSON.stringify({ ok: true, status: 'watching', media_id: mid, notify_bot: Boolean(parsedBody.notify_bot) }));
+          return;
+        }
+        if (pathname === '/api/v1/alerts/ack' && httpMethod === 'POST') {
+          const ids: string[] = Array.isArray(parsedBody.media_ids) ? parsedBody.media_ids : [];
+          for (const id of ids) {
+            const cur = store.get(id);
+            if (cur) {
+              cur.app_acked_at = Date.now();
+              store.set(id, cur);
+            }
+          }
+          sendSandboxReply(200, JSON.stringify({ ok: true, acked: ids.length }));
+          return;
+        }
+      }
+
+      // Studio-Sandbox Intercept für /api/tma/stream in VIP-Vorschau
+      if (pathname === '/api/tma/stream' && httpMethod === 'POST') {
+        setLastApiRoute(`POST ${pathname}`);
+        setLastDurationMs(Math.round(performance.now() - startMs));
+        if (!vipSimActive) {
+          sendSandboxReply(403, JSON.stringify({ ok: false, error: 'VIP access required' }));
+          return;
+        }
+        sendSandboxReply(
+          200,
+          JSON.stringify({
+            ok: true,
+            delivered: true,
+            simulated: true,
+            message: 'Studio-Vorschau: Stream wurde simuliert an deinen Telegram-Chat gesendet.',
+          })
+        );
+        return;
+      }
+
+      // Studio-Sandbox Intercept für D1-abhängige /api/v1/* Hintergrund-Calls (ohne D1 im Browser)
+      // Verhindert 503-Fehlermeldungen & Rate-Limit-Warnungen in der Studio-Konsole.
+      if (
+        pathname === '/api/v1/auth/bootstrap-device' ||
+        pathname === '/api/v1/envelopes/self' ||
+        pathname === '/api/v1/devices' ||
+        pathname === '/api/v1/catalog/sync' ||
+        pathname === '/api/v1/user-state' ||
+        pathname === '/api/v1/recovery/sync'
+      ) {
+        setLastApiRoute(`${httpMethod} ${pathname}`);
+        setLastDurationMs(Math.round(performance.now() - startMs));
+        if (pathname === '/api/v1/envelopes/self') {
+          sendSandboxReply(200, JSON.stringify({ ok: true, simulated: true, envelopes: [], active_key_version: 1 }));
+          return;
+        }
+        if (pathname === '/api/v1/devices') {
+          sendSandboxReply(200, JSON.stringify({ ok: true, simulated: true, devices: [] }));
+          return;
+        }
+        if (pathname === '/api/v1/catalog/sync') {
+          sendSandboxReply(200, JSON.stringify({ ok: true, simulated: true, revision_id: 0, latest_revision_id: 0, entries: [], items: [] }));
+          return;
+        }
+        sendSandboxReply(200, JSON.stringify({ ok: true, simulated: true, sandbox: true }));
+        return;
+      }
+
       const reqData: WorkerRequestData = {
-        method: method || 'GET',
-        url: url || '/api/tma/discover',
+        method: httpMethod,
+        url: rawUrl,
         headers: headers || { Accept: 'application/json' },
         body: body || '',
         cf: {
@@ -1260,26 +1587,248 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
       if (onAppendLogsRef.current && res.logs.length > 0) {
         onAppendLogsRef.current(res.logs);
       }
-      setLastApiRoute(`${reqData.method} ${reqData.url.split('?')[0]}`);
+      setLastApiRoute(`${reqData.method} ${pathname}`);
       setLastDurationMs(Math.round(performance.now() - startMs));
 
-      const replyOrigin =
-        window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
-      event.source?.postMessage(
-        {
-          type: 'TMA_SANDBOX_FETCH_RESPONSE',
-          reqId,
-          status: res.response.status,
-          headers: res.response.headers,
-          body: res.response.body,
-        },
-        { targetOrigin: replyOrigin }
-      );
+      let responseStatus = res.response.status;
+      let responseBody = res.response.body;
+
+      // Im Studio-Browser-Sandbox gibt es keine echte D1-Datenbank:
+      // 503-Antworten auf Hintergrund-Endpunkte (z. B. /api/tma/saved, /api/user/profiles, /api/v1/*)
+      // sauber als leere 200-Sandbox-Antwort abfangen, damit die Vorschau-Konsole fehlerfrei bleibt.
+      if (
+        responseStatus === 503 &&
+        (pathname.startsWith('/api/v1/') || pathname.startsWith('/api/tma/') || pathname.startsWith('/api/user/') || pathname.startsWith('/api/wishes'))
+      ) {
+        responseStatus = 200;
+        responseBody = JSON.stringify({
+          ok: true,
+          simulated: true,
+          sandbox: true,
+          items: [],
+          saved: [],
+          savedKeys: [],
+          folders: [],
+          profiles: [],
+          wishes: [],
+          devices: [],
+          envelopes: [],
+        });
+      }
+
+      // Studio-Vorschau Persona- & VIP-Overlay (ohne D1-Datenbank im Browser-Sandbox)
+      try {
+        if (pathname === '/api/tma/auth') {
+          const pUser = getPersonaUser(activePersona);
+          let payload: any = {};
+          try {
+            payload = responseBody ? JSON.parse(responseBody) : {};
+          } catch {
+            payload = {};
+          }
+          if (pUser) {
+            const isAdmin = activePersona === 'admin_vip';
+            const isVip = vipSimActive;
+            const prevUser = payload && typeof payload.user === 'object' && payload.user ? payload.user : {};
+            payload = {
+              ...payload,
+              ok: true,
+              authenticated: true,
+              isAdmin,
+              isVip,
+              hasCatalogAccess: isVip,
+              sessionToken: payload.sessionToken || `sim_sess_${activePersona}_${pUser.id}`,
+              user: {
+                ...prevUser,
+                id: String(pUser.id),
+                telegramId: String(pUser.id),
+                firstName: pUser.first_name,
+                tgUsername: pUser.username,
+                customUsername: prevUser.customUsername || pUser.username,
+                isAdmin,
+                isVip,
+                hasCatalogAccess: isVip,
+                isGuestPass: false,
+                is_guest: false,
+                isRevoked: false,
+              },
+            };
+            responseStatus = 200;
+            responseBody = JSON.stringify(payload);
+          } else {
+            payload = {
+              ...payload,
+              ok: true,
+              authenticated: false,
+              isAdmin: false,
+              isVip: false,
+              hasCatalogAccess: false,
+              user: null,
+            };
+            responseStatus = 200;
+            responseBody = JSON.stringify(payload);
+          }
+        } else if (
+          responseStatus === 200 &&
+          (pathname === '/api/tma/discover' || pathname === '/api/tma/search' || pathname === '/api/tma/home')
+        ) {
+          const parsed = JSON.parse(responseBody);
+          const enrichList = (arr: any[]) => {
+            if (!Array.isArray(arr)) return arr;
+            return arr.map((it) => {
+              if (!it || typeof it !== 'object') return it;
+              const tc = it.typeCode === 's' || it.mediaType === 'tv' || it.type === 'series' ? 's' : 'm';
+              const idNum = Number(it.id || it.tmdbId || 0);
+              const vipHit = vipSimActive && isSimVipTitle(tc, idNum);
+              if (vipHit) {
+                return {
+                  ...it,
+                  vipQuality: it.vipQuality || '4K HDR',
+                  hasVipStreams: true,
+                  inCatalog: true,
+                  isVipAvailable: true,
+                };
+              }
+              return {
+                ...it,
+                vipQuality: '',
+                hasVipStreams: false,
+                inCatalog: false,
+                isVipAvailable: false,
+              };
+            });
+          };
+          if (Array.isArray(parsed.items)) {
+            parsed.items = enrichList(parsed.items);
+            const wantVipOnly =
+              parsedUrl.searchParams.get('vipOnly') === '1' ||
+              parsedUrl.searchParams.get('onlyVip') === '1' ||
+              parsedUrl.searchParams.get('provider') === 'vip';
+            if (wantVipOnly && vipSimActive) {
+              parsed.items = parsed.items.filter((it: any) => it && it.hasVipStreams);
+            }
+          }
+          if (Array.isArray(parsed.heroItems)) parsed.heroItems = enrichList(parsed.heroItems);
+          if (Array.isArray(parsed.movies)) parsed.movies = enrichList(parsed.movies);
+          if (Array.isArray(parsed.series)) parsed.series = enrichList(parsed.series);
+          if (Array.isArray(parsed.results)) parsed.results = enrichList(parsed.results);
+          responseBody = JSON.stringify(parsed);
+        } else if (responseStatus === 200 && pathname === '/api/tma/details') {
+          const parsed = JSON.parse(responseBody);
+          const tc = parsedUrl.searchParams.get('type') === 's' || parsed.typeCode === 's' ? 's' : 'm';
+          const idNum = Number(parsedUrl.searchParams.get('id') || parsed.id || 0);
+          const vipHit = vipSimActive && isSimVipTitle(tc, idNum);
+          if (vipHit) {
+            if (tc === 'm') {
+              const simFiles = buildSimVipMovieFiles(idNum, parsed.title || parsed.name || '');
+              parsed.files = Array.isArray(parsed.files) && parsed.files.length > 0 ? parsed.files : simFiles;
+              parsed.allStreamFiles = parsed.files;
+              parsed.vipQuality = '4K HDR';
+              parsed.hasVipStreams = true;
+              parsed.inCatalog = true;
+            } else {
+              const simEpFiles = buildSimVipSeriesFiles(idNum, parsed.title || parsed.name || '', 1);
+              parsed.allStreamFiles = Array.isArray(parsed.allStreamFiles) && parsed.allStreamFiles.length > 0 ? parsed.allStreamFiles : simEpFiles;
+              parsed.firstVipSeason = 1;
+              parsed.vipQuality = '4K HDR';
+              parsed.hasVipStreams = true;
+              parsed.inCatalog = true;
+            }
+          } else {
+            parsed.files = [];
+            parsed.allStreamFiles = [];
+            parsed.vipQuality = '';
+            parsed.hasVipStreams = false;
+            parsed.inCatalog = false;
+          }
+          responseBody = JSON.stringify(parsed);
+        } else if (responseStatus === 200 && pathname === '/api/tma/season') {
+          const parsed = JSON.parse(responseBody);
+          const idNum = Number(parsedUrl.searchParams.get('id') || parsed.seriesId || 0);
+          const seasonNum = Number(parsedUrl.searchParams.get('season') || parsed.season_number || 1);
+          const vipHit = vipSimActive && isSimVipTitle('s', idNum);
+          if (vipHit && Array.isArray(parsed.episodes)) {
+            const simEpFiles = buildSimVipSeriesFiles(idNum, parsed.name || `Serie_${idNum}`, seasonNum);
+            parsed.episodes = parsed.episodes.map((ep: any, idx: number) => {
+              const matchFile = simEpFiles[idx] || simEpFiles[0];
+              return {
+                ...ep,
+                files: Array.isArray(ep.files) && ep.files.length > 0 ? ep.files : (matchFile ? [matchFile] : []),
+                hasVipStreams: true,
+              };
+            });
+          } else if (Array.isArray(parsed.episodes)) {
+            parsed.episodes = parsed.episodes.map((ep: any) => ({ ...ep, files: [], hasVipStreams: false }));
+          }
+          responseBody = JSON.stringify(parsed);
+        }
+      } catch {
+        // Keep raw worker response if JSON parsing fails
+      }
+
+      sendSandboxReply(responseStatus, responseBody, res.response.headers);
     };
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [activeWorkerCode, workerCode, buildEnvMap, kvNamespace]);
+  }, [activeWorkerCode, workerCode, buildEnvMap, kvNamespace, authPersona]);
+
+  const applyThemeToIframe = useCallback((nextTheme: PreviewTheme) => {
+    setPreviewTheme(nextTheme);
+    try {
+      const win = iframeRef.current?.contentWindow as (Window & { applyUiThemeClient?: (t: string) => void }) | null;
+      const doc = iframeRef.current?.contentDocument;
+      if (win && typeof win.applyUiThemeClient === 'function') {
+        win.applyUiThemeClient(nextTheme);
+      } else if (doc?.body) {
+        doc.body.setAttribute('data-theme', nextTheme);
+        win?.localStorage?.setItem('tma_ui_theme', nextTheme);
+      }
+    } catch {
+      // Ignore cross-context theme errors
+    }
+  }, []);
+
+  const togglePreviewLiteMode = useCallback(() => {
+    const nextMode: 'auto' | 'lite' | 'full' = previewLiteMode === 'lite' ? 'full' : 'lite';
+    setPreviewLiteMode(nextMode);
+    try {
+      const win = iframeRef.current?.contentWindow as
+        | (Window & { setTeleportPerfModePrefClient?: (m: string) => void })
+        | null;
+      const doc = iframeRef.current?.contentDocument;
+      if (win && typeof win.setTeleportPerfModePrefClient === 'function') {
+        win.setTeleportPerfModePrefClient(nextMode);
+      } else if (doc?.body) {
+        doc.body.setAttribute('data-perf', nextMode === 'lite' ? 'lite' : 'full');
+        win?.localStorage?.setItem('tma_perf_mode', nextMode);
+      }
+    } catch {
+      // Ignore cross-context lite mode errors
+    }
+  }, [previewLiteMode]);
+
+  const triggerPreviewVipAlertBanner = useCallback(() => {
+    if (!isVipPersona(authPersona)) return;
+    try {
+      const win = iframeRef.current?.contentWindow as
+        | (Window & { renderVipAvailableBannerClient?: (items: any[]) => void })
+        | null;
+      if (win && typeof win.renderVipAvailableBannerClient === 'function') {
+        win.renderVipAvailableBannerClient([
+          {
+            mediaId: 'm_603',
+            typeCode: 'm',
+            tmdbId: 603,
+            title: 'Matrix',
+            quality: '4K UHD · HDR10',
+          },
+        ]);
+      }
+    } catch {
+      // Ignore preview alert errors
+    }
+  }, [authPersona]);
 
   const focusSimulatorIframe = useCallback(() => {
     try {
@@ -1467,20 +2016,20 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Auth Persona Switcher */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {/* Auth Persona Switcher (4 Rollen inkl. echter VIP-Vorschau vs. Zero-Knowledge Non-VIP) */}
           <div className="flex items-center bg-white/[0.04] p-0.5 rounded-lg border border-white/[0.07]">
             <button
               onClick={() => {
                 triggerHapticFeedback(10);
                 setAuthPersona('admin_vip');
               }}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+              className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
                 authPersona === 'admin_vip'
-                  ? 'bg-white text-slate-950 font-semibold'
+                  ? 'bg-emerald-400 text-slate-950 font-semibold'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
-              title="Simuliert verifizierten Telegram Admin + VIP Status"
+              title="Simuliert verifizierten Telegram Admin + VIP Status (mit VIP-Katalog, Streams & Benachrichtigungen)"
             >
               <ShieldCheck className="w-3.5 h-3.5" />
               <span>Admin &amp; VIP</span>
@@ -1488,14 +2037,29 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
             <button
               onClick={() => {
                 triggerHapticFeedback(10);
+                setAuthPersona('vip_user');
+              }}
+              className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                authPersona === 'vip_user'
+                  ? 'bg-emerald-400 text-slate-950 font-semibold'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+              title="Simuliert freigeschaltetes VIP-Mitglied (ohne Admin-Rechte)"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>VIP</span>
+            </button>
+            <button
+              onClick={() => {
+                triggerHapticFeedback(10);
                 setAuthPersona('standard_user');
               }}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+              className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
                 authPersona === 'standard_user'
                   ? 'bg-white text-slate-950 font-semibold'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
-              title="Simuliert regulären Telegram Mini-App Nutzer"
+              title="Simuliert regulären Telegram-Nutzer (Zero-Knowledge: sieht keinerlei VIP-Hinweise)"
             >
               <UserCheck className="w-3.5 h-3.5" />
               <span>Telegram User</span>
@@ -1505,17 +2069,98 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
                 triggerHapticFeedback(10);
                 setAuthPersona('external_guest');
               }}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+              className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
                 authPersona === 'external_guest'
                   ? 'bg-white text-slate-950 font-semibold'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
-              title="Simuliert externen Browser ohne Telegram initData (Gast / Web-Login)"
+              title="Simuliert externen Browser-Gast ohne Telegram initData (Zero-Knowledge)"
             >
               <Globe className="w-3.5 h-3.5" />
               <span>Gast / Browser</span>
             </button>
           </div>
+
+          {/* Live Theme Switcher (ohne Reload) */}
+          <div className="flex items-center bg-white/[0.04] p-0.5 rounded-lg border border-white/[0.07]">
+            <button
+              onClick={() => {
+                triggerHapticFeedback(8);
+                applyThemeToIframe('dark');
+              }}
+              className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                previewTheme === 'dark'
+                  ? 'bg-white/[0.14] text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+              title="Dunkel-Design"
+            >
+              <Moon className="w-3 h-3" />
+              <span className="hidden sm:inline">Dunkel</span>
+            </button>
+            <button
+              onClick={() => {
+                triggerHapticFeedback(8);
+                applyThemeToIframe('light');
+              }}
+              className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                previewTheme === 'light'
+                  ? 'bg-amber-300/25 text-amber-200'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+              title="Hell-Design"
+            >
+              <Sun className="w-3 h-3" />
+              <span className="hidden sm:inline">Hell</span>
+            </button>
+            <button
+              onClick={() => {
+                triggerHapticFeedback(8);
+                applyThemeToIframe('cyberpunk');
+              }}
+              className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                previewTheme === 'cyberpunk'
+                  ? 'bg-cyan-400/20 text-cyan-200'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+              title="Cyberpunk Harmony Design"
+            >
+              <Zap className="w-3 h-3" />
+              <span className="hidden sm:inline">Cyber</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              triggerHapticFeedback(8);
+              togglePreviewLiteMode();
+            }}
+            className={`flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
+              previewLiteMode === 'lite'
+                ? 'bg-amber-500/20 border-amber-400/50 text-amber-200 font-semibold'
+                : 'bg-white/[0.04] border-white/[0.07] text-slate-400 hover:text-slate-200'
+            }`}
+            title="Low-Power / Lite-Modus (wie am TV: 0 Blur, 0 Schatten, kompaktere Bilder) live testen"
+          >
+            <Zap className="w-3 h-3" />
+            <span className="hidden sm:inline">{previewLiteMode === 'lite' ? 'Lite Aktiv' : 'Lite'}</span>
+          </button>
+
+          {isVipPersona(authPersona) && (
+            <button
+              type="button"
+              onClick={() => {
+                triggerHapticFeedback(10);
+                triggerPreviewVipAlertBanner();
+              }}
+              className="flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 border border-emerald-400/35 transition-colors text-[11px] font-medium cursor-pointer"
+              title="Zeigt den VIP-Verfügbarkeits-Hinweis live in der Vorschau"
+            >
+              <Bell className="w-3.5 h-3.5" />
+              <span>VIP-Alarm</span>
+            </button>
+          )}
 
           {/* Viewport Size Switcher */}
           <div className="flex items-center bg-white/[0.04] p-0.5 rounded-lg border border-white/[0.07]">
@@ -1524,7 +2169,7 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
                 triggerHapticFeedback(10);
                 setViewportPreset('full');
               }}
-              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+              className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
                 viewportPreset === 'full'
                   ? 'bg-white/[0.14] text-white'
                   : 'text-slate-400 hover:text-slate-200'
@@ -1538,7 +2183,7 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
                 triggerHapticFeedback(10);
                 setViewportPreset('tv');
               }}
-              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+              className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
                 viewportPreset === 'tv'
                   ? 'bg-white/[0.14] text-white'
                   : 'text-slate-400 hover:text-slate-200'
@@ -1552,7 +2197,7 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
                 triggerHapticFeedback(10);
                 setViewportPreset('mobile');
               }}
-              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+              className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
                 viewportPreset === 'mobile'
                   ? 'bg-white/[0.14] text-white'
                   : 'text-slate-400 hover:text-slate-200'
@@ -1565,10 +2210,11 @@ export const NetflixTmaSimulator: React.FC<NetflixTmaSimulatorProps> = ({
 
           <button
             onClick={() => loadMiniApp(true)}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-slate-200 border border-white/[0.08] transition-colors text-[11px] font-medium cursor-pointer"
+            className="flex items-center gap-1 px-2 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-slate-200 border border-white/[0.08] transition-colors text-[11px] font-medium cursor-pointer"
+            title="Worker-Bundle & Vorschau neu laden"
           >
             <RotateCcw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-            <span>Neu laden</span>
+            <span className="hidden md:inline">Neu laden</span>
           </button>
 
           <button

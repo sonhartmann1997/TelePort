@@ -1179,7 +1179,7 @@
     <meta name="twitter:card" content="summary" />
     <meta name="twitter:title" content="TelePort – Dein privates Kino" />
     <meta name="twitter:description" content="Privater Film- & Serien-Katalog mit Ende-zu-Ende-Verschlüsselung." />
-    <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
+    <script defer fetchpriority="low" src="https://telegram.org/js/telegram-web-app.js"></script>
     <!-- @TMA_STATIC_CSS_START -->
     <style>
       :root {
@@ -1252,7 +1252,7 @@
       /* Goldener Schnitt (1 : 1.618 -> 61.8% : 38.2%) Grid-Architektur */
       .golden-grid {
         display: grid;
-        grid-template-columns: minmax(0, 1.618fr) minmax(270px, 1fr);
+        grid-template-columns: minmax(0, 1.618fr) minmax(min(100%, 270px), 1fr);
         gap: 14px;
         align-items: start;
       }
@@ -2163,12 +2163,16 @@
         color: #cbd5e1;
         line-height: 1.65;
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
         gap: 6px;
         background: rgba(15, 23, 42, 0.55);
         padding: 8px 10px;
         border-radius: 8px;
         border: 1px solid rgba(255, 255, 255, 0.06);
+      }
+      .account-info-grid > * {
+        min-width: 0;
+        overflow-wrap: anywhere;
       }
       .account-login-shell {
         border-color: rgba(56, 189, 248, 0.4);
@@ -2520,7 +2524,9 @@
         color: #0f172a;
       }
       body[data-theme="light"] .shortcut-cheat-card code {
-        color: #0284c7;
+        background: #e0f2fe;
+        border-color: rgba(2, 132, 199, 0.24);
+        color: #0369a1;
       }
       body[data-theme="light"] .scale-label {
         color: #0f172a;
@@ -2534,36 +2540,36 @@
         color: var(--tp-light-override-text) !important;
         border-color: var(--tp-light-override-border) !important;
       }
-      body[data-theme="light"] :is(.modal-body, .detail-content-body, .panel-box, .sidebar-body, .submodal-box) :is([style*="color:#f8fafc"], [style*="color:#e2e8f0"], [style*="color:#cbd5e1"]),
-      body[data-theme="light"] :is(.modal-body, .detail-content-body, .panel-box, .submodal-box) [style*="color:#fff"]:not(.btn):not(.ep-code-badge) {
+      body[data-theme="light"] :is(.modal-body, .detail-content-body, .panel-box, .sidebar-body, .submodal-box, .tp-overlay-card, .tp-acc-modal) :is([style*="color:#f8fafc"], [style*="color:#f3f4f6"], [style*="color:#f1f5f9"], [style*="color:#e2e8f0"], [style*="color:#cbd5e1"]),
+      body[data-theme="light"] :is(.modal-body, .detail-content-body, .panel-box, .submodal-box, .tp-overlay-card, .tp-acc-modal) [style*="color:#fff"]:not(.btn):not(.ep-code-badge) {
         color: var(--tp-light-override-text) !important;
       }
-      body[data-theme="light"] .panel-box .tp-dark-showcase-card :is([style*="color:#f8fafc"], [style*="color:#e2e8f0"], [style*="color:#cbd5e1"]),
+      body[data-theme="light"] .panel-box .tp-dark-showcase-card :is([style*="color:#f8fafc"], [style*="color:#f3f4f6"], [style*="color:#f1f5f9"], [style*="color:#e2e8f0"], [style*="color:#cbd5e1"]),
       body[data-theme="light"] .panel-box .tp-dark-showcase-card [style*="color:#fff"]:not(.btn):not(.ep-code-badge),
-      body[data-theme="light"] .tp-dark-showcase-card :is([style*="color:#f8fafc"], [style*="color:#e2e8f0"], [style*="color:#cbd5e1"]),
+      body[data-theme="light"] .tp-dark-showcase-card :is([style*="color:#f8fafc"], [style*="color:#f3f4f6"], [style*="color:#f1f5f9"], [style*="color:#e2e8f0"], [style*="color:#cbd5e1"]),
       body[data-theme="light"] .tp-dark-showcase-card [style*="color:#fff"]:not(.btn):not(.ep-code-badge) {
         color: #f8fafc !important;
       }
-      body[data-theme="light"] :is(:is(.modal-body, .detail-content-body, .panel-box, .sidebar-body, .submodal-box, .worker-health-monitor-mount) [style*="color:#fde68a"], :is(.modal-body, .detail-content-body, .panel-box) [style*="color:#fcd34d"], :is(.modal-body, .detail-content-body, .submodal-box) [style*="color:#fbbf24"]),
+      body[data-theme="light"] :is(:is(.modal-body, .detail-content-body, .panel-box, .sidebar-body, .submodal-box, .tp-overlay-card, .tp-acc-modal, .worker-health-monitor-mount) :is([style*="color:#fde68a"], [style*="color:#fef3c7"]), :is(.modal-body, .detail-content-body, .panel-box, .tp-overlay-card, .tp-acc-modal) [style*="color:#fcd34d"], :is(.modal-body, .detail-content-body, .submodal-box, .tp-overlay-card, .tp-acc-modal) [style*="color:#fbbf24"]),
       body[data-theme="light"] .panel-box [style*="color:#fbbf24"]:not(.btn) {
         color: var(--tp-light-override-amber) !important;
       }
-      body[data-theme="light"] :is(.modal-body, .detail-content-body, .panel-box, .submodal-box, .worker-health-monitor-mount) [style*="color:#34d399"] {
+      body[data-theme="light"] :is(.modal-body, .detail-content-body, .panel-box, .submodal-box, .tp-overlay-card, .tp-acc-modal, .worker-health-monitor-mount) :is([style*="color:#34d399"], [style*="color:#6ee7b7"], [style*="color:#a7f3d0"]) {
         color: var(--tp-light-override-green) !important;
       }
-      body[data-theme="light"] :is(.panel-box :is([style*="color:#fca5a5"], [style*="color:#fda4af"]), .worker-health-monitor-mount [style*="color:#fda4af"]) {
+      body[data-theme="light"] :is(:is(.modal-body, .detail-content-body, .panel-box, .submodal-box, .tp-overlay-card, .tp-acc-modal) :is([style*="color:#fca5a5"], [style*="color:#fda4af"], [style*="color:#f87171"]), .worker-health-monitor-mount :is([style*="color:#fda4af"], [style*="color:#f87171"])) {
         color: var(--tp-light-override-red) !important;
       }
-      body[data-theme="light"] :is(:is(.modal-body, .detail-content-body, .panel-box, .submodal-box) [style*="color:#7dd3fc"], :is(.detail-content-body, .panel-box, .submodal-box) [style*="color:#38bdf8"], .panel-box [style*="color:#00f0ff"]) {
+      body[data-theme="light"] :is(:is(.modal-body, .detail-content-body, .panel-box, .submodal-box, .tp-overlay-card, .tp-acc-modal) :is([style*="color:#7dd3fc"], [style*="color:#bae6fd"], [style*="color:#e0f2fe"]), :is(.detail-content-body, .panel-box, .submodal-box, .tp-overlay-card, .tp-acc-modal) [style*="color:#38bdf8"], .panel-box [style*="color:#00f0ff"]) {
         color: var(--tp-light-override-sky) !important;
       }
       body[data-theme="light"] .tp-dark-showcase-card :is([style*="color:#38bdf8"], [style*="color:#00f0ff"]) {
         color: #38bdf8 !important;
       }
-      body[data-theme="light"] .tp-dark-showcase-card [style*="color:#7dd3fc"] {
+      body[data-theme="light"] .tp-dark-showcase-card :is([style*="color:#7dd3fc"], [style*="color:#bae6fd"], [style*="color:#e0f2fe"]) {
         color: #7dd3fc !important;
       }
-      body[data-theme="light"] :is(:is(.modal-body, .detail-content-body, .panel-box, .sidebar-body, .submodal-box) [style*="color:#c4b5fd"], :is(.modal-body, .detail-content-body, .panel-box, .submodal-box) [style*="color:#e9d5ff"], .panel-box [style*="color:#a5b4fc"]) {
+      body[data-theme="light"] :is(:is(.modal-body, .detail-content-body, .panel-box, .sidebar-body, .submodal-box, .tp-overlay-card, .tp-acc-modal) [style*="color:#c4b5fd"], :is(.modal-body, .detail-content-body, .panel-box, .submodal-box, .tp-overlay-card, .tp-acc-modal) [style*="color:#e9d5ff"], .panel-box [style*="color:#a5b4fc"]) {
         color: var(--tp-light-override-indigo) !important;
       }
       body[data-theme="light"] .tp-meter-track {
@@ -2658,7 +2664,7 @@
       }
       .backup-target-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 195px), 1fr));
         gap: 10px;
         align-items: end;
       }
