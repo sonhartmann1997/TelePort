@@ -1833,7 +1833,333 @@ async function runSuite() {
       }
 
       console.log('[PASS] 11. Single-Tx IDB Hydration/Commit, Batched D1 Admin Directory CTE, SW 128-Bit Carry Parity & Zero-Reflow Marquee verified');
-      console.log('ALL_OFFLINE_PRIVACY_AND_BACKUP_TESTS_PASSED (11/11)');
+
+      // -------------------------------------------------------------------------
+      // 12. Round 7: Zero-Copy Binary 0x02 Snapshot Decryption, 1-Round-Trip
+      //     /api/v1/referrals Batching, ASCII ISO-Date Sort & 2-Phase Track Hydration
+      // -------------------------------------------------------------------------
+      // 12a. Zero-copy Uint8Array 0x02 decryption parity & fail-closed guards
+      {
+        const snapKey = new Uint8Array(32).fill(0x5b);
+        const snapAad = 'v2|catalog_snapshot|part:1|1|77';
+        const samplePayload = JSON.stringify([
+          { media_id: 'm_701', title: 'Zero-Copy Snapshot Test', year: 2026 },
+        ]);
+        const envB64u = await encryptGcmV2Envelope(samplePayload, snapKey, snapAad, BUCKET_SIZE_USER_STATE);
+        const envBytes = base64UrlToBytes(envB64u);
+        const hkdfBase = await importGcmV2HkdfBaseKey(snapKey);
+        const decFromStr = await decryptGcmV2Envelope(envB64u, snapKey, snapAad, BUCKET_SIZE_USER_STATE, 1024 * 1024, {
+          hkdfBaseKey: hkdfBase,
+        });
+        const decFromBin = await decryptGcmV2Envelope(envBytes, snapKey, snapAad, BUCKET_SIZE_USER_STATE, 1024 * 1024, {
+          hkdfBaseKey: hkdfBase,
+        });
+        assert.equal(decFromBin, samplePayload);
+        assert.equal(decFromBin, decFromStr);
+
+        // Tampered KCOMMIT byte must still fail closed with GCM_V2_KCOMMIT_MISMATCH on Uint8Array path
+        const tampered = new Uint8Array(envBytes);
+        tampered[30] ^= 0xff;
+        await assert.rejects(
+          () => decryptGcmV2Envelope(tampered, snapKey, snapAad, BUCKET_SIZE_USER_STATE, 1024 * 1024, { hkdfBaseKey: hkdfBase }),
+          /GCM_V2_KCOMMIT_MISMATCH/
+        );
+        // Unaligned raw Uint8Array must fail closed before HKDF/GCM
+        await assert.rejects(
+          () => decryptGcmV2Envelope(envBytes.subarray(0, envBytes.byteLength - 1), snapKey, snapAad, BUCKET_SIZE_USER_STATE),
+          /GCM_V2_ENVELOPE_UNALIGNED/
+        );
+      }
+
+      // 12b. Static guards for 1-round-trip referrals batch, ASCII ISO sort & 2-phase track image hydration
+      {
+        const k2Src = fs.readFileSync(
+          path.join(REPO_ROOT, 'worker-modules/09-3-teleport-k2-vip-keys.js'),
+          'utf8'
+        );
+        const discSrc = fs.readFileSync(
+          path.join(REPO_ROOT, 'worker-modules/08e-1-tma-js-discover-provider-filters.js'),
+          'utf8'
+        );
+        const trackSrc = fs.readFileSync(
+          path.join(REPO_ROOT, 'worker-modules/08e-2-tma-js-search-collections-grid.js'),
+          'utf8'
+        );
+        assert.ok(
+          k2Src.includes('const buildReferralReadStmts = (uh, did) =>') &&
+            k2Src.includes('({ user_hash, device_id }) => buildReferralReadStmts(user_hash, device_id)'),
+          'GET /api/v1/referrals must batch auth + allowed_users + referral_invites + user_devices in 1 D1 round-trip'
+        );
+        assert.ok(
+          discSrc.includes('function compareIsoDateStrClient(aDate, bDate)') &&
+            !discSrc.slice(discSrc.indexOf('function sortMediaItemsLocallyClient'), discSrc.indexOf('function applySortValue')).includes('.localeCompare('),
+          'sortMediaItemsLocallyClient must use ASCII ISO-date compare instead of slow localeCompare'
+        );
+        assert.ok(
+          trackSrc.includes('Phase 1 (Batch Read): measure all pending images') &&
+            trackSrc.includes('Phase 2 (Batch Write): hydrate visible images'),
+          'hydrateVisibleHorizontalTrackImagesClient must batch DOM reads before writes'
+        );
+      }
+
+      console.log('[PASS] 12. Zero-Copy Binary 0x02 Snapshot Decryption, 1-Round-Trip Referrals Batch, ASCII ISO Sort & 2-Phase Track Hydration verified');
+
+      // -------------------------------------------------------------------------
+      // 13. Round 8: SW O(log N) Chunk Span Search, Concurrent Seam Chunk Fetch,
+      //     1-RT D1 Guest-Pass / Vault-Config / Curator-Envelope & 1-TX AAD Rebind
+      // -------------------------------------------------------------------------
+      // 13a & 13b. Service Worker binary search parity + concurrent multi-chunk seam assembly
+      {
+        const swSrc = fs.readFileSync(path.join(REPO_ROOT, 'public/sw.js'), 'utf8');
+        const swCtx: Record<string, unknown> = {
+          self: { addEventListener: () => {}, clients: { matchAll: async () => [] } },
+          console,
+          crypto: webcrypto,
+          Uint8Array,
+          ArrayBuffer,
+          BigInt,
+          Number,
+          Math,
+          String,
+          Error,
+          RangeError,
+          DOMException,
+          AbortController,
+          Map,
+          Set,
+          Object,
+          Array,
+          Promise,
+          Date,
+          setTimeout,
+          clearTimeout,
+          caches: { open: async () => ({}) },
+        };
+        vm.runInNewContext(swSrc, swCtx);
+        const normalizeMetaFn = swCtx.normalizeStreamMeta as (raw: any) => any;
+        const resolveSpansFn = swCtx.resolveOverlappingChunkSpans as (
+          chunks: any[],
+          readStart: number,
+          readLength: number
+        ) => Array<{ chunkIndex: number; chunkLocalOffset: number; byteLength: number; destOffset: number }>;
+
+        // Build 4,096 contiguous 2-MiB chunks (8 GiB total)
+        const rawChunks4k: Array<{ uri: string; size: number; offset: number }> = [];
+        const chunkSize = 2 * 1024 * 1024;
+        for (let i = 0; i < 4096; i++) {
+          rawChunks4k.push({ uri: `tg://chunk/${i}`, size: chunkSize, offset: i * chunkSize });
+        }
+        const meta4k = normalizeMetaFn({
+          source_id: 'src_4k_test',
+          orig_mime_type: 'video/mp4',
+          total_size: 4096 * chunkSize,
+          chunks: rawChunks4k,
+        });
+        assert.equal(meta4k.chunks._nonOverlappingSorted, true, 'Non-overlapping sorted chunks must set _nonOverlappingSorted=true');
+
+        // Linear reference implementation to prove 100% parity
+        const linearResolve = (chunks: any[], start: number, len: number) => {
+          const end = start + len;
+          const out: Array<{ chunkIndex: number; chunkLocalOffset: number; byteLength: number; destOffset: number }> = [];
+          for (let i = 0; i < chunks.length; i++) {
+            const c = chunks[i];
+            const cEnd = c.offset + c.size;
+            if (!(c.size > 0) || cEnd <= start) continue;
+            if (c.offset >= end) break;
+            const os = Math.max(start, c.offset);
+            const oe = Math.min(end, cEnd);
+            if (oe > os) {
+              out.push({ chunkIndex: i, chunkLocalOffset: os - c.offset, byteLength: oe - os, destOffset: os - start });
+            }
+          }
+          return out;
+        };
+
+        const probeRanges: Array<[number, number]> = [
+          [0, 512 * 1024],
+          [chunkSize - 1024, 2048], // exact 2-chunk seam
+          [2047 * chunkSize + 123, 512 * 1024], // mid-movie
+          [4094 * chunkSize + chunkSize - 100, chunkSize + 200], // 3-chunk seam near end
+          [4095 * chunkSize, chunkSize], // exact last chunk
+          [4096 * chunkSize, 1024], // past EOF -> empty
+        ];
+        for (const [rs, rl] of probeRanges) {
+          const got = Array.from(resolveSpansFn(meta4k.chunks, rs, rl), (s) => ({
+            chunkIndex: s.chunkIndex,
+            chunkLocalOffset: s.chunkLocalOffset,
+            byteLength: s.byteLength,
+            destOffset: s.destOffset,
+          }));
+          assert.deepEqual(got, linearResolve(meta4k.chunks, rs, rl), `Binary search mismatch at offset=${rs} len=${rl}`);
+        }
+
+        // Overlapping chunks must set _nonOverlappingSorted=false and fall back cleanly
+        const overlapMeta = normalizeMetaFn({
+          source_id: 'src_overlap',
+          orig_mime_type: 'video/mp4',
+          total_size: 2048,
+          chunks: [
+            { uri: 'tg://a', offset: 0, size: 1500 },
+            { uri: 'tg://b', offset: 1000, size: 1048 },
+          ],
+        });
+        assert.equal(overlapMeta.chunks._nonOverlappingSorted, false);
+        assert.equal(resolveSpansFn(overlapMeta.chunks, 1200, 100).length, 2);
+
+        // 13b. Concurrent seam fetch: prove span[1] dispatches BEFORE span[0] resolves, exact stitching, short-read truncation & abort propagation
+        const seamMeta = normalizeMetaFn({
+          source_id: 'src_seam',
+          orig_mime_type: 'video/mp4',
+          total_size: 300,
+          chunks: [
+            { uri: 'tg://c0', offset: 0, size: 100 },
+            { uri: 'tg://c1', offset: 100, size: 100 },
+            { uri: 'tg://c2', offset: 200, size: 100 },
+          ],
+        });
+        let dispatchedCount = 0;
+        let maxInFlight = 0;
+        let currentInFlight = 0;
+        const resolvers: Array<() => void> = [];
+        let shortReadMode = false;
+        let failSecondMode = false;
+        let abortedSiblingCount = 0;
+        swCtx.fetchChunkSliceFromClient = (
+          _ev: unknown,
+          _sid: string,
+          _meta: unknown,
+          span: { chunkIndex: number; byteLength: number },
+          sig?: AbortSignal
+        ) =>
+          new Promise<Uint8Array>((resolve, reject) => {
+            dispatchedCount++;
+            currentInFlight++;
+            if (currentInFlight > maxInFlight) maxInFlight = currentInFlight;
+            const onAbort = () => {
+              abortedSiblingCount++;
+              currentInFlight = Math.max(0, currentInFlight - 1);
+              reject(new DOMException('Aborted', 'AbortError'));
+            };
+            if (sig) {
+              sig.addEventListener('abort', onAbort, { once: true });
+            }
+            const finish = () => {
+              if (sig) sig.removeEventListener('abort', onAbort);
+              currentInFlight = Math.max(0, currentInFlight - 1);
+              if (failSecondMode && span.chunkIndex === 1) {
+                reject(new Error('CHUNK_1_FAILED'));
+                return;
+              }
+              const fillByte = 0x10 + span.chunkIndex;
+              const outLen = shortReadMode && span.chunkIndex === 0 ? Math.max(1, span.byteLength - 5) : span.byteLength;
+              resolve(new Uint8Array(outLen).fill(fillByte));
+            };
+            resolvers.push(finish);
+            // Once all spans in this call have been queued concurrently, release them in reverse order
+            if (resolvers.length >= 2) {
+              const queued = resolvers.splice(0, resolvers.length);
+              if (failSecondMode) {
+                // Reject span 1 while span 0 is still pending -> must abort span 0!
+                queued[1]();
+              } else {
+                queueMicrotask(() => {
+                  for (let k = queued.length - 1; k >= 0; k--) queued[k]();
+                });
+              }
+            }
+          });
+        const assembleFn = swCtx.assembleRangeAcrossChunks as (
+          ev: unknown,
+          sid: string,
+          meta: unknown,
+          start: number,
+          len: number,
+          sig?: AbortSignal
+        ) => Promise<Uint8Array>;
+
+        const stitched = await assembleFn({}, 'src_seam', seamMeta, 80, 40);
+        assert.equal(dispatchedCount, 2);
+        assert.equal(maxInFlight, 2, 'Seam-crossing spans must dispatch concurrently (maxInFlight=2)');
+        assert.equal(stitched.byteLength, 40);
+        assert.ok(stitched.subarray(0, 20).every((b) => b === 0x10), 'First 20B from chunk 0');
+        assert.ok(stitched.subarray(20, 40).every((b) => b === 0x11), 'Next 20B from chunk 1');
+
+        // Short-read on chunk 0 must truncate at 15B (never leaving zero-byte hole before chunk 1)
+        shortReadMode = true;
+        const truncated = await assembleFn({}, 'src_seam', seamMeta, 80, 40);
+        assert.equal(truncated.byteLength, 15, 'Short read in chunk 0 must stop before chunk 1 with no zero-byte hole');
+        assert.ok(truncated.every((b) => b === 0x10));
+
+        // Failure in span 1 must abort pending sibling span 0 immediately
+        shortReadMode = false;
+        failSecondMode = true;
+        abortedSiblingCount = 0;
+        resolvers.length = 0;
+        await assert.rejects(() => assembleFn({}, 'src_seam', seamMeta, 80, 40), /CHUNK_1_FAILED/);
+        assert.equal(abortedSiblingCount, 1, 'Failing one seam chunk fetch must abort sibling in-flight chunk fetches');
+      }
+
+      // 13c. Live Worker 1-RT D1 batching checks (guest-pass, vault/config, curator envelope) & 1-TX AAD rebind guard
+      {
+        const nowTs = Date.now();
+        sqlite.prepare(
+          `INSERT OR REPLACE INTO guest_passes (pass_id, owner_user_hash, token_hash, device_id, label, wrapped_readonly_app_key_b64u, is_revoked, expires_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`
+        ).run('gp_r8_1', callerUserHash, 'gp_tok_hash_r8_1', 'dev_guest_1', 'Living Room', 'wrapped_ro_key_r8_1', nowTs + 86400_000, nowTs);
+
+        dbShim.resetCounts();
+        const gpRes = await callWorker('GET', '/api/v1/user/guest-pass', {
+          headers: { Authorization: `Bearer ${sessionToken}` },
+        });
+        assert.equal(gpRes.status, 200, `GET /api/v1/user/guest-pass failed: ${gpRes.text}`);
+        assert.equal(dbShim.getCounts().subrequests, 1, 'GET /api/v1/user/guest-pass must use 1 batched D1 round-trip');
+        assert.equal(gpRes.json.guest_passes.length, 1);
+
+        // Cold GET /api/v1/tma/vault/config -> 1 batched D1 round-trip + 304 ETag parity
+        (globalThis as any).__tpV1VaultMetaCache?.delete(dbShim);
+        dbShim.resetCounts();
+        const vcfg200 = await callWorker('GET', '/api/v1/tma/vault/config', {
+          headers: { Authorization: `Bearer ${sessionToken}` },
+        });
+        assert.equal(vcfg200.status, 200, `GET /api/v1/tma/vault/config failed: ${vcfg200.text}`);
+        assert.equal(dbShim.getCounts().subrequests, 1, 'Cold GET /api/v1/tma/vault/config must use 1 batched D1 round-trip');
+        const vcfgEtag = vcfg200.headers.get('etag');
+        assert.ok(vcfgEtag && vcfgEtag.startsWith('"tp-vcfg-'));
+        dbShim.resetCounts();
+        const vcfg304 = await callWorker('GET', '/api/v1/tma/vault/config', {
+          headers: { Authorization: `Bearer ${sessionToken}`, 'If-None-Match': vcfgEtag! },
+        });
+        assert.equal(vcfg304.status, 304, 'Matching If-None-Match on vault/config must return 304');
+        assert.equal(dbShim.getCounts().subrequests, 1, 'Warm GET /api/v1/tma/vault/config 304 must use 1 D1 round-trip');
+
+        // GET /api/v1/curators/self/envelope -> 1 batched D1 round-trip
+        sqlite.prepare('UPDATE allowed_users SET role = ? WHERE user_hash = ?').run('admin', callerUserHash);
+        sqlite.prepare(
+          `INSERT OR REPLACE INTO curator_key_envelopes (user_hash, device_id, wrapped_ingest_priv_b64u, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?)`
+        ).run(callerUserHash, 'dev_test_1', 'wrapped_curator_secret_b64u', nowTs, nowTs);
+        dbShim.resetCounts();
+        const curEnvRes = await callWorker('GET', '/api/v1/curators/self/envelope', {
+          headers: { Authorization: `Bearer ${sessionToken}`, 'X-Device-Id': 'dev_test_1' },
+        });
+        assert.equal(curEnvRes.status, 200, `GET /api/v1/curators/self/envelope failed: ${curEnvRes.text}`);
+        assert.equal(dbShim.getCounts().subrequests, 1, 'GET /api/v1/curators/self/envelope must use 1 batched D1 round-trip');
+        assert.equal(curEnvRes.json.wrapped_ingest_priv_b64u, 'wrapped_curator_secret_b64u');
+
+        // Static guard for 1-TX markAllLocalUserStateDirtyForAadRebind
+        const rebindBlock = syncTs.slice(
+          syncTs.indexOf('private async markAllLocalUserStateDirtyForAadRebind'),
+          syncTs.indexOf('private async flushDirtyUserState')
+        );
+        assert.ok(
+          rebindBlock.includes('await this.storage.applyUserStateBatch(dirtyProgress, [], dirtyWatchlist, [])') &&
+            !rebindBlock.includes('await this.storage.put('),
+          'markAllLocalUserStateDirtyForAadRebind must commit all dirty user state in 1 atomic IDB transaction'
+        );
+      }
+
+      console.log('[PASS] 13. SW O(log N) Chunk Span Search, Concurrent Seam Fetch, 1-RT D1 Guest-Pass/Vault-Config/Curator-Envelope & 1-TX AAD Rebind verified');
+      console.log('ALL_OFFLINE_PRIVACY_AND_BACKUP_TESTS_PASSED (13/13)');
     } finally {
       (globalThis as any).caches = prevCaches;
     }

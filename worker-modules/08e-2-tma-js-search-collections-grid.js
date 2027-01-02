@@ -3288,12 +3288,18 @@
         if (!trackRect || trackRect.width <= 0) return;
         const leftBound = trackRect.left - 320;
         const rightBound = trackRect.right + 420;
+        // Phase 1 (Batch Read): measure all pending images before any src/attribute write
+        const toHydrate = [];
         for (let i = 0; i < pending.length; i++) {
           const img = pending[i];
           const r = img.getBoundingClientRect ? img.getBoundingClientRect() : null;
           if (!r || (r.right >= leftBound && r.left <= rightBound)) {
-            hydrateLazyCoverImageClient(img);
+            toHydrate.push(img);
           }
+        }
+        // Phase 2 (Batch Write): hydrate visible images without triggering interleaved reflows
+        for (let i = 0; i < toHydrate.length; i++) {
+          hydrateLazyCoverImageClient(toHydrate[i]);
         }
       }
 

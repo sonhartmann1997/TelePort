@@ -410,10 +410,20 @@ function normalizeStreamMeta(rawMeta) {
     };
   });
   normalizedChunks.sort((a, b) => a.offset - b.offset);
+  let isNonOverlapping = true;
+  let prevEnd = 0;
+  let computedTotal = 0;
   for (let i = 0; i < normalizedChunks.length; i++) {
-    normalizedChunks[i].index = i;
+    const c = normalizedChunks[i];
+    c.index = i;
+    if (i > 0 && c.offset < prevEnd) {
+      isNonOverlapping = false;
+    }
+    const cEnd = c.offset + c.size;
+    if (cEnd > prevEnd) prevEnd = cEnd;
+    if (cEnd > computedTotal) computedTotal = cEnd;
   }
-  const computedTotal = normalizedChunks.reduce((acc, c) => Math.max(acc, c.offset + c.size), 0);
+  normalizedChunks._nonOverlappingSorted = isNonOverlapping;
   const hasDeclaredTotal =
     src.total_size !== null && src.total_size !== undefined && src.total_size !== "";
   const declaredTotal = hasDeclaredTotal ? Number(src.total_size) : 0;
@@ -878,7 +888,26 @@ async function fetchChunkSliceFromClient(event, streamId, meta, span, signal) {
 function resolveOverlappingChunkSpans(chunks, readStart, readLength) {
   const readEndExclusive = readStart + readLength;
   const spans = [];
-  for (let i = 0; i < chunks.length; i++) {
+  if (!Array.isArray(chunks) || chunks.length === 0 || !(readLength > 0)) {
+    return spans;
+  }
+  let startIdx = 0;
+  if (chunks._nonOverlappingSorted === true && chunks.length >= 16) {
+    // O(log N) binary search for the first chunk with (offset + size) > readStart
+    let lo = 0;
+    let hi = chunks.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const mc = chunks[mid];
+      if (Number(mc.offset) + Number(mc.size) <= readStart) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    startIdx = lo;
+  }
+  for (let i = startIdx; i < chunks.length; i++) {
     const chunk = chunks[i];
     const cStart = Number(chunk.offset);
     const cSize = Number(chunk.size);
@@ -902,6 +931,8 @@ function resolveOverlappingChunkSpans(chunks, readStart, readLength) {
   return spans;
 }
 
+const STREAM_MAX_CONCURRENT_SEAM_SPANS = 4;
+
 async function assembleRangeAcrossChunks(event, streamId, meta, readStart, readLength, signal) {
   if (readLength <= 0) return new Uint8Array(0);
   const spans = resolveOverlappingChunkSpans(meta.chunks, readStart, readLength);
@@ -915,18 +946,72 @@ async function assembleRangeAcrossChunks(event, streamId, meta, readStart, readL
     return singleSlice.byteLength > readLength ? singleSlice.subarray(0, readLength) : singleSlice;
   }
 
+  // Lückenlose Präfix-Spans vorab ermitteln (Lücke zwischen Chunks niemals mit Null-Bytes füllen)
+  const contiguousSpans = [];
+  let expectedOffset = 0;
+  for (let i = 0; i < spans.length; i++) {
+    if (spans[i].destOffset !== expectedOffset) break;
+    contiguousSpans.push(spans[i]);
+    expectedOffset += spans[i].byteLength;
+  }
+  if (contiguousSpans.length === 0) {
+    return new Uint8Array(0);
+  }
+
   // Nahtlose Zusammensetzung über Chunk-Grenzen (chunk k -> chunk k+1)
   const stitched = new Uint8Array(readLength);
   let coveredBytes = 0;
-  for (let i = 0; i < spans.length; i++) {
+
+  if (contiguousSpans.length >= 2 && contiguousSpans.length <= STREAM_MAX_CONCURRENT_SEAM_SPANS) {
     if (signal && signal.aborted) {
       throw new DOMException("Stream-Request abgebrochen", "AbortError");
     }
-    const span = spans[i];
-    // Lücke zwischen Chunks niemals mit Null-Bytes füllen -> lückenlos abbrechen
-    if (span.destOffset !== coveredBytes) {
-      break;
+    const batchController = typeof AbortController === "function" ? new AbortController() : null;
+    const onParentAbort = () => {
+      try { if (batchController && !batchController.signal.aborted) batchController.abort(); } catch (_e) {}
+    };
+    if (batchController && signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onParentAbort, { once: true });
     }
+    const fetchSignal = batchController ? batchController.signal : signal;
+    let parts;
+    try {
+      parts = await Promise.all(
+        contiguousSpans.map((span) =>
+          fetchChunkSliceFromClient(event, streamId, meta, span, fetchSignal).catch((err) => {
+            if (batchController && !batchController.signal.aborted) {
+              try { batchController.abort(); } catch (_e) {}
+            }
+            throw err;
+          })
+        )
+      );
+    } finally {
+      if (batchController && signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onParentAbort);
+      }
+    }
+    for (let i = 0; i < contiguousSpans.length; i++) {
+      const span = contiguousSpans[i];
+      const part = parts[i];
+      const copyLen = Math.min(span.byteLength, part.byteLength, readLength - span.destOffset);
+      if (copyLen > 0) {
+        stitched.set(part.subarray(0, copyLen), span.destOffset);
+        coveredBytes += copyLen;
+      }
+      // Bei Short-Read / vorzeitigem Chunk-EOF abbrechen, damit kein Null-Byte-Loch vor dem nächsten Chunk entsteht
+      if (copyLen < span.byteLength) {
+        break;
+      }
+    }
+    return coveredBytes === readLength ? stitched : stitched.subarray(0, coveredBytes);
+  }
+
+  for (let i = 0; i < contiguousSpans.length; i++) {
+    if (signal && signal.aborted) {
+      throw new DOMException("Stream-Request abgebrochen", "AbortError");
+    }
+    const span = contiguousSpans[i];
     const part = await fetchChunkSliceFromClient(event, streamId, meta, span, signal);
     const copyLen = Math.min(span.byteLength, part.byteLength, readLength - span.destOffset);
     if (copyLen > 0) {

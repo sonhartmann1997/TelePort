@@ -18,6 +18,7 @@ import {
   randomBytes,
 } from '../crypto/teleport-crypto';
 import {
+  bytesToHex,
   decryptGcmV2Envelope,
   deriveR2SnapshotPaths,
   importGcmV2HkdfBaseKey,
@@ -1109,7 +1110,7 @@ export class TelePortCatalogSyncEngine {
   }
 
   private async markAllLocalUserStateDirtyForAadRebind(): Promise<number> {
-    let marked = 0;
+    const dirtyProgress: WatchProgressRecord[] = [];
     for (const rec of this.progressMap.values()) {
       rec.dirty = true;
       rec.pending_encrypted_b64u = undefined;
@@ -1118,9 +1119,9 @@ export class TelePortCatalogSyncEngine {
       if (!rec.idempotency_key) {
         rec.idempotency_key = generateIdempotencyKey();
       }
-      await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, rec);
-      marked++;
+      dirtyProgress.push(rec);
     }
+    const dirtyWatchlist: WatchlistRecord[] = [];
     for (const rec of this.watchlistMap.values()) {
       rec.dirty = true;
       rec.pending_encrypted_b64u = undefined;
@@ -1129,10 +1130,12 @@ export class TelePortCatalogSyncEngine {
       if (!rec.idempotency_key) {
         rec.idempotency_key = generateIdempotencyKey();
       }
-      await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, rec);
-      marked++;
+      dirtyWatchlist.push(rec);
     }
-    return marked;
+    if (dirtyProgress.length > 0 || dirtyWatchlist.length > 0) {
+      await this.storage.applyUserStateBatch(dirtyProgress, [], dirtyWatchlist, []);
+    }
+    return dirtyProgress.length + dirtyWatchlist.length;
   }
 
   private async flushDirtyUserState(): Promise<void> {
@@ -2005,6 +2008,7 @@ export class TelePortCatalogSyncEngine {
                   const needsAtomicStaging = isR2EpochChange || this.catalogMap.size > 0;
                   const stagedChunks: DecryptedCatalogEntry[][] = [];
                   const seenSnapshotMediaIds = new Set<string>();
+                  const r2HkdfBaseKey = await importGcmV2HkdfBaseKey(manifestKeyUsed);
                   let loadedChunks = 0;
 
                   for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
@@ -2028,17 +2032,19 @@ export class TelePortCatalogSyncEngine {
                     if (actualSha256B64u !== String(chunk.sha256_b64u || '').trim()) {
                       throw new Error(`R2_SNAPSHOT_CHUNK_SHA256_MISMATCH:${chunk.file}`);
                     }
-                    const envB64u =
+                    // Zero-copy binary 0x02 decryption: avoid multi-MB Uint8Array -> Base64URL -> Uint8Array round-trip
+                    const envInput: string | Uint8Array =
                       rawBytes.byteLength > 0 && rawBytes[0] === 0x02
-                        ? bytesToBase64Url(rawBytes)
+                        ? rawBytes
                         : new TextDecoder().decode(rawBytes).trim();
                     const aadV2 = `v2|catalog_snapshot|part:${cIdx + 1}|${snapKv}|${snapRev}`;
                     const itemsJson = await decryptGcmV2Envelope(
-                      envB64u,
+                      envInput,
                       manifestKeyUsed,
                       aadV2,
                       4096,
-                      32 * 1024 * 1024
+                      32 * 1024 * 1024,
+                      { hkdfBaseKey: r2HkdfBaseKey }
                     );
                     const items = JSON.parse(itemsJson) as Array<{
                       media_id: string;
@@ -2287,6 +2293,7 @@ export class TelePortCatalogSyncEngine {
               try {
                 const stagedSnapBatches: DecryptedCatalogEntry[][] = [];
                 const seenSnapIds = new Set<string>();
+                const snapHkdfBaseKey = await importGcmV2HkdfBaseKey(snapKeyCopy);
                 for (let pIdx = 0; pIdx < snapParts.length; pIdx++) {
                   const part = snapParts[pIdx];
                   if (!part || !/^tp-snap-\d{4}\.bin$/.test(String(part.file || ''))) {
@@ -2313,9 +2320,7 @@ export class TelePortCatalogSyncEngine {
                   if (!partRes.ok) throw new Error(`SNAPSHOT_PART_HTTP_${partRes.status}`);
                   const rawPartBytes = new Uint8Array(await partRes.arrayBuffer());
                   const digestBytes = await sha256(rawPartBytes);
-                  const actualHex = Array.from(digestBytes)
-                    .map((b) => b.toString(16).padStart(2, '0'))
-                    .join('');
+                  const actualHex = bytesToHex(digestBytes);
                   const actualB64u = bytesToBase64Url(digestBytes);
                   if (
                     expectedSha.toLowerCase() !== actualHex &&
@@ -2323,17 +2328,19 @@ export class TelePortCatalogSyncEngine {
                   ) {
                     throw new Error(`SNAPSHOT_PART_SHA256_MISMATCH:${part.file}`);
                   }
-                  const envB64u =
+                  // Zero-copy binary 0x02 decryption: avoid multi-MB Uint8Array -> Base64URL -> Uint8Array round-trip
+                  const envInput: string | Uint8Array =
                     rawPartBytes.byteLength > 0 && rawPartBytes[0] === 0x02
-                      ? bytesToBase64Url(rawPartBytes)
+                      ? rawPartBytes
                       : new TextDecoder().decode(rawPartBytes).trim();
                   const aadV2 = `v2|catalog_snapshot|part:${pIdx + 1}|${snapKv}|${snapRev}`;
                   const itemsJson = await decryptGcmV2Envelope(
-                    envB64u,
+                    envInput,
                     snapKeyCopy,
                     aadV2,
                     4096,
-                    32 * 1024 * 1024
+                    32 * 1024 * 1024,
+                    { hkdfBaseKey: snapHkdfBaseKey }
                   );
                   const items = JSON.parse(itemsJson) as Array<{
                     media_id: string;

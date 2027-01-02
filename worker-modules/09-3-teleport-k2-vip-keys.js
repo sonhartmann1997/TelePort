@@ -3353,22 +3353,54 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
     if (typeof tpV14EnsureAdditiveSchema === "function") await tpV14EnsureAdditiveSchema(rawDb);
-    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, null);
+    const buildReferralReadStmts = (uh, did) => {
+      const stmts = [
+        rawDb
+          .prepare("SELECT role, status, COALESCE(invited_by_user_hash, '') AS invited_by_user_hash, COALESCE(trust_depth, 0) AS trust_depth, COALESCE(vouch_quota, 2) AS vouch_quota, COALESCE(vouch_frozen, 0) AS vouch_frozen FROM allowed_users WHERE user_hash = ?1 LIMIT 1")
+          .bind(uh),
+        rawDb
+          .prepare("SELECT invite_id, key_version, label_hint, claimed_by_user_hash, status, expires_at_ms, created_at_ms FROM referral_invites WHERE sponsor_user_hash = ?1 ORDER BY created_at_ms DESC LIMIT 50")
+          .bind(uh),
+      ];
+      if (did) {
+        stmts.push(
+          rawDb
+            .prepare("SELECT device_tier, platform FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL LIMIT 1")
+            .bind(uh, did)
+        );
+      }
+      return stmts;
+    };
+    let caller = null;
+    let batchedRefResults = null;
+    if (typeof tpV1ResolveAuthenticatedCallerWithBatch === "function") {
+      const resolved = await tpV1ResolveAuthenticatedCallerWithBatch(
+        request,
+        env,
+        rawDb,
+        ({ user_hash, device_id }) => buildReferralReadStmts(user_hash, device_id),
+        null
+      );
+      caller = resolved?.caller || null;
+      batchedRefResults = Array.isArray(resolved?.batchResults) ? resolved.batchResults : null;
+    } else {
+      caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, null);
+    }
     if (!caller) return tpV1AuthRejectedResponse(request, url, env);
     if (caller.is_guest || caller.shadow_quarantine) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "FORBIDDEN" }, 403);
     }
     const now = Date.now();
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const uRow = await rawDb
-      .prepare("SELECT role, status, COALESCE(invited_by_user_hash, '') AS invited_by_user_hash, COALESCE(trust_depth, 0) AS trust_depth, COALESCE(vouch_quota, 2) AS vouch_quota, COALESCE(vouch_frozen, 0) AS vouch_frozen FROM allowed_users WHERE user_hash = ?1 LIMIT 1")
-      .bind(caller.user_hash)
-      .first();
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const invRes = await rawDb
-      .prepare("SELECT invite_id, key_version, label_hint, claimed_by_user_hash, status, expires_at_ms, created_at_ms FROM referral_invites WHERE sponsor_user_hash = ?1 ORDER BY created_at_ms DESC LIMIT 50")
-      .bind(caller.user_hash)
-      .all();
+    if (!batchedRefResults) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      batchedRefResults = await rawDb.batch(buildReferralReadStmts(caller.user_hash, caller.device_id));
+    }
+    const uRow = Array.isArray(batchedRefResults?.[0]?.results) ? batchedRefResults[0].results[0] || null : null;
+    const invRes = batchedRefResults?.[1] || { results: [] };
+    const devRow =
+      caller.device_id && Array.isArray(batchedRefResults?.[2]?.results)
+        ? batchedRefResults[2].results[0] || null
+        : null;
     const invites = (invRes?.results || []).map((r) => ({
       invite_id: String(r.invite_id || ""),
       key_version: Number(r.key_version || 1),
@@ -3384,14 +3416,6 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     const trustDepth = isAdmin ? 0 : (invitedByUh === "" ? Math.max(1, rawDepth) : Math.max(2, rawDepth));
     const vouchQuota = isAdmin ? 99 : Math.max(0, Number(uRow?.vouch_quota ?? (trustDepth <= 1 ? 2 : 0)));
     const vouchFrozen = Number(uRow?.vouch_frozen || 0) === 1;
-    let devRow = null;
-    if (caller.device_id) {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      devRow = await rawDb
-        .prepare("SELECT device_tier, platform FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL LIMIT 1")
-        .bind(caller.user_hash, caller.device_id)
-        .first();
-    }
     const isTrustedDev =
       Boolean(devRow) &&
       String(devRow.device_tier || "leaf").toLowerCase() === "trusted" &&

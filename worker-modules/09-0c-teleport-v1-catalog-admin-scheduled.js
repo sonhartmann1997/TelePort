@@ -1344,7 +1344,28 @@
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    let meta =
+      typeof tpV1GetCachedVaultMeta === "function" ? tpV1GetCachedVaultMeta(rawDb) : null;
+    const vaultMetaSql =
+      "SELECT current_key_version, min_write_key_version, min_supported_app_version, client_api_version, ingest_pub_key, beacon_chat_id FROM system_meta WHERE id = 1";
+    let caller = null;
+    let batchedMetaRow = null;
+    if (!meta && typeof tpV1ResolveAuthenticatedCallerWithBatch === "function") {
+      const resolved = await tpV1ResolveAuthenticatedCallerWithBatch(
+        request,
+        env,
+        rawDb,
+        () => [rawDb.prepare(vaultMetaSql)]
+      );
+      caller = resolved.caller;
+      if (Array.isArray(resolved.batchResults) && resolved.batchResults.length >= 1) {
+        batchedMetaRow = Array.isArray(resolved.batchResults[0]?.results)
+          ? resolved.batchResults[0].results[0] || null
+          : null;
+      }
+    } else {
+      caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    }
     if (!caller) {
       return tpV1AuthRejectedResponse(request, url, env);
     }
@@ -1367,15 +1388,13 @@
       );
     }
 
-    let meta =
-      typeof tpV1GetCachedVaultMeta === "function" ? tpV1GetCachedVaultMeta(rawDb) : null;
     if (!meta) {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      meta = await rawDb
-        .prepare(
-          "SELECT current_key_version, min_write_key_version, min_supported_app_version, client_api_version, ingest_pub_key, beacon_chat_id FROM system_meta WHERE id = 1"
-        )
-        .first();
+      if (batchedMetaRow) {
+        meta = batchedMetaRow;
+      } else {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        meta = await rawDb.prepare(vaultMetaSql).first();
+      }
       if (meta && typeof tpV1SetCachedVaultMeta === "function") {
         tpV1SetCachedVaultMeta(rawDb, meta);
       }
@@ -1422,9 +1441,19 @@
       min_supported_app_version: String(meta?.min_supported_app_version || "1.0.0"),
       current_key_version: Number(meta?.current_key_version || caller.current_key_version || 1),
     };
-    const apiHashDigest = vaultConfigPayload.api_hash
-      ? await tpV1Sha256Hex(`tp-vcfg-api-hash:${vaultConfigPayload.api_hash}`)
-      : "";
+    let apiHashDigest = "";
+    if (vaultConfigPayload.api_hash) {
+      const apiHashMemo = globalThis.__tpV1VaultApiHashDigestCache;
+      if (apiHashMemo && apiHashMemo.raw === vaultConfigPayload.api_hash) {
+        apiHashDigest = apiHashMemo.digest;
+      } else {
+        apiHashDigest = await tpV1Sha256Hex(`tp-vcfg-api-hash:${vaultConfigPayload.api_hash}`);
+        globalThis.__tpV1VaultApiHashDigestCache = {
+          raw: vaultConfigPayload.api_hash,
+          digest: apiHashDigest,
+        };
+      }
+    }
     const vaultCfgEtag = `"tp-vcfg-${(
       await tpV1Sha256Hex(
         [
@@ -1477,7 +1506,40 @@
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    const buildCuratorEnvStmt = (uh, did) =>
+      rawDb
+        .prepare(
+          "SELECT wrapped_ingest_priv_b64u, updated_at FROM curator_key_envelopes WHERE user_hash = ?1 AND device_id = ?2 LIMIT 1"
+        )
+        .bind(uh, did);
+    let caller = null;
+    let batchedEnvRow = null;
+    let hasBatchedEnvRes = false;
+    if (typeof tpV1ResolveAuthenticatedCallerWithBatch === "function") {
+      try {
+        const resolved = await tpV1ResolveAuthenticatedCallerWithBatch(
+          request,
+          env,
+          rawDb,
+          ({ user_hash, device_id }) =>
+            device_id ? [buildCuratorEnvStmt(user_hash, device_id)] : []
+        );
+        caller = resolved.caller;
+        if (Array.isArray(resolved.batchResults) && resolved.batchResults.length >= 1) {
+          hasBatchedEnvRes = true;
+          batchedEnvRow = Array.isArray(resolved.batchResults[0]?.results)
+            ? resolved.batchResults[0].results[0] || null
+            : null;
+        }
+      } catch (err) {
+        if (tpV1IsD1DailyWriteLimitError(err)) {
+          return tpV1D1DailyWriteLimitResponse(request, url, env);
+        }
+        return tpV1D1UnavailableResponse(request, url, env);
+      }
+    } else {
+      caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    }
     if (!caller) {
       return tpV1AuthRejectedResponse(request, url, env);
     }
@@ -1490,20 +1552,17 @@
     if (!caller.device_id) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_ID_REQUIRED" }, 400);
     }
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    let envRow;
-    try {
-      envRow = await rawDb
-        .prepare(
-          "SELECT wrapped_ingest_priv_b64u, updated_at FROM curator_key_envelopes WHERE user_hash = ?1 AND device_id = ?2 LIMIT 1"
-        )
-        .bind(caller.user_hash, caller.device_id)
-        .first();
-    } catch (err) {
-      if (tpV1IsD1DailyWriteLimitError(err)) {
-        return tpV1D1DailyWriteLimitResponse(request, url, env);
+    let envRow = batchedEnvRow;
+    if (!hasBatchedEnvRes) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      try {
+        envRow = await buildCuratorEnvStmt(caller.user_hash, caller.device_id).first();
+      } catch (err) {
+        if (tpV1IsD1DailyWriteLimitError(err)) {
+          return tpV1D1DailyWriteLimitResponse(request, url, env);
+        }
+        return tpV1D1UnavailableResponse(request, url, env);
       }
-      return tpV1D1UnavailableResponse(request, url, env);
     }
     if (!envRow?.wrapped_ingest_priv_b64u) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "CURATOR_ENVELOPE_NOT_FOUND" }, 404);

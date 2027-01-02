@@ -242,12 +242,17 @@ const coreSuites = [
   ['Worker V1.4 Guards & 0x02 Pairing', 'npx tsx tests/worker-v14-guards.test.ts'],
   ['Audit 2026 Hardening', 'npx tsx tests/audit-2026-hardening.test.ts'],
   ['Random, D1 Optimization, VIP Stealth & Lite Mode', 'npx tsx tests/random-and-d1-optimization.test.ts'],
+  ['Offline Privacy, Backup & Optimization Parity (Rounds 1-8)', 'npx tsx tests/offline-privacy-and-backup.test.ts'],
   ['UI Scale & No-Bleed Guards', 'npx tsx tests/ui-scale-nobleed.test.ts'],
 ];
 
 const extendedSuites = [
   ['Audit No-Dead-Ends', 'npx tsx tests/audit-no-dead-ends.test.ts'],
   ['Worker D1 Write-Diet', 'npx tsx tests/worker-d1-write-diet.test.ts'],
+  ['Sync D1 Bugfixes', 'npx tsx tests/sync-d1-bugfixes.test.ts'],
+  ['Flatpak Invite E2E', 'npx tsx tests/flatpak-invite-e2e.test.ts'],
+  ['Bot Cast MarkdownV2', 'npx tsx tests/bot-cast-mdv2.test.ts'],
+  ['Telegram MarkdownV2 & DeepLinks', 'npx tsx tests/telegram-mdv2-and-deeplinks.test.ts'],
   ['R2 Snapshot', 'npx tsx tests/r2-snapshot.test.ts'],
   ['Import Catalog Bulk', 'npx tsx tests/import-catalog-bulk.test.ts'],
   ['Stage-2 Airlock Cron', 'npx tsx tests/stage2-airlock-cron.test.ts'],
@@ -260,6 +265,7 @@ const extendedSuites = [
   ['Stage-3 Wishes', 'npx tsx tests/stage3-wishes.test.ts'],
   ['Hardening Script Suite', 'npx tsx scripts/test-teleport-hardening.ts'],
   ['Concurrency Collision Simulation', 'npx tsx scripts/simulate-concurrency-collisions.ts'],
+  ['Cloudflare Workers Free-Tier Simulation', 'npx tsx scripts/simulate-cf-worker-free.ts'],
 ];
 
 for (const [label, cmd] of coreSuites) {

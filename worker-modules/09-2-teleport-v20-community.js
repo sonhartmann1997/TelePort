@@ -814,20 +814,39 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
-    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    const buildGuestPassStmt = (uh) =>
+      rawDb
+        .prepare(
+          "SELECT pass_id, device_id, label, is_revoked, expires_at, created_at FROM guest_passes WHERE owner_user_hash = ?1 ORDER BY created_at DESC LIMIT 50"
+        )
+        .bind(uh);
+    let caller = null;
+    let batchedGpList = null;
+    if (typeof tpV1ResolveAuthenticatedCallerWithBatch === "function") {
+      const resolved = await tpV1ResolveAuthenticatedCallerWithBatch(
+        request,
+        env,
+        rawDb,
+        ({ user_hash }) => [buildGuestPassStmt(user_hash)]
+      );
+      caller = resolved.caller;
+      if (Array.isArray(resolved.batchResults) && resolved.batchResults.length >= 1) {
+        batchedGpList = resolved.batchResults[0] || null;
+      }
+    } else {
+      caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    }
     if (!caller) {
       return tpV1AuthRejectedResponse(request, url, env);
     }
     if (caller.is_guest) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_WRITE_FORBIDDEN" }, 403);
     }
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const gpList = await rawDb
-      .prepare(
-        "SELECT pass_id, device_id, label, is_revoked, expires_at, created_at FROM guest_passes WHERE owner_user_hash = ?1 ORDER BY created_at DESC LIMIT 50"
-      )
-      .bind(caller.user_hash)
-      .all();
+    let gpList = batchedGpList;
+    if (!gpList) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      gpList = await buildGuestPassStmt(caller.user_hash).all();
+    }
     return tpV1JsonResponse(
       request,
       url,

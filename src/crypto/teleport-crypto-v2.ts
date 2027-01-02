@@ -1037,7 +1037,7 @@ export async function encryptGcmV2Envelope(
 }
 
 export async function decryptGcmV2EnvelopeBytes(
-  envelopeB64u: string,
+  envelopeInput: string | Uint8Array,
   masterKey32: Uint8Array,
   aadUtf8: string,
   bucketSize: number,
@@ -1050,7 +1050,10 @@ export async function decryptGcmV2EnvelopeBytes(
   if (!Number.isSafeInteger(maxInflateBytes) || maxInflateBytes <= 0) {
     throw new Error(`Invalid maxInflateBytes: ${maxInflateBytes}`);
   }
-  const raw = base64UrlToBytes(envelopeB64u);
+  const raw =
+    envelopeInput instanceof Uint8Array
+      ? envelopeInput
+      : base64UrlToBytes(envelopeInput);
   const minHeaderAndTag = 1 + GCM_SALT_BYTES + GCM_NONCE_BYTES + GCM_KCOMMIT_BYTES + GCM_TAG_BYTES;
   if (raw.byteLength < minHeaderAndTag) {
     throw new Error('GCM_V2_ENVELOPE_TOO_SHORT');
@@ -1088,7 +1091,7 @@ export async function decryptGcmV2EnvelopeBytes(
 }
 
 export async function decryptGcmV2Envelope(
-  envelopeB64u: string,
+  envelopeInput: string | Uint8Array,
   masterKey32: Uint8Array,
   aadUtf8: string,
   bucketSize: number,
@@ -1096,7 +1099,7 @@ export async function decryptGcmV2Envelope(
   options?: DecryptGcmV2Options
 ): Promise<string> {
   const inflated = await decryptGcmV2EnvelopeBytes(
-    envelopeB64u,
+    envelopeInput,
     masterKey32,
     aadUtf8,
     bucketSize,

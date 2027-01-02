@@ -408,6 +408,10 @@
         selectMode(String(m));
       }
 
+      function compareIsoDateStrClient(aDate, bDate) {
+        return aDate < bDate ? -1 : aDate > bDate ? 1 : 0;
+      }
+
       function sortMediaItemsLocallyClient(items, sortMode, fallbackSort = "year_asc") {
         const list = Array.isArray(items) ? items.slice() : [];
         const rawMode = String(sortMode || "default");
@@ -418,13 +422,13 @@
           list.sort((a, b) => {
             const diff = (Number(b.latest_stream_at || b.updated_at || b.added_at) || 0) - (Number(a.latest_stream_at || a.updated_at || a.added_at) || 0);
             if (diff !== 0) return diff;
-            return String(b.release_date || b.first_air_date || "0000-00-00").localeCompare(String(a.release_date || a.first_air_date || "0000-00-00"));
+            return compareIsoDateStrClient(String(b.release_date || b.first_air_date || "0000-00-00"), String(a.release_date || a.first_air_date || "0000-00-00"));
           });
         } else if (mode === "added_asc") {
           list.sort((a, b) => {
             const diff = (Number(a.latest_stream_at || a.updated_at || a.added_at) || 0) - (Number(b.latest_stream_at || b.updated_at || b.added_at) || 0);
             if (diff !== 0) return diff;
-            return String(a.release_date || a.first_air_date || "9999-99-99").localeCompare(String(b.release_date || b.first_air_date || "9999-99-99"));
+            return compareIsoDateStrClient(String(a.release_date || a.first_air_date || "9999-99-99"), String(b.release_date || b.first_air_date || "9999-99-99"));
           });
         } else if (mode === "pop_desc") {
           list.sort((a, b) => (Number(b.popularity || b.vote_count || b.updated_at || 0)) - (Number(a.popularity || a.vote_count || a.updated_at || 0)));
@@ -444,13 +448,13 @@
           });
         } else if (mode === "year_desc") {
           list.sort((a, b) => {
-            const cmp = String(b.release_date || b.first_air_date || "0000-00-00").localeCompare(String(a.release_date || a.first_air_date || "0000-00-00"));
+            const cmp = compareIsoDateStrClient(String(b.release_date || b.first_air_date || "0000-00-00"), String(a.release_date || a.first_air_date || "0000-00-00"));
             if (cmp !== 0) return cmp;
             return (Number(b.popularity || b.vote_count || 0)) - (Number(a.popularity || a.vote_count || 0));
           });
         } else if (mode === "year_asc") {
           list.sort((a, b) => {
-            const cmp = String(a.release_date || a.first_air_date || "9999-99-99").localeCompare(String(b.release_date || b.first_air_date || "9999-99-99"));
+            const cmp = compareIsoDateStrClient(String(a.release_date || a.first_air_date || "9999-99-99"), String(b.release_date || b.first_air_date || "9999-99-99"));
             if (cmp !== 0) return cmp;
             return (Number(b.popularity || b.vote_count || 0)) - (Number(a.popularity || a.vote_count || 0));
           });
